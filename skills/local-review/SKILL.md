@@ -76,7 +76,18 @@ the tool, e.g. `~/.claude/skills/local-review` or `~/.agents/skills/local-review
      (`CLAUDE.md`, `AGENTS.md`, `CONTRIBUTING.md`) and style guides, both
      `SKILL_DIR/references/style/*.md` for the languages in the diff and the repo's
      own `.agents/review/style/*.md` or `docs/style*.md` (these win on conflict).
-3. Skim the diff yourself. You need enough of a picture to choose the panel and
+     **Write only facts you checked, each with the file it came from** (e.g. "default DB:
+     SQLite, `transaction_mode=IMMEDIATE`, `relay/settings.py:296`"). Never describe the stack,
+     the database or how tests run from a guess. Every finder starts from this file, so one
+     wrong premise misleads them all at once. Point to where things are rather than summarising.
+3. **Run the existing tests once** on head: the suite if it finishes in about 5 minutes,
+   otherwise the tests for the changed modules. Keep only the summary in your context
+   (e.g. `... 2>&1 | tail -15`). If anything fails, rerun those tests on `WORKDIR/base`.
+   Record "fails on head, passes on base" in `context.md`, and as a finding in
+   `WORKDIR/r1-find-test-run.json` (finder format, angle `test-run`), which `ingest` picks up
+   with the finders' files. It's the cheapest strong evidence in the review. If tests can't run (no database,
+   no network), say so in `context.md`.
+4. Skim the diff yourself. You need enough of a picture to choose the panel and
    to arbitrate later; you don't need a full review.
 
 ## Step 1: Pick the panel
