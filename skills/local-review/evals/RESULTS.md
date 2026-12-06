@@ -73,6 +73,21 @@ deep-tier refuters; the planner waits for each phase together and hands probes f
 |---|---:|---:|---|---:|---:|---|
 | 0.3 (iteration 4) | $7.75 | 675 s | yes | $2.26 | $2.10 | |
 | 0.4.0: two judges, `-deep` packets, phase waits, arbiter | $6.77 | 456 s | **no** | $1.28 | $1.62 | context.md wrongly said "Postgres"; no finder saw the SQLite bug |
-| 0.4.1: + verified context.md, tests run in step 0 | **$5.89** | 674 s | yes | $2.04 | $1.15 | test run found the budget failure (head fails, base passes); 3 of the top 4 findings are the known bugs |
+| 0.4.1: + verified context.md, tests run in step 0 | $5.89 | 674 s | yes | $2.04 | $1.15 | test run found the budget failure (head fails, base passes); 3 of the top 4 findings are the known bugs |
+| 0.5.0: workers read own briefs, foreground waits, report edited in place | **$5.41** | 660 s | yes | **$1.05** | $0.96 | planner 26 turns (was 37); all 14 workers foreground; finders now $3.83 of the total |
 
 Lesson: `context.md` is a premise every finder shares. A wrong fact in it is a correlated failure.
+
+### Which finders earn their cost (all saved ledgers)
+
+Confirmed findings at medium or above that only one finder reported:
+
+| Angle | Runs on panel | Medium+ confirmed | Unique |
+|---|---:|---:|---:|
+| concurrency | 8 | 16 | **0** (every high it found, bug-hunter also found, including the orca race) |
+| security | 3 | 4 | 1 (not a security issue: a missing throttle) |
+| performance | 5 | 6 | 2 |
+| api-compat | 8 | 9 | 1 |
+
+None of these PRs was security- or concurrency-centred, so this says the generalists cover
+*incidental* races and security issues. It says nothing about diffs whose core is locking or auth.
