@@ -16,7 +16,7 @@ Spend capability where judgment is hard, and save it where the task is narrow.
 | Low-severity batch judge | fast | low | Nits and low items; cheap to be wrong |
 | Owner | **deep** | high | Contested findings are, by definition, the hard ones |
 
-**Work budgets.** Tell each worker its budget in the brief. These are soft limits: a worker
+**Work budgets.** The briefs in `briefs/` state each budget. These are soft limits: a worker
 may go over to finish a probe or a proof it has started, and says so in its reply.
 - Finder: about 40 tool calls. Stop when the checklist for your angle is covered; don't
   re-read the whole repo.

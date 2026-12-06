@@ -1,4 +1,4 @@
-# Protocol: briefs, file formats, routing, verdicts
+# Protocol: file formats, probes, routing, verdicts
 
 Workers exchange data only through files in WORKDIR. Briefs point to files and
 don't inline code, which keeps every prompt small. Each worker replies with
@@ -82,82 +82,10 @@ planner to arbitrate.
 
 ## Briefs
 
-Fill in the `{...}` placeholders. Model and effort per role: `runtime.md`.
-
-### Finder
-
-> You are the **{angle}** finder in an adversarial code review. Your lens:
-> {that angle's section of angles.md}
->
-> The change under review is in `{WORKDIR}/diff.patch` (repo root: `{repo}`).
-> House rules and style guides are listed in `{WORKDIR}/context.md`. Read the
-> style guides only if you're the style or maintainability finder. Read the
-> surrounding code, callers and tests as needed; bugs often sit just outside the diff.
-> {Round ≥ 2: Known findings, which you shouldn't re-report: {output of `ledger.py summary`}. Focus: {focus}.}
->
-> Report the plausible issues from your angle, each with a concrete failure
-> scenario and `file:line` evidence. Where a quick probe can show the behaviour, run it
-> (`protocol.md` → "Probes"; scratch files go in `{WORKDIR}/probes/`). Reviewers from other angles will try to
-> refute your findings, so favour recall over caution on *bugs*. Budget: about 40 tool calls. Report **at most
-> 10 findings**, most severe first. If there are more, add `"more": "<one line: how
-> many, what kind>"` to the file instead of listing them. A flood of minor items
-> buries the important ones and multiplies the refutation cost. Stay in your lane:
-> issues outside your angle belong to other finders. Don't modify the repo.
-> Write `{"checked": [...], "findings": [...]}` to `{WORKDIR}/r{N}-find-{angle}.json` in the finder format
-> (`{SKILL_DIR}/references/protocol.md`), then reply with one line: the count, and
-> the main things you checked.
-
-### Refuter
-
-> You are a **{judge angle}** reviewer judging other reviewers' findings. Read
-> `{WORKDIR}/r{N}-packet-refute-{judge}.json` and, for each finding, the code
-> it cites in `{repo}` (and `{WORKDIR}/diff.patch`).
-> For each finding take one stance, from your angle's point of view:
-> `refute`: it's wrong or harmless. Cite what shows it: the guard, the lock,
-> the invariant, the caller that never passes that input, the test that covers
-> it, the guide that allows it, or a probe (`protocol.md` → "Probes") whose output shows
-> it. "No caller in this repo" refutes only for a private or internal symbol; for a public or
-> widely held type it can lower the severity, but it doesn't refute. `endorse`: it holds; add evidence, and raise the
-> severity if you can show it's worse. `conflict`: its suggested fix would cause
-> a problem from your angle; state the trade-off. `abstain`: you can't verify it either way; don't guess. Your angle is
-> the lens you start from, not a limit: if you can verify a finding outside
-> your angle (for example a plain logic bug), refute or endorse it with a citation.
-> Be honest in both directions. A wrong refutation hides a real bug, and a wrong
-> endorsement wastes the user's time. A stance with no `file:line` or guide
-> citation counts as abstain. Budget: about 5 tool calls per finding. Don't modify the repo. Write
-> `{WORKDIR}/r{N}-refute-{judge}.json` in the refuter format and reply with one
-> line of counts per stance.
-
-### Owner
-
-> You are the **{angle}** owner in an adversarial code review. Your lens:
-> {that angle's section of angles.md}
-> Reviewers from other angles have refuted some {angle} findings. They're in
-> `{WORKDIR}/r{N}-packet-owner-{angle}.json`, each with its refutations and
-> endorsements. You didn't write these findings; judge them on the evidence.
-> For each one, read the cited code on both sides, and run a quick probe if the two sides
-> disagree about what the code does (`protocol.md` → "Probes"). Then decide: `uphold` (the
-> refutation is wrong; say exactly why, citing `file:line`), `amend` (partly
-> right; change severity, scope or fix), `retract` (the refutation holds), or
-> `unsure` (it depends on intent or information not in the code; say what
-> would decide it). Retracting is a good outcome when the critics are right. Budget: about 8
-> tool calls per finding.
-> Don't modify the repo. Write `{WORKDIR}/r{N}-owner-{angle}.json` and reply
-> with one line of counts per decision.
-
-### Arbiter
-
-> You are the arbiter in an adversarial code review. The findings below are disputed: an owner
-> was unsure, nobody could judge them, or an owner upheld a high or critical finding over a
-> refutation. For each: {id, title, file:line, the finding, the refutations and the owner's
-> reason}. Read the cited code on both sides and settle it, with a probe where one can decide
-> it (`protocol.md` → "Probes"; scratch files in `{WORKDIR}/probes/`). Decide `confirmed`
-> (with the severity you'd give it), `rejected`, or `disputed` only if it turns on intent that
-> only the user can answer (say what to ask). Budget: about 8 tool calls per finding. Don't
-> modify the repo. Write `[{"id", "status", "severity", "note"}]` to
-> `{WORKDIR}/r{N}-arbiter.json` and reply with one line of counts.
-
-The planner then runs `L resolve` for each entry, using `note` as the note.
+The worker briefs are in `briefs/` (`finder.md`, `refuter.md`, `owner.md`, `arbiter.md`), with
+the dispatch prompt in `briefs/README.md`. Workers read them themselves, so the planner never
+holds them in its context. After an arbiter, the planner runs `L resolve` for each entry in
+`r<N>-arbiter.json`, using its `note`.
 
 ## Routing (what `ledger.py route` does)
 

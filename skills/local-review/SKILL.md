@@ -9,10 +9,17 @@ You are the **planner**. You don't investigate code yourself unless you're
 arbitrating. You scope the change, dispatch small single-purpose workers, let
 `scripts/ledger.py` do the bookkeeping, and read only summaries and disputes.
 
-**Wait for a phase together.** Start every worker of a phase at once and collect their
-results together: in Claude Code, several Agent calls in one message, in the foreground (not
-`run_in_background`). Being woken once per finished worker costs a full re-read of your
-context each time (16 wakes at ~80k tokens in the evals).
+**Keep your own context small; it's the most expensive one in the review.** Every turn you
+take re-reads all of it, so in the evals the planner cost more than any single worker.
+- **Wait for a phase together.** Start every worker of a phase in one message and collect the
+  results together. In Claude Code, pass `run_in_background: false` on every Agent call (the
+  default may be background), and run long commands such as the test suite as blocking calls
+  with a timeout, not as background tasks. Each background completion wakes you for a full
+  re-read of your context (34 wakes at ~80k tokens in one eval run).
+- **Dispatch with short prompts.** Workers read their own briefs (`references/briefs/`); you send
+  only the parameters (`references/briefs/README.md`). Don't read or copy the briefs yourself.
+- **Read outputs through the ledger** (`L summary`, `L status`), not by opening worker files or
+  printing reports.
 
 **The pipeline, per round:**
 
@@ -111,8 +118,8 @@ and tell the user the panel in one line, including what you skipped and why.
 
 ## Step 2: Find
 
-Spawn **one finder per angle, all at once** (finder brief and model tier: see
-`references/protocol.md` and `references/runtime.md`). Each writes
+Spawn **one finder per angle, all at once**: dispatch prompt from `references/briefs/README.md`
+with role `finder`, model tier from `references/runtime.md`. Each writes
 `WORKDIR/r<N>-find-<angle>.json` and replies with a single line. For a diff over
 about 1500 changed lines, give each angle several finders split by area
 (`r<N>-find-<angle>-<area>.json`).
@@ -135,7 +142,7 @@ so one serious finding doesn't move a whole packet to the deep tier. `route` pri
 
 ## Step 3: Refute
 
-Spawn **one refuter per packet, all at once** (refuter brief): deep tier for `-deep` packets,
+Spawn **one refuter per packet, all at once** (role `refuter`, `PACKET` = the packet file): deep tier for `-deep` packets,
 standard for the rest, fast for `lowsev`. A refuter reads
 its packet and the cited code, then takes one stance per finding: `refute` /
 `endorse` / `conflict` / `abstain`. A stance without a `file:line` or guide
@@ -152,7 +159,7 @@ Triage:
 
 ## Step 4: Owners (only if triage produced owner packets)
 
-Spawn **one owner per angle that has a packet**, all at once (owner brief). An
+Spawn **one owner per angle that has a packet**, all at once (role `owner`). An
 owner is a fresh agent with that angle's mandate. It weighs the finding against
 its refutations and decides `uphold` (the refutation is wrong; say why with
 evidence), `amend` (partly right; adjust severity, scope or fix), `retract`, or
@@ -168,7 +175,7 @@ Then run `L ingest WORKDIR --round N --phase owner`.
    `L resolve WORKDIR F7 --status confirmed|rejected|disputed --note "<one line>"`.
    If a finding can be settled by reading a line or two, do it yourself. Otherwise, or
    if a probe is needed, send all such findings to **one arbiter** (a deep-tier worker;
-   arbiter brief in `protocol.md`) and apply its decisions. Your context is the most expensive
+   role `arbiter` with `IDS`) and apply its decisions with `L resolve`. Your context is the most expensive
    one in the review, because every later turn re-reads it, so keep probe output and code out of it.
    Keep `disputed` only for questions about intent that only the user can answer.
    Also spot-check owner `uphold` decisions on high and critical findings, because
@@ -205,7 +212,8 @@ Run `L report WORKDIR --out <where the user asked, else WORKDIR/report.md>`. It
 drafts the verdict, the confirmed findings (with who found, endorsed or upheld
 them; low and nit findings as one line each, so they don't bury the important ones), disputed findings, rejected and retracted findings with reasons, and
 coverage (who judged each finding).
-Fill in the trade-off recommendations, tighten the wording, and add a
-coverage note for anything not reviewed. Show the user the report.
+Don't print the draft and don't rewrite it whole. Edit it in place: add a short summary
+under the verdict, fill in the trade-off recommendations, and add a coverage note for anything
+not reviewed. Then show the user the report.
 
 Don't edit the user's code during the review. Probes write only under `WORKDIR/probes/`. Offer to fix the confirmed findings at the end.
