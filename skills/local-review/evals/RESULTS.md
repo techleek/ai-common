@@ -66,3 +66,13 @@ background workers, at ~80k tokens of context each wake, and ran 11–13 probes 
 
 Changes: 2 judges per finding (3 for critical); `-deep` packets so only serious findings get
 deep-tier refuters; the planner waits for each phase together and hands probes for disputes to one arbiter.
+
+### Validation runs on relay (same case, one run each)
+
+| Version | Cost | Time | Recall | Planner | Refuters | Notes |
+|---|---:|---:|---|---:|---:|---|
+| 0.3 (iteration 4) | $7.75 | 675 s | yes | $2.26 | $2.10 | |
+| 0.4.0: two judges, `-deep` packets, phase waits, arbiter | $6.77 | 456 s | **no** | $1.28 | $1.62 | context.md wrongly said "Postgres"; no finder saw the SQLite bug |
+| 0.4.1: + verified context.md, tests run in step 0 | **$5.89** | 674 s | yes | $2.04 | $1.15 | test run found the budget failure (head fails, base passes); 3 of the top 4 findings are the known bugs |
+
+Lesson: `context.md` is a premise every finder shares. A wrong fact in it is a correlated failure.
