@@ -145,18 +145,35 @@ Fill in the `{...}` placeholders. Model and effort per role: `runtime.md`.
 > Don't modify the repo. Write `{WORKDIR}/r{N}-owner-{angle}.json` and reply
 > with one line of counts per decision.
 
+### Arbiter
+
+> You are the arbiter in an adversarial code review. The findings below are disputed: an owner
+> was unsure, nobody could judge them, or an owner upheld a high or critical finding over a
+> refutation. For each: {id, title, file:line, the finding, the refutations and the owner's
+> reason}. Read the cited code on both sides and settle it, with a probe where one can decide
+> it (`protocol.md` → "Probes"; scratch files in `{WORKDIR}/probes/`). Decide `confirmed`
+> (with the severity you'd give it), `rejected`, or `disputed` only if it turns on intent that
+> only the user can answer (say what to ask). Budget: about 8 tool calls per finding. Don't
+> modify the repo. Write `[{"id", "status", "severity", "note"}]` to
+> `{WORKDIR}/r{N}-arbiter.json` and reply with one line of counts.
+
+The planner then runs `L resolve` for each entry, using `note` as the note.
+
 ## Routing (what `ledger.py route` does)
 
-For each pending finding of at least `--min-severity`, choose at most 3 judges
-from the panel, never from the finding's own angles, in this order:
+For each pending finding of at least `--min-severity`, choose 2 judges (3 for a critical
+finding; `--max-judges` changes the base number) from the panel, never from the finding's own
+angles, in this order. In the evals, a third judge changed the verdict of 1 finding in 38, and
+only its severity:
 1. one generalist (correctness-reliability or bug-hunter);
 2. angles with findings in the **same file**, which is where competing advice comes from;
 3. the angles most likely to disagree (e.g. performance ↔ maintainability, security → api-compat);
 4. anyone left.
 
 Findings below the threshold go to one low-severity batch judge (fast tier):
-refuted means rejected, otherwise confirmed, and no owner is involved. Packets of
-more than 10 findings are split.
+refuted means rejected, otherwise confirmed, and no owner is involved. Critical findings,
+and concurrency or security findings at high or above, go into separate `-deep` packets for
+deep-tier refuters. Packets of more than 10 findings are split.
 
 ## Verdict rules (`ledger.py triage` and the owner ingest)
 

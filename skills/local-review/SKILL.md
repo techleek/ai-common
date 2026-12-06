@@ -9,6 +9,11 @@ You are the **planner**. You don't investigate code yourself unless you're
 arbitrating. You scope the change, dispatch small single-purpose workers, let
 `scripts/ledger.py` do the bookkeeping, and read only summaries and disputes.
 
+**Wait for a phase together.** Start every worker of a phase at once and collect their
+results together: in Claude Code, several Agent calls in one message, in the foreground (not
+`run_in_background`). Being woken once per finished worker costs a full re-read of your
+context each time (16 wakes at ~80k tokens in the evals).
+
 **The pipeline, per round:**
 
 ```
@@ -107,22 +112,24 @@ issue and the script missed it, run `L merge WORKDIR F9 --into F4` (never
 `resolve --status rejected`, which would list a real bug as rejected). Then run
 `L route WORKDIR --round N`.
 
-Routing sends each finding of at least `--min-severity` to up to 3 judges from
-other angles:
+Routing sends each finding of at least `--min-severity` to 2 judges from other
+angles (3 for a critical finding), chosen in this order:
 - always one generalist;
 - reviewers with findings in the same file, which is where competing advice comes from;
 - the angles most likely to disagree.
 
-Findings below the threshold go to a single low-severity batch judge. `route`
-prints the packet files.
+Findings below the threshold go to a single low-severity batch judge. Critical findings, and
+concurrency or security findings at high or above, go to separate packets ending in `-deep`,
+so one serious finding doesn't move a whole packet to the deep tier. `route` prints the packet files.
 
 ## Step 3: Refute
 
-Spawn **one refuter per packet, all at once** (refuter brief). A refuter reads
+Spawn **one refuter per packet, all at once** (refuter brief): deep tier for `-deep` packets,
+standard for the rest, fast for `lowsev`. A refuter reads
 its packet and the cited code, then takes one stance per finding: `refute` /
 `endorse` / `conflict` / `abstain`. A stance without a `file:line` or guide
-citation counts as `abstain`. It writes `r<N>-refute-<judge>[-k].json`, which is
-the packet name with `packet-refute` replaced by `refute`.
+citation counts as `abstain`. It writes the packet name with `packet-refute` replaced by
+`refute` (e.g. `r1-refute-bug-hunter-deep.json`).
 
 Then run `L ingest WORKDIR --round N --phase refute` and `L triage WORKDIR --round N`.
 Triage:
@@ -146,8 +153,12 @@ Then run `L ingest WORKDIR --round N --phase owner`.
 
 1. Run `L status WORKDIR`. Read only what it lists: disputed findings (owner
    `unsure`, or nobody could judge) and pending ones.
-2. **Arbitrate** each listed finding by reading the cited lines, then record the decision:
+2. **Arbitrate** each listed finding, then record the decision:
    `L resolve WORKDIR F7 --status confirmed|rejected|disputed --note "<one line>"`.
+   If a finding can be settled by reading a line or two, do it yourself. Otherwise, or
+   if a probe is needed, send all such findings to **one arbiter** (a deep-tier worker;
+   arbiter brief in `protocol.md`) and apply its decisions. Your context is the most expensive
+   one in the review, because every later turn re-reads it, so keep probe output and code out of it.
    Keep `disputed` only for questions about intent that only the user can answer.
    Also spot-check owner `uphold` decisions on high and critical findings, because
    owners are, by design, sympathetic to their own angle.

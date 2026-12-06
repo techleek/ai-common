@@ -12,7 +12,7 @@ Worker files the planner has workers write into WORKDIR (round N):
 Commands (each prints a short summary for the planner):
     init     WORKDIR --base SHA --target TEXT --panel a,b,c [--min-severity medium]
     ingest   WORKDIR --round N --phase find|refute|owner
-    route    WORKDIR --round N [--max-judges 3] [--batch 10]   -> rN-packet-refute-*.json
+    route    WORKDIR --round N [--max-judges 2] [--batch 10]   -> rN-packet-refute-<judge>[-deep][-k].json
     triage   WORKDIR --round N                                 -> rN-packet-owner-*.json, tradeoffs
     resolve  WORKDIR ID --status confirmed|rejected|disputed --note TEXT   (planner arbitration)
     merge    WORKDIR DUP_ID --into KEEP_ID                     (duplicate the script missed)
@@ -160,7 +160,7 @@ def ingest_find(wd: Path, led: dict, rnd: int) -> None:
 def ingest_refute(wd: Path, led: dict, rnd: int) -> None:
     idx, n = by_id(led), 0
     for p in sorted(wd.glob(f"r{rnd}-refute-*.json")):
-        judge = re.sub(r"-\d+$", "", p.stem.split("-refute-", 1)[1])
+        judge = re.sub(r"(-deep)?(-\d+)?$", "", p.stem.split("-refute-", 1)[1])
         for v in read_json_list(p):
             f = idx.get(str(v.get("id")))
             if not f:
@@ -198,6 +198,14 @@ def cmd_ingest(a) -> None:
     led = load(wd)
     {"find": ingest_find, "refute": ingest_refute, "owner": ingest_owner}[a.phase](wd, led, a.round)
     save(wd, led)
+
+
+DEEP_REFUTE_ANGLES = {"concurrency", "security"}
+
+
+def needs_deep_refuter(f: dict) -> bool:
+    """Critical findings, and concurrency or security findings at high or above (runtime.md)."""
+    return f["severity"] == "critical" or (SEV[f["severity"]] >= SEV["high"] and bool(DEEP_REFUTE_ANGLES & set(f["angles"])))
 
 
 def judges_for(f: dict, led: dict, max_judges: int) -> list[str]:
@@ -240,9 +248,11 @@ def cmd_route(a) -> None:
             low.append(brief)
             f["judges"] = ["low-severity-batch"]
             continue
-        f["judges"] = judges_for(f, led, a.max_judges)
+        # critical findings get one extra judge; in the evals a third judge changed 1 verdict in 38
+        f["judges"] = judges_for(f, led, a.max_judges + (f["severity"] == "critical"))
+        tier = "-deep" if needs_deep_refuter(f) else ""  # keep serious findings out of standard packets
         for j in f["judges"]:
-            packets.setdefault(j, []).append(brief)
+            packets.setdefault(j + tier, []).append(brief)
     for old in wd.glob(f"r{a.round}-packet-refute-*.json"):
         old.unlink()
     out = []
@@ -250,7 +260,7 @@ def cmd_route(a) -> None:
         for k in range(0, len(items), a.batch):
             name = f"r{a.round}-packet-refute-{judge}" + (f"-{k // a.batch + 1}" if len(items) > a.batch else "") + ".json"
             (wd / name).write_text(json.dumps(items[k:k + a.batch], indent=2) + "\n")
-            out.append(f"{name} ({len(items[k:k + a.batch])})")
+            out.append(f"{name} ({len(items[k:k + a.batch])}{', deep tier' if judge.endswith('-deep') else ''})")
     if low:
         (wd / f"r{a.round}-packet-refute-lowsev.json").write_text(json.dumps(low, indent=2) + "\n")
         out.append(f"r{a.round}-packet-refute-lowsev.json ({len(low)}, one fast judge)")
@@ -433,7 +443,7 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("ingest"); p.add_argument("workdir"); p.add_argument("--round", type=int, required=True)
     p.add_argument("--phase", choices=["find", "refute", "owner"], required=True)
     p = sub.add_parser("route"); p.add_argument("workdir"); p.add_argument("--round", type=int, required=True)
-    p.add_argument("--max-judges", type=int, default=3); p.add_argument("--batch", type=int, default=10)
+    p.add_argument("--max-judges", type=int, default=2); p.add_argument("--batch", type=int, default=10)
     p = sub.add_parser("triage"); p.add_argument("workdir"); p.add_argument("--round", type=int, required=True)
     p = sub.add_parser("resolve"); p.add_argument("workdir"); p.add_argument("id")
     p.add_argument("--status", choices=["confirmed", "rejected", "disputed"], required=True)

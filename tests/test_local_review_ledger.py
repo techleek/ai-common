@@ -65,6 +65,23 @@ class LedgerTest(unittest.TestCase):
         perf_packet = self.wd / "r1-packet-refute-performance.json"
         self.assertTrue(perf_packet.exists())  # concurrency findings route to an opposing angle
 
+    def test_route_defaults_to_two_judges_and_splits_deep_packets(self):
+        self.seed()
+        out = self.run_cmd("route", "--round", "1")
+        by = {f["title"]: f for f in self.led()["findings"]}
+        self.assertEqual(len(by["page off by one"]["judges"]), 2)
+        # the high concurrency race goes to deep-tier packets, the medium cache race does not
+        race = next(f for t, f in by.items() if "reserved_total" in t)
+        deep = json.loads((self.wd / f"r1-packet-refute-{race['judges'][0]}-deep.json").read_text())
+        self.assertEqual([p["id"] for p in deep], [race["id"]])
+        self.assertIn("deep tier", out)
+        # refuter output named after a deep packet is credited to the plain judge
+        self.write(f"r1-refute-{race['judges'][0]}-deep.json",
+                   [{"id": race["id"], "stance": "endorse", "evidence": "a.py:23"}])
+        self.run_cmd("ingest", "--round", "1", "--phase", "refute")
+        xref = {f["id"]: f for f in self.led()["findings"]}[race["id"]]["xref"]
+        self.assertEqual(xref[0]["by"], race["judges"][0])
+
     def test_triage_and_owner_flow(self):
         self.seed()
         self.run_cmd("route", "--round", "1")

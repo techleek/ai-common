@@ -11,7 +11,8 @@ Spend capability where judgment is hard, and save it where the task is narrow.
 | Finder: performance, api-compat | standard | medium | A well-defined checklist plus reasoning |
 | Finder: quality (or maintainability, style, tests when split) | standard | medium | Reading against guides and tests; little deep reasoning |
 | Refuter | standard | medium | Checking a specific cited claim is narrower than finding one |
-| Refuter of a packet holding a critical finding, or a concurrency or security finding ≥ high | **deep** | high | A wrong refutation of a serious bug costs the most; everything else is a narrow check |
+| Refuter of a `-deep` packet (critical findings; concurrency or security findings ≥ high) | **deep** | high | A wrong refutation of a serious bug costs the most; everything else is a narrow check |
+| Arbiter | **deep** | high | Settles what owners and refuters couldn't; keeps that work out of the planner's context |
 | Low-severity batch judge | fast | low | Nits and low items; cheap to be wrong |
 | Owner | **deep** | high | Contested findings are, by definition, the hard ones |
 
@@ -23,6 +24,15 @@ may go over to finish a probe or a proof it has started, and says so in its repl
 - Owner: about 8 tool calls per finding.
 - Sibling hunt (round ≥ 2): **one** finder, from the angle that found the original, at the
   finding's tier, focused on the named pattern. Not one per angle.
+
+**Why finders read code themselves.** Delegating code reading to cheaper helpers looks
+tempting, but in Claude Code subagents can't start subagents, and a finder that reasons over
+summaries misses the details subtle bugs hide in. Reading is the finder's work. Delegation
+pays off for the planner, whose context is re-read on every turn: hand arbitration to an arbiter.
+
+**Tier tests.** A bug-hunter finder on the standard tier (Sonnet) found Opus's unique bugs on a
+small diff but missed them, and the main race, on a 32-file one. Keep bug-hunter deep
+except under `--budget low`.
 
 In the iteration-3 eval (32-file diff), deep refuters and a two-finder sibling round made up
 most of an $18.80 run, against $3.19 for a single-agent review that found the same main bug.

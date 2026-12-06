@@ -48,3 +48,21 @@ The mean time for the baseline is skewed by one mindroom run that ran the full t
 - fa79070: probes on head vs `WORKDIR/base` (iteration 3: mindroom finders grepped instead of running code).
 - 96ad6d5: narrower deep-tier refuters, work budgets, one-finder sibling hunts (iteration 3: orca $18.80, 94% Opus).
 - 0.3.0: low and nit findings listed one line each in the report.
+
+## Cost breakdown and follow-up tests (December 6, 2026)
+
+Where the money goes (relay $7.75 / skrub $7.65, current version): finders $3.6 / $3.5 (+$1.1
+sibling round), **planner $2.3 / $2.5**, refuters $2.1 / $0.9. The planner was woken 16 times by
+background workers, at ~80k tokens of context each wake, and ran 11–13 probes in its own context.
+
+- **Bug-hunter on Sonnet** (same brief, high effort; one run each): relay found both of Opus
+  bug-hunter's unique bugs ($0.39 against ~$0.92); sqlglot missed its unique medium finding;
+  orca (32 files) missed its unique finding and the ground-truth race, and wrote a malformed
+  file ($0.91 against ~$3.56). Verdict: keep bug-hunter on the deep tier.
+- **Overlap of correctness and bug-hunter**: of 39 confirmed findings at medium or above, 15 came
+  from both, 8 from only correctness, 8 from only bug-hunter. Don't merge them.
+- **Judges per finding**: replaying 38 three-judge findings, the first two judges alone gave the same
+  verdict in 37 (one judge alone: 33). The one difference changed only the final severity.
+
+Changes: 2 judges per finding (3 for critical); `-deep` packets so only serious findings get
+deep-tier refuters; the planner waits for each phase together and hands probes for disputes to one arbiter.
