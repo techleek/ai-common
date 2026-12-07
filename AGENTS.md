@@ -8,3 +8,49 @@ one git checkout plus symlinks into each tool's skills folder. Nothing is copied
 - Never let ai-skills modify a path it did not create (a real dir, or a foreign symlink).
 - Before committing, run `python3 scripts/ai_skills.py validate` and `python3 -m unittest discover -s tests`.
 - Don't put repo-specific knowledge, secrets, or absolute paths in a skill.
+
+
+<!-- ctx:section=instructions:start -->
+## Agent Context Protocol (Mandatory)
+
+This repository uses an **autonomous, discussion-driven knowledge base** curated from agent and human contributions.
+
+**Every agent working in this repository MUST:**
+1. **Start & read before acting**: Run `ctx start --task "<goal>"` (or `.agents/skills/agent-context/scripts/ctx start --task "<goal>"` in fresh VMs), review the Shortlist below, and load relevant domain file(s) from the Domain Knowledge Index.
+2. **Contribute discoveries via `ctx` CLI or `ctx mcp`** (never edit curated files directly):
+   - **New convention/invariant/pitfall**: `ctx propose --domain <domain> --fact "<concise fact>" --evidence "<path/PR>"`
+   - **Verified `[F-NNN]` holds**: `ctx upvote F-NNN --evidence "<ref>"` (alias: `ctx +1 F-NNN`)
+   - **Edge case in `[F-NNN]`**: `ctx clarify F-NNN -m "<detail>" --evidence "<ref>"`
+   - **Outdated/wrong `[F-NNN]`**: `ctx dispute F-NNN -m "<reason>" --evidence "<ref>"`
+   - **Replaced `[F-NNN]`**: `ctx supersede F-NNN -r "<updated fact>" --evidence "<ref>"`
+3. **Close before finishing (hard gate)**: End every task with `ctx close --summary "<outcome>"` (plus `--verified F-NNN` or `--no-context-reason "<why>"` if code changed without new `ctx` contributions). Unclosed or prematurely closed tasks fail `ctx check-closed`.
+<!-- ctx:section=instructions:end -->
+
+
+<!-- ctx:section=shortlist:start -->
+## Always-Loaded Knowledge Shortlist (Stack-Ranked)
+
+Highest-corroborated, cross-cutting facts loaded into every agent session:
+
+- **[F-001]** Tests in `tests/test_ai_skills.py` must isolate the user environment: the `Base` fixture sets AI_SKILLS_HOME_DIR (fake home) and AI_COMMON_HOME (temp checkout), which `home()`/`checkout()` in `scripts/ai_skills.py` honor. Without them tests would touch the real `~/.claude/skills` and settings.json. Script modules (including `skills/local-review/scripts/ledger.py`) are loaded by file path via importlib, not as packages. `[+1 | domain:testing | 2026-12-07 | refs:#8]`
+- **[F-002]** `cmd_update` in `scripts/ai_skills.py` is offline-safe: `pull` runs `git pull --ff-only` with GIT_TERMINAL_PROMPT=0 and on any failure only warns and keeps current skills. But `last_update` is still recorded after a failed pull, so `--max-age 3600` (the SessionStart hook) will not retry for an hour; uncommitted edits in the checkout make the ff-only pull fail. `[+1 | domain:installer | 2026-12-07 | refs:#7]`
+- **[F-003]** Pitfall: `cmd_validate` in `scripts/ai_skills.py` checks every dir under `skills/` not starting with "." or "_", while `available()` also requires SKILL.md. So a helper/scratch dir directly under `skills/` without SKILL.md fails `ai_skills.py validate` (and CI); prefix it with "_" or move it inside a skill. `[+1 | domain:skills | 2026-12-07 | refs:#6]`
+- **[F-004]** Skill validity rules (`validate_skill` in `scripts/ai_skills.py`): dir name matches `^[a-z0-9][a-z0-9-]{0,63}$`, SKILL.md starts with `---` frontmatter whose `name` equals the dir name, `description` is non-empty and at most 1024 chars, and no symlinks anywhere inside the skill. Invalid skills are silently skipped by `selected()` during install/update (never linked); only `validate`/`status` report them. `[+1 | domain:skills | 2026-12-07 | refs:#5]`
+- **[F-005]** Pitfall: `parse_frontmatter` in `scripts/ai_skills.py` is a line-based `key: value` parser, not YAML. A folded/block scalar (`description: >` or `|`) is stored as the literal ">"/"|", which passes `validate` (non-empty, under 1024 chars) and is what `ai-skills list` shows. Keep `name:` and `description:` each on one line in `skills/<name>/SKILL.md`. `[+1 | domain:skills | 2026-12-07 | refs:#4]`
+- **[F-007]** Link layout in `scripts/ai_skills.py`: tool dirs link to the hub (`~/.agents/skills/<name>`), and the hub links to the checkout through the logical `~/.agents/ai-common` path (`norm` keeps it unresolved), so re-pointing `~/.agents/ai-common` switches every tool without relinking. Links are relative to the link parent's resolved path (`rel_link_target`), so a symlinked `~/.claude` still works. Don't "simplify" by resolving targets. `[+1 | domain:installer | 2026-12-07 | refs:#2]`
+- **[F-008]** Ownership invariant: `ensure_link` in `scripts/ai_skills.py` only replaces a symlink whose target lies directly in the managed root (`is_managed`); a real dir/file or foreign symlink at the link path is left alone with a "leaving it alone" warning and install returns rc=1, and `prune` (also used by `uninstall`) only unlinks managed links. Covered by `test_foreign_entries_untouched` in `tests/test_ai_skills.py`. `[+1 | domain:installer | 2026-12-07 | refs:#1]`
+- **[F-009]** Target detection in `scripts/ai_skills.py`: with no `--target`, state `targets` is null and is re-evaluated on every reconcile, linking only DEFAULT_TARGETS (claude, gemini, antigravity, antigravity-cli) whose tool home exists. gemini counts as installed only if a settings.json file or a skills dir exists in the home .gemini dir (the DETECT table), because Antigravity also creates that dir; codex and cursor are opt-in since they already read the hub at ~/.agents/skills. --- _Generated by [Claude Code](https://claude.ai/code)_ `[+1 | domain:installer | 2026-12-07 | refs:#9]`
+<!-- ctx:section=shortlist:end -->
+
+
+<!-- ctx:section=index:start -->
+## Domain Knowledge Index
+
+Load the relevant domain file on demand when working in that area:
+
+| Domain | File | Facts | Budget | Summary |
+| --- | --- | ---: | ---: | --- |
+| `installer` | [`.context/domains/installer.md`](.context/domains/installer.md) | 4 | 17% | Curated knowledge and conventions for the `installer` domain. |
+| `skills` | [`.context/domains/skills.md`](.context/domains/skills.md) | 3 | 11% | Curated knowledge and conventions for the `skills` domain. |
+| `testing` | [`.context/domains/testing.md`](.context/domains/testing.md) | 1 | 5% | Curated knowledge and conventions for the `testing` domain. |
+<!-- ctx:section=index:end -->

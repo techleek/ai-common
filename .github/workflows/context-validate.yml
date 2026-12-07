@@ -1,0 +1,32 @@
+name: Validate Agent Context
+
+on:
+  pull_request:
+    paths:
+      - "AGENTS.md"
+      - ".context/**"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install agent-context CLI
+        env:
+          AGENT_CONTEXT_READ_TOKEN: ${{ secrets.AGENT_CONTEXT_READ_TOKEN }}
+        run: |
+          if [ -f pyproject.toml ] && grep -q 'name = "agent-context"' pyproject.toml; then
+            pip install -e .
+          else
+            pip install "git+https://x-access-token:${AGENT_CONTEXT_READ_TOKEN}@github.com/techleek/agent-context.git@b4a35d9c33522e19550b8658336e016ff94b1b5d"
+          fi
+
+      - name: Validate knowledge files, character budgets, and code anchors
+        run: ctx validate --check-anchors
