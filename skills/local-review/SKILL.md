@@ -104,14 +104,23 @@ Read `references/angles.md`. These are always on the panel:
 covers the maintainability, style and tests sections together. For diffs over ~800
 changed lines, split quality into separate **maintainability**, **style** and **tests**
 finders. Quality-type findings are cheap to produce and easy to over-produce, so one
-finder at the standard tier keeps them proportionate. Add the angles the diff calls for:
+finder at the standard tier keeps them proportionate.
 
-| Angle | Add when the diff touches |
-|---|---|
-| concurrency | threads, async/await, locks, shared mutable state, queues, retries, file/DB races |
-| security | input parsing, auth, secrets, shell/SQL/HTML construction, deserialization, file paths, network |
-| performance | loops over data, I/O in loops, queries, caching, hot paths |
-| api-compat | public functions, CLI flags, config, schemas, wire formats, migrations |
+Add another angle only when the diff **changes behaviour in its area**, not when code in that
+area merely appears in it. The always-on generalists already catch the incidental cases: in the
+evals, every high-severity concurrency finding was also found by bug-hunter, and the security
+finder added one minor item in three runs. A deep-tier finder that finds nothing new still costs
+about as much as a generalist.
+
+| Angle | Add when the diff… | Not enough on its own |
+|---|---|---|
+| concurrency | adds or changes locking, threads, async tasks or cancellation, shared mutable state, queues or workers, retry/idempotency logic, or check-then-act on files, rows or caches | code that runs inside a web request, worker or async function, or calls a DB, without changing how it's synchronised |
+| security | changes auth or permissions, handles secrets or tokens, parses untrusted input, builds shell/SQL/HTML/paths from input, deserializes, or adds dependencies or downloads | internal code that queries a DB through the ORM, sends email, or logs, with no new input from outside |
+| performance | adds loops over unbounded data, queries or I/O in loops, caches, or code on a known hot path | a constant number of extra queries or calls (unless the repo has a budget for them) |
+| api-compat | changes public functions or types, CLI flags, config keys, schemas, wire or file formats, or migrations | internal refactors with no exported surface |
+
+When unsure, leave the angle out and say so in the panel line; ask the user only if the change
+is centred on that area. `--angles` always wins.
 
 Run `L init WORKDIR --base SHA --target "<desc>" --panel a,b,... --min-severity <s>`,
 and tell the user the panel in one line, including what you skipped and why.
