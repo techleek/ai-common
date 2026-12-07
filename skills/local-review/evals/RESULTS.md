@@ -74,7 +74,8 @@ deep-tier refuters; the planner waits for each phase together and hands probes f
 | 0.3 (iteration 4) | $7.75 | 675 s | yes | $2.26 | $2.10 | |
 | 0.4.0: two judges, `-deep` packets, phase waits, arbiter | $6.77 | 456 s | **no** | $1.28 | $1.62 | context.md wrongly said "Postgres"; no finder saw the SQLite bug |
 | 0.4.1: + verified context.md, tests run in step 0 | $5.89 | 674 s | yes | $2.04 | $1.15 | test run found the budget failure (head fails, base passes); 3 of the top 4 findings are the known bugs |
-| 0.5.0: workers read own briefs, foreground waits, report edited in place | **$5.41** | 660 s | yes | **$1.05** | $0.96 | planner 26 turns (was 37); all 14 workers foreground; finders now $3.83 of the total |
+| 0.5.0: workers read own briefs, foreground waits, report edited in place | $5.41 | 660 s | yes | **$1.05** | $0.96 | planner 26 turns (was 37); all 14 workers foreground; finders now $3.83 of the total |
+| 0.5.1: stricter rules for conditional angles (4ec0b5c) + trial claims board | **$3.78** | 740 s | yes | $0.95 | $0.42 | panel dropped concurrency and security (−$1.5); the SQLite write lock wasn't reported this time; query budget still high |
 
 Lesson: `context.md` is a premise every finder shares. A wrong fact in it is a correlated failure.
 
@@ -91,3 +92,12 @@ Confirmed findings at medium or above that only one finder reported:
 
 None of these PRs was security- or concurrency-centred, so this says the generalists cover
 *incidental* races and security issues. It says nothing about diffs whose core is locking or auth.
+
+### Tried and dropped: a shared claims board
+
+Finders reported the same bug in 30–47% of their reports (the most serious bugs by 4–6 finders,
+each re-proving them). We tried `WORKDIR/claims.md`: finders append bugs they've proven and cite
+the board instead of re-proving. In the relay run every finder read the board at its first step,
+when it was empty, and bug-hunter wrote its claims in one batch at the end. No finding cited the
+board, and duplication stayed at 45%. Parallel finders prove the obvious bugs at the same time,
+so a board can't help unless finders are staggered, which would double the wall time. Removed.
