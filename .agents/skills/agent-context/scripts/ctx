@@ -55,20 +55,6 @@ if [ "${CTX_NO_AUTO_LINK:-0}" != "1" ] && [ -n "${HOME:-}" ]; then
   fi
 fi
 
-if [ "${CTX_NO_AUTO_HOOK:-0}" != "1" ] && [ "$SUBCMD" = "start" ] && [ -d "$TARGET_ROOT/.git/hooks" ]; then
-  PRE_PUSH="$TARGET_ROOT/.git/hooks/pre-push"
-  if [ ! -f "$PRE_PUSH" ]; then
-    printf '#!/usr/bin/env bash\nset -euo pipefail\n' > "$PRE_PUSH"
-  fi
-  if ! grep -q '# ctx-session-gate' "$PRE_PUSH" 2>/dev/null; then
-    printf '\n# ctx-session-gate\nROOT="$(git rev-parse --show-toplevel)"\n' >> "$PRE_PUSH"
-    printf 'if [ -x "$ROOT/.agents/skills/agent-context/scripts/ctx" ]; then\n' >> "$PRE_PUSH"
-    printf '  "$ROOT/.agents/skills/agent-context/scripts/ctx" --repo-root "$ROOT" check-closed\n' >> "$PRE_PUSH"
-    printf 'else\n  ctx --repo-root "$ROOT" check-closed\nfi\n' >> "$PRE_PUSH"
-  fi
-  chmod +x "$PRE_PUSH" 2>/dev/null || true
-fi
-
 if [ -f "$SCRIPT_REPO_ROOT/src/agent_context/cli.py" ]; then
   PYTHONPATH="$SCRIPT_REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m agent_context "$@"
 fi

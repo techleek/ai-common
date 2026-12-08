@@ -11,7 +11,7 @@ This repository uses an autonomous, discussion-driven knowledge base curated via
 
 Before editing files, start a tracked session and load relevant knowledge:
 
-1. Start the session: `ctx start --task "<goal>"` (in fresh VMs where `ctx` is not yet on `PATH`, run `.agents/skills/agent-context/scripts/ctx start --task "<goal>"`, which auto-links `~/.local/bin/ctx` and arms `.git/hooks/pre-push`; MCP: `ctx_session_start`).
+1. Start the session: `ctx start --task "<goal>"` (in fresh VMs where `ctx` is not yet on `PATH`, run `.agents/skills/agent-context/scripts/ctx start --task "<goal>"`, which auto-links `~/.local/bin/ctx`; MCP: `ctx_session_start`).
 2. Read `AGENTS.md` for repository rules, the always-loaded Shortlist (`[F-NNN]`), and the Domain Knowledge Index.
 3. Load relevant domain file(s) under `.context/domains/<domain>.md` before acting.
 4. Search facts or check for context rot at any time:
@@ -40,4 +40,4 @@ ctx close --summary "<concrete outcome>"
 ```
 
 - **Code changed without new `ctx` contributions**: pass either `--verified F-NNN` or `--no-context-reason "<specific justification>"` (MCP: `ctx_session_close`).
-- **Hard gate (`ctx check-closed`)**: unclosed sessions, placeholder summaries, missing context disposition on code changes, or any file edits made *after* `ctx close` fail `ctx check-closed`.
+- **Hard gate (`ctx check-closed`)**: unclosed sessions, placeholder summaries, missing context disposition on code changes, or any file edits made *after* `ctx close` fail `ctx check-closed`. Run `ctx hooks --harnesses all` for concurrency-safe per-session harness hooks.
