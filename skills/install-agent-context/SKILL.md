@@ -29,7 +29,7 @@ Review the JSON output before making changes:
 - **Dirty working tree (`dirty: true`)**: Note uncommitted changes so you don't overwrite or commit unrelated work.
 - **GitHub remote & default branch**: Check `github_repo` (`owner/repo`) and `default_branch` (`main`, `master`, etc.).
 - **Existing `AGENTS.md` (`agents_md_chars`)**: Default budget is `8000` chars (`budgets.top_level_chars`). If existing `AGENTS.md` is close to or above `8000` chars, plan to raise `top_level_chars` in `.context/config.toml` or move long prose into linked docs before validating.
-- **Existing `CLAUDE.md` & `.claude/settings.json`**: If `CLAUDE.md` is already a real non-managed file, `ctx sync` preserves it and appends a managed `@AGENTS.md` block rather than replacing it with a symlink. Never use `ctx hooks --claude`, which overwrites `.claude/settings.json`; use `install_helper.py merge-claude-hooks` instead.
+- **Existing `CLAUDE.md` & harness hooks**: If `CLAUDE.md` is already a real non-managed file, `ctx sync` preserves it and appends a managed `@AGENTS.md` block rather than replacing it with a symlink. With `agent-context >= 0.2.0` (`ctx hook --help` succeeds), `ctx hooks --harnesses ...` merges JSON non-destructively across `.claude/settings.json`, `.agents/hooks.json`, `.cursor/hooks.json`, and `.codex/hooks.json` (while removing legacy `session-start.sh`/`stop-gate.sh` entries). Preserve `install_helper.py merge-claude-hooks` only when running pre-0.2 `ctx`.
 - **Python, `ctx`, & token availability**: Verify `python_ok` (`Python 3.11+`), check whether `ctx_path` is already present, and check `env.AGENT_CONTEXT_TOKEN` (`true` means `ensure-ctx` and `sync-ci-secret` can authenticate against private `techleek/agent-context` without extra setup).
 - **Existing `agent-context` issues (if `github_repo` is set)**: Run `gh issue list --label agent-context --state open` (when `gh` is available) so you know if proposal threads already exist before seeding new ones.
 
@@ -40,7 +40,7 @@ Propose sensible defaults from `inspect` and ask the user only for choices that 
 1. **Discussion medium**: Default `github-issues` when `github_repo` is non-empty, otherwise `local` (`.context/discussions.json`). Ask if the user prefers `github-discussions` (requires GitHub Discussions enabled in repo settings) or `local`.
 2. **Harnesses**: Default `all` (`claude`, `cursor`, `skill`), creating `CLAUDE.md -> AGENTS.md`, `.cursor/rules/ctx-*`, `.agents/skills/agent-context/` (with self-bootstrapping `scripts/ctx`), and `.claude/skills/agent-context`.
 3. **GitHub Actions workflows**: Enabled by default when `github_repo` is present (`--no-workflows` for local/non-GitHub repos).
-4. **Session hooks**: Ask before wiring `.claude/settings.json` hooks, especially the strict `Stop` gate (`ctx check-closed --require-session`, which blocks ending a Claude session without `ctx close`). If the user wants `SessionStart` only, pass `--no-stop` to `merge-claude-hooks`.
+4. **Session hooks**: Ask before wiring harness hooks. Recommend concurrency-safe per-session hooks (`ctx hooks --harnesses all` or a subset of `claude,antigravity,cursor,codex`), which gate `git push` / `gh pr create` via `PreToolUse`/`beforeShellExecution` (`--if-touched`) with zero overhead on read-only or iterative turns and no clone-wide `.git/hooks/pre-push` blocking human pushes. Note that `--with-stop` and `--git-pre-push` are opt-in, and Codex CLI prompts once via `/hooks` to trust new `.codex/hooks.json` entries.
 5. **Private `agent-context` CI secret**: `techleek/agent-context` may be a private repository. If generating GitHub Actions workflows, ask whether CI needs a token secret (for example `AGENT_CONTEXT_TOKEN`) passed via `post-init --private-source-secret AGENT_CONTEXT_TOKEN`. If `AGENT_CONTEXT_TOKEN` is already set in the environment and `gh` is available, `install_helper.py sync-ci-secret` can configure the repository's Actions secret automatically.
 6. **Optional initial seeding**: Ask if the user wants 3–6 initial architectural/workflow facts proposed and curated right away.
 
@@ -93,13 +93,13 @@ python3 SKILL_DIR/scripts/install_helper.py sync-ci-secret \
 
 ## Step 4 — Install hooks safely (if requested)
 
-Run `ctx hooks` **without** `--claude` to generate `.context/hooks/session-start.sh`, `.context/hooks/stop-gate.sh`, `.context/hooks/claude-settings.example.json`, and the local `.git/hooks/pre-push` gate:
+With `agent-context >= 0.2.0` (`"$CTX" hook --help >/dev/null 2>&1` succeeds), run `ctx hooks` with the selected harnesses (typically `claude,antigravity,cursor,codex` or `all`). This installs `.context/hooks/ctx-hook.sh` and merges non-destructively into `.claude/settings.json`, `.agents/hooks.json`, `.cursor/hooks.json`, and `.codex/hooks.json` without creating a clone-wide `.git/hooks/pre-push` gate (pass `--with-stop` or `--git-pre-push` only if explicitly requested):
 
 ```bash
-"$CTX" hooks
+"$CTX" hooks --harnesses claude,antigravity,cursor,codex [--with-stop] [--git-pre-push]
 ```
 
-If the user opted in to `.claude/settings.json` hooks, merge them safely (preserving existing keys, permissions, and hooks):
+If updating an older pre-0.2 `ctx` binary where `ctx hook --help` fails, run `"$CTX" hooks` **without** `--claude` and merge `.claude/settings.json` safely with:
 
 ```bash
 python3 SKILL_DIR/scripts/install_helper.py merge-claude-hooks [--no-stop]

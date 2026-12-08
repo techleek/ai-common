@@ -65,8 +65,8 @@ GitHub personal accounts do not support account-wide Actions secrets. Options to
     ```
 - **`.agents/skills/agent-context/`**:
   - Contains `SKILL.md` and executable `scripts/ctx`, plus relative symlink `.claude/skills/agent-context -> ../../.agents/skills/agent-context`.
-  - In fresh VMs where `ctx` is not on `PATH`, `.agents/skills/agent-context/scripts/ctx` auto-links `~/.local/bin/ctx` (disable with `CTX_NO_AUTO_LINK=1`), arms `.git/hooks/pre-push` on `start` (disable with `CTX_NO_AUTO_HOOK=1`), and bootstraps an isolated cache venv if needed.
-  - Because upstream `ctx sync` and `ctx curate` regenerate `scripts/ctx` with `ericlee88/agent-context.git` until upstream updates its default, re-run `install_helper.py post-init` after running `ctx sync` or `ctx curate` locally.
+  - In fresh VMs where `ctx` is not on `PATH`, `.agents/skills/agent-context/scripts/ctx` auto-links `~/.local/bin/ctx` (disable with `CTX_NO_AUTO_LINK=1`) and bootstraps an isolated cache venv if needed. In `agent-context >= 0.2.0`, `scripts/ctx start` no longer auto-installs a clone-wide `.git/hooks/pre-push` gate (pre-0.2 versions armed `.git/hooks/pre-push` unless `CTX_NO_AUTO_HOOK=1`).
+  - Because upstream `ctx sync` and `ctx curate` regenerate `scripts/ctx` using `DEFAULT_INSTALL_SOURCE`, re-run `install_helper.py post-init` after running `ctx sync` or `ctx curate` locally whenever custom `--install-source` or `--private-source-secret` settings are used.
 
 ## 4. MCP Server Setup (`.mcp.json`)
 
@@ -83,6 +83,8 @@ To expose `ctx_session_start`, `ctx_search_facts`, `ctx_propose_fact`, `ctx_corr
 }
 ```
 
+For concurrent sessions (`agent-context >= 0.2.0`), pass `ctx mcp --session <id>` or `--isolated` (or pass the optional `session_id` argument per tool call) so MCP operations bind to the harness session instead of sharing `session.json`.
+
 ## 5. Session Completion Gate (`[session]` & Hooks)
 
 Configured in `.context/config.toml`:
@@ -94,14 +96,20 @@ require_context_on_code_change = true
 verify_command = ""  # e.g. "pytest -q" — must pass before `ctx close` succeeds
 ```
 
-- `ctx hooks` writes `.context/hooks/session-start.sh`, `.context/hooks/stop-gate.sh`, `.context/hooks/claude-settings.example.json`, and appends the `check-closed` gate to `.git/hooks/pre-push`.
-- **Never run `ctx hooks --claude`** on a repository that already has `.claude/settings.json`; it overwrites the whole file. Use `install_helper.py merge-claude-hooks` (or `merge-claude-hooks --no-stop` to omit the `Stop` hook while keeping `SessionStart` and `.git/hooks/pre-push`).
+- **Per-session state**: Named sessions (via `CTX_SESSION_ID`, `--session`, or harness hook session IDs) store state under `.git/ctx/sessions/<id>.json` with sidecar file locking, leaving concurrent sessions isolated and un-touched/manual pushes unblocked.
+- **Multi-harness lifecycle hooks (`agent-context >= 0.2.0`)**: `ctx hooks --harnesses claude,antigravity,cursor,codex` (or `--harnesses all`) installs `.context/hooks/ctx-hook.sh` and merges non-destructively into `.claude/settings.json`, `.agents/hooks.json`, `.cursor/hooks.json`, and `.codex/hooks.json`:
+  - **Default gate (`PreToolUse` / `beforeShellExecution`)**: Intercepts `git push` and `gh pr create` with `--if-touched` only when that session modified non-context code without running `ctx close`, incurring zero turn cost on read-only or iterative turns.
+  - **Automatic upgrade & fail-open behavior**: Upgrading `.claude/settings.json` strips legacy `session-start.sh`/`stop-gate.sh` entries automatically, and `.context/hooks/ctx-hook.sh` probes `ctx hook --help` so environments lacking `agent-context >= 0.2.0` fail open cleanly.
+  - **Opt-in gates**: Pass `--with-stop` for `Stop` gates or `--git-pre-push` for the legacy clone-wide `.git/hooks/pre-push` hook.
+  - **Codex CLI `/hooks` prompt**: New `.codex/hooks.json` hooks require a one-time user trust approval via `/hooks` in Codex CLI.
+- **Pre-0.2 `agent-context` fallback**: Older `ctx hooks` overwrote `.claude/settings.json` when `--claude` was passed; use `install_helper.py merge-claude-hooks [--no-stop]` on pre-0.2 installs.
 - `.context/.session/` is ignored via `.gitignore` (and `.git/ctx/` is stored inside `.git/`).
 
 ## 6. Troubleshooting
 
 - **`pip install` fails in `ensure-ctx` for private `agent-context`**: Export `AGENT_CONTEXT_TOKEN` (or pass `--token-env <VAR>` to `ensure-ctx`, or `--token-env ""` if a token is interfering with a public fork), configure a git credential helper (`gh auth setup-git` via `gh auth login` or `GH_TOKEN`/`GITHUB_TOKEN`), or pass `--source /path/to/local/agent-context`.
+- **`git push` blocked by a stale `.git/hooks/pre-push` hook**: Earlier `agent-context` (< 0.2.0) `scripts/ctx` wrappers and `ctx hooks` installed a clone-wide `.git/hooks/pre-push` gate outside git history. Remove `.git/hooks/pre-push` locally (or inspect/strip the `# ctx-session-gate` block) and upgrade to `agent-context >= 0.2.0` + `ctx hooks --harnesses ...`.
 - **`ctx validate` fails with `AGENTS.md exceeds char limit`**: Raise `[budgets] top_level_chars` in `.context/config.toml` or move non-context reference prose out of `AGENTS.md`.
 - **`ctx validate --check-anchors` fails on external/home-relative paths**: `check-anchors` strips leading `./` and checks any backticked or bare `dir/file.ext` string with a known extension against the repo root (so `.gemini/settings.json` becomes `gemini/settings.json` and fails). Rephrase non-repo paths in prose (for example, `` `settings.json` under the user's `.gemini` dir ``) via `/supersede` and re-run `ctx curate`.
-- **`ctx` name collision**: Another binary named `ctx` may exist on `PATH` (for example ConTeXt at `/usr/bin/ctx`). `install_helper.py` checks `ctx --version` starts with `"agent-context "` and skips unrelated binaries, whereas upstream `.agents/skills/agent-context/scripts/ctx` (used by Step 4 hooks and wrapper-based `.mcp.json`) scans `PATH` before `$CACHE_VENV/bin/ctx` without verifying `--version`. When another `ctx` precedes `~/.local/bin` on `PATH`, put `~/.local/bin` earlier on `PATH` (or point `.mcp.json` directly at the absolute path returned by `ensure-ctx`).
+- **`ctx` name collision**: Another binary named `ctx` may exist on `PATH` (for example ConTeXt at `/usr/bin/ctx`). `install_helper.py` and `ctx-hook.sh` (`>= 0.2.0`) probe `hook --help` / `--version` and skip unrelated binaries, whereas older `scripts/ctx` wrappers scan `PATH` before `$CACHE_VENV/bin/ctx`. When another `ctx` precedes `~/.local/bin` on `PATH`, put `~/.local/bin` earlier on `PATH` (or point `.mcp.json` directly at the absolute path returned by `ensure-ctx`).
 - **`ctx curate` creates a branch on wrong base**: Check `[pr] default_branch` in `.context/config.toml` and `ref:` in `.github/workflows/context-curate.yml` (fixed automatically by `install_helper.py post-init`).

@@ -96,6 +96,8 @@ class InspectTests(HelperTestBase):
         (self.repo / "CLAUDE.md").symlink_to("AGENTS.md")
         (self.repo / ".context").mkdir()
         (self.repo / ".context/config.toml").write_text("[medium]\n", encoding="utf-8")
+        (self.repo / ".cursor").mkdir()
+        (self.repo / ".cursor/hooks.json").write_text('{"version": 1}\n', encoding="utf-8")
 
         rc, out, err = self.run_helper("inspect", "--repo-root", str(self.repo))
         self.assertEqual(rc, 0, err)
@@ -108,6 +110,9 @@ class InspectTests(HelperTestBase):
         self.assertTrue(data["already_initialized"])
         self.assertTrue(data["existing_files"]["AGENTS.md"])
         self.assertTrue(data["existing_files"]["CLAUDE.md"])
+        self.assertFalse(data["existing_files"][".agents/hooks.json"])
+        self.assertTrue(data["existing_files"][".cursor/hooks.json"])
+        self.assertFalse(data["existing_files"][".codex/hooks.json"])
         self.assertFalse(data["existing_files"][".gitignore"])
         self.assertTrue(data["claude_md_is_symlink"])
         self.assertEqual(data["agents_md_chars"], len("# Agents\nRules here.\n"))
