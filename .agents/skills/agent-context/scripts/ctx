@@ -84,6 +84,6 @@ CACHE_VENV="${CTX_CACHE_DIR:-$CACHE_BASE/agent-context/venv}"
 if [ ! -x "$CACHE_VENV/bin/ctx" ]; then
   mkdir -p "$(dirname "$CACHE_VENV")"
   python3 -m venv "$CACHE_VENV"
-  "$CACHE_VENV/bin/pip" install --quiet "${CTX_INSTALL_SOURCE:-git+https://github.com/techleek/agent-context.git}"
+  "$CACHE_VENV/bin/pip" install --quiet "${CTX_INSTALL_SOURCE:-git+https://github.com/techleek/agent-context.git@9922df006ea637b8be1fcb84c062bb5a7a07b949}"
 fi
 exec "$CACHE_VENV/bin/ctx" "$@"

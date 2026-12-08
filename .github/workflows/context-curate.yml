@@ -45,9 +45,9 @@ jobs:
             GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0="url.https://x-access-token:${AGENT_CONTEXT_TOKEN}@github.com/techleek/agent-context.git.insteadOf" \
             GIT_CONFIG_VALUE_0="https://github.com/techleek/agent-context.git" \
-            pip install "git+https://github.com/techleek/agent-context.git"
+            pip install "git+https://github.com/techleek/agent-context.git@9922df006ea637b8be1fcb84c062bb5a7a07b949"
           else
-            pip install "git+https://github.com/techleek/agent-context.git"
+            pip install "git+https://github.com/techleek/agent-context.git@9922df006ea637b8be1fcb84c062bb5a7a07b949"
           fi
 
       - name: Run periodic context curation
@@ -56,9 +56,11 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          INPUT_PROVIDER: ${{ inputs.provider }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          PROVIDER="${{ inputs.provider || 'auto' }}"
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          PROVIDER="${INPUT_PROVIDER:-auto}"
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
             ctx curate --provider "$PROVIDER" --dry-run
           else
             ctx curate --provider "$PROVIDER" --open-pr
