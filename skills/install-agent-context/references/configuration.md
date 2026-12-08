@@ -1,0 +1,98 @@
+# `agent-context` Configuration & Troubleshooting Reference
+
+On-demand reference for customizing `.context/config.toml`, GitHub repository settings, harness projections, MCP integration, and session gates.
+
+## 1. Discussion Mediums & Author Trust
+
+Configured in `.context/config.toml` under `[medium]`:
+
+- **`github-issues`** (default for GitHub repos): Stores proposals and comments as issues labeled `agent-context` + `domain:<name>`. Needs standard repository issue permissions.
+- **`github-discussions`**: Stores threads via GitHub GraphQL in `discussion_category = "Agent Context"`. Requires GitHub Discussions enabled in repo settings (falls back to the first available category if `"Agent Context"` does not exist yet).
+- **`local`**: Stores threads in `.context/discussions.json` (no network or GitHub account needed). Suitable for offline testing or non-GitHub repos.
+
+### Author Trust Filtering
+
+For `github-issues` and `github-discussions`, curation ignores contributions from untrusted authors:
+
+```toml
+[medium]
+trusted_associations = ["OWNER", "MEMBER", "COLLABORATOR"]
+trusted_users = ["my-ci-bot[bot]"]  # extra GitHub logins, matched case-insensitively
+```
+
+If you add a trusted login later, run `ctx curate --full` to re-scan previously ignored threads. The `local` medium trusts all entries in its file.
+
+## 2. GitHub Repository Settings Checklist
+
+When `.github/workflows/context-curate.yml` and `.github/workflows/context-validate.yml` are enabled, configure these in **GitHub → Settings**:
+
+1. **Workflow & PR permissions** (**Settings → Actions → General → Workflow permissions**):
+   - Keep **Read repository contents and packages permissions** as the repository default (do **not** grant repository-wide Read and write permissions; `context-curate.yml` already declares explicit `contents: write` / `pull-requests: write`, and `post-init` adds `permissions: contents: read` to `context-validate.yml`).
+   - Check **Allow GitHub Actions to create and approve pull requests**.
+2. **LLM provider secret** (**Settings → Secrets and variables → Actions**):
+   - Add one of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` when `[llm] provider = "auto"` (default).
+   - If none is set, `auto` falls back to zero-LLM `heuristic` mode (deterministic synthesis without LLM condensation).
+3. **Private `agent-context` install secret** (when `techleek/agent-context` is private and `post-init --private-source-secret AGENT_CONTEXT_TOKEN` was used):
+   - Create a fine-grained PAT with read-only **Contents** access to `techleek/agent-context`.
+   - Save it as `AGENT_CONTEXT_TOKEN` in the target repo's Actions secrets.
+   - The generated workflow omits `pip install -e .` (so PR-controlled `pyproject.toml` files cannot execute with the PAT in `env`) and passes the token via in-memory `GIT_CONFIG_COUNT=1` / `GIT_CONFIG_KEY_0=...insteadOf` against the stripped base repo URL (never written to `~/.gitconfig` or printed in `pip` URLs).
+4. **Supply-chain pinning for privileged CI workflows (recommended)**:
+   - `context-curate.yml` runs with `contents: write`, `pull-requests: write`, and LLM secrets. For stricter supply-chain control, pin `agent-context` to an immutable tag or commit SHA:
+     `install_helper.py post-init --install-source git+https://github.com/techleek/agent-context.git@<commit-sha>`.
+
+## 3. Harness Projections (`[sync]`)
+
+`ctx init --harnesses all` and `ctx sync` project context without duplicating text:
+
+- **`AGENTS.md` (canonical)**: Holds three marker-bounded sections (`instructions`, `shortlist`, `index`) alongside any custom repository prose. Enforced under `[budgets] top_level_chars` (default `8000`). If an existing `AGENTS.md` exceeds `8000` characters, increase `top_level_chars` in `.context/config.toml` or extract bulky prose to separate docs.
+- **`CLAUDE.md`**:
+  - When absent or already a symlink: created as a relative symlink `CLAUDE.md -> AGENTS.md`.
+  - When an existing non-empty file has custom content: preserved in place with a managed `<!-- ctx:claude-sync:start --> @AGENTS.md <!-- ctx:claude-sync:end -->` block appended.
+- **`.cursor/rules/`**:
+  - Creates `ctx-shortlist.md -> ../../AGENTS.md` and `ctx-<domain>.md -> ../../.context/domains/<domain>.md`.
+  - If `[sync.domain_globs]` specifies glob patterns for a domain, writes a `.mdc` pointer stub instead:
+    ```toml
+    [sync.domain_globs]
+    backend = ["src/api/**/*.py", "migrations/**"]
+    ```
+- **`.agents/skills/agent-context/`**:
+  - Contains `SKILL.md` and executable `scripts/ctx`, plus relative symlink `.claude/skills/agent-context -> ../../.agents/skills/agent-context`.
+  - In fresh VMs where `ctx` is not on `PATH`, `.agents/skills/agent-context/scripts/ctx` auto-links `~/.local/bin/ctx` (disable with `CTX_NO_AUTO_LINK=1`), arms `.git/hooks/pre-push` on `start` (disable with `CTX_NO_AUTO_HOOK=1`), and bootstraps an isolated cache venv if needed.
+  - Because upstream `ctx sync` and `ctx curate` regenerate `scripts/ctx` with `ericlee88/agent-context.git` until upstream updates its default, re-run `install_helper.py post-init` after running `ctx sync` or `ctx curate` locally.
+
+## 4. MCP Server Setup (`.mcp.json`)
+
+To expose `ctx_session_start`, `ctx_search_facts`, `ctx_propose_fact`, `ctx_corroborate_fact`, `ctx_clarify_fact`, `ctx_dispute_fact`, `ctx_supersede_fact`, and `ctx_session_close` over stdio JSON-RPC (`ctx mcp`), configure `.mcp.json` using the repo's self-bootstrapping wrapper (or, if an unrelated `ctx` binary precedes `~/.local/bin` on `PATH`, use the exact path printed by `ensure-ctx`):
+
+```json
+{
+  "mcpServers": {
+    "agent-context": {
+      "command": ".agents/skills/agent-context/scripts/ctx",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+## 5. Session Completion Gate (`[session]` & Hooks)
+
+Configured in `.context/config.toml`:
+
+```toml
+[session]
+min_summary_chars = 15
+require_context_on_code_change = true
+verify_command = ""  # e.g. "pytest -q" — must pass before `ctx close` succeeds
+```
+
+- `ctx hooks` writes `.context/hooks/session-start.sh`, `.context/hooks/stop-gate.sh`, `.context/hooks/claude-settings.example.json`, and appends the `check-closed` gate to `.git/hooks/pre-push`.
+- **Never run `ctx hooks --claude`** on a repository that already has `.claude/settings.json`; it overwrites the whole file. Use `install_helper.py merge-claude-hooks` (or `merge-claude-hooks --no-stop` to omit the `Stop` hook while keeping `SessionStart` and `.git/hooks/pre-push`).
+- `.context/.session/` is ignored via `.gitignore` (and `.git/ctx/` is stored inside `.git/`).
+
+## 6. Troubleshooting
+
+- **`pip install` fails in `ensure-ctx` for private `agent-context`**: `git` needs a configured credential helper (for example run `gh auth setup-git`, authenticated via `gh auth login` or `GH_TOKEN`/`GITHUB_TOKEN`), or pass `--source /path/to/local/agent-context`.
+- **`ctx validate` fails with `AGENTS.md exceeds char limit`**: Raise `[budgets] top_level_chars` in `.context/config.toml` or move non-context reference prose out of `AGENTS.md`.
+- **`ctx` name collision**: Another binary named `ctx` may exist on `PATH` (for example ConTeXt at `/usr/bin/ctx`). `install_helper.py` checks `ctx --version` starts with `"agent-context "` and skips unrelated binaries, whereas upstream `.agents/skills/agent-context/scripts/ctx` (used by Step 4 hooks and wrapper-based `.mcp.json`) scans `PATH` before `$CACHE_VENV/bin/ctx` without verifying `--version`. When another `ctx` precedes `~/.local/bin` on `PATH`, put `~/.local/bin` earlier on `PATH` (or point `.mcp.json` directly at the absolute path returned by `ensure-ctx`).
+- **`ctx curate` creates a branch on wrong base**: Check `[pr] default_branch` in `.context/config.toml` and `ref:` in `.github/workflows/context-curate.yml` (fixed automatically by `install_helper.py post-init`).
