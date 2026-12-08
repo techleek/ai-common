@@ -1,0 +1,119 @@
+---
+name: install-agent-context
+description: Install and configure the agent-context (ctx) knowledge framework in a new or existing repository. Use when the user asks to install, set up, bootstrap, or add agent-context, ctx, AGENTS.md context protocol, .context/, harness projections (CLAUDE.md, Cursor rules, per-repo SKILL.md), or context curation/validation workflows in the current repository.
+---
+
+# Install `agent-context` (`ctx`) in the Current Repository
+
+Bootstrap the discussion-driven `agent-context` knowledge framework (`AGENTS.md`, `.context/`, optional GitHub Actions curation/validation workflows, harness projections, and session completion gate hooks) in a new or existing repository without polluting project dependencies.
+
+`SKILL_DIR` below means the directory containing this `SKILL.md` (for example `~/.agents/skills/install-agent-context`, `~/.claude/skills/install-agent-context`, or `~/.gemini/skills/install-agent-context`). Run the helper as:
+
+```bash
+python3 SKILL_DIR/scripts/install_helper.py <subcommand> ...
+```
+
+## Step 0 — Inspect the repository
+
+Run the inspection helper first and capture `repo_root`:
+
+```bash
+python3 SKILL_DIR/scripts/install_helper.py inspect --repo-root .
+```
+
+If you invoked `inspect` from a subdirectory, `cd` to the reported `repo_root` (`REPO_ROOT=...`) before running subsequent commands—or pass `--repo-root "$REPO_ROOT"` consistently to **both** `"$CTX"` and `install_helper.py`—so `ctx` and `install_helper.py` do not write into different directories.
+
+Review the JSON output before making changes:
+
+- **Existing installation (`already_initialized: true`)**: Do **not** run `ctx init --force` without explicit user approval (it overwrites `.context/config.toml`, `.context/state.json`, and—unless `--no-workflows` is passed—`.github/workflows/context-*.yml`). Use `ctx sync` for missing harnesses and `post-init` for safe updates.
+- **Dirty working tree (`dirty: true`)**: Note uncommitted changes so you don't overwrite or commit unrelated work.
+- **GitHub remote & default branch**: Check `github_repo` (`owner/repo`) and `default_branch` (`main`, `master`, etc.).
+- **Existing `AGENTS.md` (`agents_md_chars`)**: Default budget is `8000` chars (`budgets.top_level_chars`). If existing `AGENTS.md` is close to or above `8000` chars, plan to raise `top_level_chars` in `.context/config.toml` or move long prose into linked docs before validating.
+- **Existing `CLAUDE.md` & `.claude/settings.json`**: If `CLAUDE.md` is already a real non-managed file, `ctx sync` preserves it and appends a managed `@AGENTS.md` block rather than replacing it with a symlink. Never use `ctx hooks --claude`, which overwrites `.claude/settings.json`; use `install_helper.py merge-claude-hooks` instead.
+- **Python & `ctx` availability**: Verify `python_ok` (`Python 3.11+`) and check whether `ctx_path` is already present.
+
+## Step 1 — Confirm configuration (ask only when needed)
+
+Propose sensible defaults from `inspect` and ask the user only for choices that are ambiguous or invasive:
+
+1. **Discussion medium**: Default `github-issues` when `github_repo` is non-empty, otherwise `local` (`.context/discussions.json`). Ask if the user prefers `github-discussions` (requires GitHub Discussions enabled in repo settings) or `local`.
+2. **Harnesses**: Default `all` (`claude`, `cursor`, `skill`), creating `CLAUDE.md -> AGENTS.md`, `.cursor/rules/ctx-*`, `.agents/skills/agent-context/` (with self-bootstrapping `scripts/ctx`), and `.claude/skills/agent-context`.
+3. **GitHub Actions workflows**: Enabled by default when `github_repo` is present (`--no-workflows` for local/non-GitHub repos).
+4. **Session hooks**: Ask before wiring `.claude/settings.json` hooks, especially the strict `Stop` gate (`ctx check-closed --require-session`, which blocks ending a Claude session without `ctx close`). If the user wants `SessionStart` only, pass `--no-stop` to `merge-claude-hooks`.
+5. **Private `agent-context` CI secret**: `techleek/agent-context` may be a private repository. If generating GitHub Actions workflows, ask whether CI needs a token secret (for example `AGENT_CONTEXT_TOKEN`) passed via `post-init --private-source-secret AGENT_CONTEXT_TOKEN`.
+6. **Optional initial seeding**: Ask if the user wants 3–6 initial architectural/workflow facts proposed and curated right away.
+
+## Step 2 — Ensure the `ctx` CLI is available
+
+Locate an existing `agent-context` CLI or install it into an isolated cache venv (`~/.cache/agent-context/venv` by default):
+
+```bash
+CTX="$(python3 SKILL_DIR/scripts/install_helper.py ensure-ctx)"
+```
+
+- Pass `--source <git-url-or-local-checkout>` if installing from a local checkout or custom fork.
+- **Never** add `agent-context` to the target repository's `pyproject.toml`, `requirements.txt`, or project virtualenv.
+
+## Step 3 — Initialize or update the repository
+
+From `"$REPO_ROOT"` (or passing `--repo-root "$REPO_ROOT"`):
+
+For a **fresh repository** (`already_initialized: false`):
+
+```bash
+"$CTX" init --medium <medium> --harnesses <harnesses> [--repo "<owner/repo>"] [--no-workflows]
+```
+
+For an **already-initialized repository** (`already_initialized: true`):
+
+```bash
+"$CTX" sync --harnesses <harnesses> --save
+```
+
+Then run `post-init` to rewrite legacy `ericlee88/agent-context` URLs to `techleek/agent-context`, align `default_branch` in `.context/config.toml` and `context-curate.yml`, add `permissions: contents: read` to `context-validate.yml`, add `.context/.session/` to `.gitignore`, and optionally wire private CI auth:
+
+```bash
+python3 SKILL_DIR/scripts/install_helper.py post-init \
+  [--install-source <remote-git-url>] \
+  [--default-branch <branch>] \
+  [--private-source-secret AGENT_CONTEXT_TOKEN]
+```
+
+`post-init` never inherits ambient `CTX_INSTALL_SOURCE` (so local paths do not leak into CI) and only rewrites non-legacy URLs when `--install-source` is passed explicitly.
+
+## Step 4 — Install hooks safely (if requested)
+
+Run `ctx hooks` **without** `--claude` to generate `.context/hooks/session-start.sh`, `.context/hooks/stop-gate.sh`, `.context/hooks/claude-settings.example.json`, and the local `.git/hooks/pre-push` gate:
+
+```bash
+"$CTX" hooks
+```
+
+If the user opted in to `.claude/settings.json` hooks, merge them safely (preserving existing keys, permissions, and hooks):
+
+```bash
+python3 SKILL_DIR/scripts/install_helper.py merge-claude-hooks [--no-stop]
+```
+
+## Step 5 — Tune config & optional initial seeding
+
+- **Budget check**: Compare `AGENTS.md` character count against `budgets.top_level_chars` in `.context/config.toml`; adjust `top_level_chars` or trim prose if needed.
+- **Optional advanced configuration**: Read `references/configuration.md` if you need `[session] verify_command`, `[medium] trusted_users` / `trusted_associations`, `[sync.domain_globs]`, or `.mcp.json` setup for `ctx mcp`.
+- **Initial fact seeding (only if requested)**: Inspect the repository's key architecture, build/test commands, and conventions, propose 3–6 durable facts with evidence paths via `"$CTX" propose`, and run `"$CTX" curate --provider heuristic` (or `--provider auto` when an LLM API key is available in the environment). Note: when using `github-issues` or `github-discussions`, `propose` opens live issues/discussions in the repository. Because `ctx curate` (and `ctx sync`) regenerates `.agents/skills/agent-context/scripts/ctx` using upstream's default URL, re-run `python3 SKILL_DIR/scripts/install_helper.py post-init` (with the same flags used in Step 3) immediately afterward.
+
+## Step 6 — Verify and report
+
+1. Run validation from `"$REPO_ROOT"`:
+   ```bash
+   "$CTX" validate --check-anchors
+   ```
+   This must exit `0`.
+2. Verify all generated symlinks (`CLAUDE.md`, `.claude/skills/agent-context`, `.cursor/rules/ctx-*`) resolve to valid targets (`ls -la`, `readlink`) and review `git status`.
+3. Report concisely to the user:
+   - Files created or modified.
+   - Manual GitHub repository settings needed (refer to `references/configuration.md`):
+     - Keep Actions default permissions at **Read repository contents and packages permissions** and enable **Allow GitHub Actions to create and approve pull requests**.
+     - Add an LLM secret (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`), or note that `heuristic` mode runs without a key.
+     - Add `AGENT_CONTEXT_TOKEN` (fine-grained PAT with `Contents: Read` on `techleek/agent-context`) if the workflows were configured with `--private-source-secret`.
+     - Enable GitHub Discussions (and optional `Agent Context` category) if using `github-discussions`.
+   - Remind the user to review `git diff` and commit the bootstrapped files.
