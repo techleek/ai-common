@@ -59,6 +59,8 @@ class HelperTestBase(unittest.TestCase):
             "CTX_CACHE_DIR": "",
             "CTX_INSTALL_SOURCE": "",
             "AGENT_CONTEXT_HOME": "",
+            "AGENT_CONTEXT_TOKEN": "",
+            "GIT_CONFIG_COUNT": "",
         }
         self._old_env = {k: os.environ.get(k) for k in self.env_patch}
         for k, v in self.env_patch.items():
@@ -110,6 +112,14 @@ class InspectTests(HelperTestBase):
         self.assertTrue(data["claude_md_is_symlink"])
         self.assertEqual(data["agents_md_chars"], len("# Agents\nRules here.\n"))
         self.assertTrue(data["python_ok"])
+        self.assertFalse(data["env"]["AGENT_CONTEXT_TOKEN"])
+
+        secret_val = "github_pat_secret_inspect_123"
+        os.environ["AGENT_CONTEXT_TOKEN"] = secret_val
+        rc2, out2, err2 = self.run_helper("inspect", "--repo-root", str(self.repo))
+        self.assertEqual(rc2, 0, err2)
+        self.assertNotIn(secret_val, out2)
+        self.assertTrue(json.loads(out2)["env"]["AGENT_CONTEXT_TOKEN"])
 
     def test_inspect_ssh_remote_and_origin_head_overrides_feature_branch(self):
         git(self.repo, "init", "-q", "-b", "master")
@@ -940,6 +950,416 @@ class EnsureCtxTests(HelperTestBase):
             self.assertEqual(rc_nocli, 1)
             self.assertIn("techleek/wrong.git", err_nocli)
             self.assertIn("hint:", err_nocli)
+
+    def test_ensure_ctx_uses_token_env_for_private_github_source_and_redacts_errors(self):
+        cache_dir = self.tmp / "token_venv"
+        (cache_dir / "bin").mkdir(parents=True)
+        (cache_dir / "bin/python").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (cache_dir / "bin/python").chmod(0o755)
+        (cache_dir / "bin/pip").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (cache_dir / "bin/pip").chmod(0o755)
+
+        secret = "ghp_super_secret_token_abc123"
+        os.environ["AGENT_CONTEXT_TOKEN"] = secret
+        self.addCleanup(os.environ.pop, "CUSTOM_PAT", None)
+
+        # Dry-run shows variable name, never the token value
+        rc_dry, out_dry, err_dry = self.run_helper(
+            "ensure-ctx",
+            "--source",
+            "git+https://github.com/techleek/agent-context.git",
+            "--cache-dir",
+            str(cache_dir),
+            "--dry-run",
+        )
+        self.assertEqual(rc_dry, 0, err_dry)
+        self.assertIn("(using $AGENT_CONTEXT_TOKEN)", out_dry)
+        self.assertNotIn(secret, out_dry)
+
+        # Captures GIT_CONFIG_COUNT=2 when unset and appends when GIT_CONFIG_COUNT is pre-set
+        pip_envs: list[dict[str, str] | None] = []
+
+        def fake_run(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
+            if cmd[0].endswith("/pip"):
+                pip_envs.append(extra_env)
+                make_fake_ctx(cache_dir / "bin", "agent-context 0.1.0")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0].endswith("/ctx") and cmd[1:] == ["--version"]:
+                return subprocess.CompletedProcess(cmd, 0, "agent-context 0.1.0\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch.object(helper.sys, "executable", str(self._fake_py)),
+            mock.patch.object(helper, "_run", side_effect=fake_run),
+        ):
+            rc1, _, err1 = self.run_helper(
+                "ensure-ctx",
+                "--source",
+                "git+https://github.com/techleek/agent-context.git@v0.1.0",
+                "--cache-dir",
+                str(cache_dir),
+                "--no-link",
+            )
+            self.assertEqual(rc1, 0, err1)
+            self.assertEqual(
+                pip_envs[-1],
+                {
+                    "GIT_CONFIG_COUNT": "2",
+                    "GIT_CONFIG_KEY_0": "credential.https://github.com.helper",
+                    "GIT_CONFIG_VALUE_0": "",
+                    "GIT_CONFIG_KEY_1": (
+                        f"url.https://x-access-token:{secret}@github.com/techleek/agent-context.git.insteadOf"
+                    ),
+                    "GIT_CONFIG_VALUE_1": "https://github.com/techleek/agent-context.git",
+                },
+            )
+
+            # Pre-existing GIT_CONFIG_COUNT=1 appends at indices 1 and 2
+            os.environ["GIT_CONFIG_COUNT"] = "1"
+            rc_app, _, err_app = self.run_helper(
+                "ensure-ctx",
+                "--source",
+                "git+https://github.com/techleek/agent-context.git",
+                "--cache-dir",
+                str(cache_dir),
+                "--no-link",
+            )
+            self.assertEqual(rc_app, 0, err_app)
+            self.assertEqual(pip_envs[-1]["GIT_CONFIG_COUNT"], "3")
+            self.assertEqual(pip_envs[-1]["GIT_CONFIG_KEY_1"], "credential.https://github.com.helper")
+            self.assertEqual(
+                pip_envs[-1]["GIT_CONFIG_KEY_2"],
+                f"url.https://x-access-token:{secret}@github.com/techleek/agent-context.git.insteadOf",
+            )
+            os.environ.pop("GIT_CONFIG_COUNT", None)
+
+            # --token-env "" disables auth
+            rc_dis, _, err_dis = self.run_helper(
+                "ensure-ctx",
+                "--source",
+                "git+https://github.com/techleek/agent-context.git",
+                "--cache-dir",
+                str(cache_dir),
+                "--token-env",
+                "",
+                "--no-link",
+            )
+            self.assertEqual(rc_dis, 0, err_dis)
+            self.assertIsNone(pip_envs[-1])
+
+            # Custom --token-env: warns when unset, uses when set
+            rc_warn, _, err_warn = self.run_helper(
+                "ensure-ctx",
+                "--source",
+                "git+https://github.com/techleek/agent-context.git",
+                "--cache-dir",
+                str(cache_dir),
+                "--token-env",
+                "CUSTOM_PAT",
+                "--no-link",
+            )
+            self.assertEqual(rc_warn, 0)
+            self.assertIn("--token-env CUSTOM_PAT is not set", err_warn)
+            self.assertIsNone(pip_envs[-1])
+
+            os.environ["CUSTOM_PAT"] = "custom_tok_789"
+            rc_cust, _, err_cust = self.run_helper(
+                "ensure-ctx",
+                "--source",
+                "git+https://github.com/techleek/agent-context.git",
+                "--cache-dir",
+                str(cache_dir),
+                "--token-env",
+                "CUSTOM_PAT",
+                "--no-link",
+            )
+            self.assertEqual(rc_cust, 0, err_cust)
+            self.assertIn("custom_tok_789", pip_envs[-1]["GIT_CONFIG_KEY_1"])
+
+            # Local checkout and non-GitHub URL do NOT receive GIT_CONFIG_* auth
+            local_ac = self.home / "local_ac"
+            local_ac.mkdir()
+            (local_ac / "pyproject.toml").write_text('[project]\nname = "agent-context"\n')
+            rc_loc, _, err_loc = self.run_helper(
+                "ensure-ctx",
+                "--source",
+                str(local_ac),
+                "--cache-dir",
+                str(cache_dir),
+                "--no-link",
+            )
+            self.assertEqual(rc_loc, 0, err_loc)
+            self.assertIsNone(pip_envs[-1])
+
+            rc_gl, _, err_gl = self.run_helper(
+                "ensure-ctx",
+                "--source",
+                "git+https://gitlab.com/org/agent-context.git",
+                "--cache-dir",
+                str(cache_dir),
+                "--no-link",
+            )
+            self.assertEqual(rc_gl, 0, err_gl)
+            self.assertIsNone(pip_envs[-1])
+
+        # Error redaction on pip failure and OSError
+        def fake_fail_pip(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
+            if cmd[0].endswith("/pip"):
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    "",
+                    f"fatal: could not read from https://x-access-token:{secret}@github.com/techleek/agent-context.git",
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch.object(helper.sys, "executable", str(self._fake_py)),
+            mock.patch.object(helper, "_run", side_effect=fake_fail_pip),
+        ):
+            rc_f, _, err_f = self.run_helper(
+                "ensure-ctx",
+                "--source",
+                "git+https://github.com/techleek/agent-context.git",
+                "--cache-dir",
+                str(cache_dir),
+                "--no-link",
+            )
+            self.assertEqual(rc_f, 1)
+            self.assertNotIn(secret, err_f)
+            self.assertIn("***", err_f)
+            self.assertIn("AGENT_CONTEXT_TOKEN", err_f)
+
+        def fake_exc_pip(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
+            if cmd[0].endswith("/pip"):
+                raise OSError(f"failed with {secret}")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch.object(helper.sys, "executable", str(self._fake_py)),
+            mock.patch.object(helper, "_run", side_effect=fake_exc_pip),
+        ):
+            rc_exc, _, err_exc = self.run_helper(
+                "ensure-ctx",
+                "--source",
+                "git+https://github.com/techleek/agent-context.git",
+                "--cache-dir",
+                str(cache_dir),
+                "--no-link",
+            )
+            self.assertEqual(rc_exc, 1)
+            self.assertNotIn(secret, err_exc)
+            self.assertIn("***", err_exc)
+
+        # Invalid --token-env and unsafe token chars return 2 without leaking token
+        rc_bad_env, _, err_bad_env = self.run_helper("ensure-ctx", "--token-env", "bad-name")
+        self.assertEqual(rc_bad_env, 2)
+        self.assertIn("invalid --token-env", err_bad_env)
+
+        for bad_tok in ("tok with space", "tok@evil", "tok\nline"):
+            os.environ["AGENT_CONTEXT_TOKEN"] = bad_tok
+            rc_bad_tok, _, err_bad_tok = self.run_helper(
+                "ensure-ctx",
+                "--source",
+                "git+https://github.com/techleek/agent-context.git",
+                "--cache-dir",
+                str(cache_dir),
+                "--no-link",
+            )
+            self.assertEqual(rc_bad_tok, 2)
+            self.assertNotIn(bad_tok, err_bad_tok)
+            self.assertIn("contains whitespace, '@', or control characters", err_bad_tok)
+
+
+class SyncCiSecretTests(HelperTestBase):
+    def _init_github_repo(self, remote: str = "https://github.com/acme/widget.git") -> None:
+        git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "README.md").write_text("hi\n", encoding="utf-8")
+        git(self.repo, "add", "README.md")
+        git(self.repo, "commit", "-qm", "init")
+        git(self.repo, "remote", "add", "origin", remote)
+
+    def test_sync_ci_secret_sets_skips_overwrites_and_dry_run(self):
+        self._init_github_repo()
+        secret = "ghp_sync_secret_value_999"
+        calls: list[tuple[list[str], str | None]] = []
+
+        orig_run = helper._run
+
+        def make_runner(existing_names: list[str]):
+            def fake_run(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
+                if cmd[0] != "gh":
+                    return orig_run(
+                        cmd,
+                        cwd=cwd,
+                        timeout=timeout,
+                        extra_env=extra_env,
+                        stdin_input=stdin_input,
+                    )
+                calls.append((list(cmd), stdin_input))
+                if cmd[:3] == ["gh", "secret", "list"]:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps([{"name": n} for n in existing_names]), ""
+                    )
+                if cmd[:3] == ["gh", "secret", "set"]:
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            return fake_run
+
+        with mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"):
+            # Missing secret -> dry-run prints planned action without calling set
+            os.environ["AGENT_CONTEXT_TOKEN"] = secret
+            calls.clear()
+            with mock.patch.object(helper, "_run", side_effect=make_runner([])):
+                rc_dry, out_dry, err_dry = self.run_helper(
+                    "sync-ci-secret", "--repo-root", str(self.repo), "--dry-run"
+                )
+            self.assertEqual(rc_dry, 0, err_dry)
+            self.assertIn("would set Actions secret AGENT_CONTEXT_TOKEN on acme/widget", out_dry)
+            self.assertNotIn(secret, out_dry)
+            self.assertEqual(len(calls), 1)
+
+            # Missing secret -> sets via stdin_input, never in argv
+            calls.clear()
+            with mock.patch.object(helper, "_run", side_effect=make_runner([])):
+                rc_set, out_set, err_set = self.run_helper(
+                    "sync-ci-secret", "--repo-root", str(self.repo)
+                )
+            self.assertEqual(rc_set, 0, err_set)
+            self.assertIn("configured Actions secret AGENT_CONTEXT_TOKEN on acme/widget", out_set)
+            self.assertNotIn(secret, out_set)
+            set_cmd, set_stdin = calls[1]
+            self.assertEqual(
+                set_cmd,
+                ["gh", "secret", "set", "AGENT_CONTEXT_TOKEN", "--repo", "acme/widget", "--app", "actions"],
+            )
+            self.assertEqual(set_stdin, secret)
+            self.assertNotIn(secret, " ".join(set_cmd))
+
+            # Already configured (case-insensitive) -> skips even if env var is unset
+            os.environ.pop("AGENT_CONTEXT_TOKEN", None)
+            calls.clear()
+            with mock.patch.object(helper, "_run", side_effect=make_runner(["agent_context_token"])):
+                rc_skip, out_skip, err_skip = self.run_helper(
+                    "sync-ci-secret", "--repo-root", str(self.repo)
+                )
+            self.assertEqual(rc_skip, 0, err_skip)
+            self.assertIn("already configured on acme/widget", out_skip)
+            self.assertEqual(len(calls), 1)
+
+            # --force with --repo and --token-env overwrites
+            self.addCleanup(os.environ.pop, "SRC_PAT", None)
+            os.environ["SRC_PAT"] = "pat_override_456"
+            calls.clear()
+            with mock.patch.object(helper, "_run", side_effect=make_runner(["AGENT_CONTEXT_TOKEN"])):
+                rc_force, out_force, err_force = self.run_helper(
+                    "sync-ci-secret",
+                    "--repo",
+                    "other/repo",
+                    "--secret-name",
+                    "MY_CTX_PAT",
+                    "--token-env",
+                    "SRC_PAT",
+                    "--force",
+                )
+            self.assertEqual(rc_force, 0, err_force)
+            self.assertIn("configured Actions secret MY_CTX_PAT on other/repo", out_force)
+            self.assertEqual(
+                calls[1],
+                (
+                    ["gh", "secret", "set", "MY_CTX_PAT", "--repo", "other/repo", "--app", "actions"],
+                    "pat_override_456",
+                ),
+            )
+
+    def test_sync_ci_secret_validation_and_error_paths(self):
+        # Invalid secret name, token env, and repo slug -> rc 2
+        rc_sec, _, err_sec = self.run_helper("sync-ci-secret", "--secret-name", "bad-secret")
+        self.assertEqual(rc_sec, 2)
+        self.assertIn("invalid GitHub secret name", err_sec)
+
+        rc_tenv, _, err_tenv = self.run_helper("sync-ci-secret", "--token-env", "123BAD")
+        self.assertEqual(rc_tenv, 2)
+        self.assertIn("invalid --token-env", err_tenv)
+
+        for bad_repo in ("noslash", "../evil", "owner/..", "a/b/c"):
+            rc_rep, _, err_rep = self.run_helper("sync-ci-secret", "--repo", bad_repo)
+            self.assertEqual(rc_rep, 2, f"expected rc=2 for {bad_repo}")
+            self.assertIn("invalid --repo", err_rep)
+
+        # Non-git directory and missing origin remote -> rc 1
+        rc_ng, _, err_ng = self.run_helper("sync-ci-secret", "--repo-root", str(self.repo))
+        self.assertEqual(rc_ng, 1)
+        self.assertIn("not a git repository", err_ng)
+
+        self._init_github_repo(remote="git@gitlab.com:org/proj.git")
+        rc_noorg, _, err_noorg = self.run_helper("sync-ci-secret", "--repo-root", str(self.repo))
+        self.assertEqual(rc_noorg, 1)
+        self.assertIn("could not detect GitHub origin remote", err_noorg)
+
+        # Missing gh binary -> rc 1
+        with mock.patch.object(helper.shutil, "which", return_value=None):
+            rc_nogh, _, err_nogh = self.run_helper("sync-ci-secret", "--repo", "acme/widget")
+        self.assertEqual(rc_nogh, 1)
+        self.assertIn("`gh` CLI is not installed", err_nogh)
+
+        with mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"):
+            # gh secret list failure -> rc 1
+            with mock.patch.object(
+                helper,
+                "_run",
+                return_value=subprocess.CompletedProcess(["gh"], 1, "", "HTTP 403"),
+            ):
+                rc_listfail, _, err_listfail = self.run_helper(
+                    "sync-ci-secret", "--repo", "acme/widget"
+                )
+            self.assertEqual(rc_listfail, 1)
+            self.assertIn("failed to list Actions secrets", err_listfail)
+
+            # Unset env var when secret is missing -> rc 1
+            with mock.patch.object(
+                helper,
+                "_run",
+                return_value=subprocess.CompletedProcess(["gh"], 0, "[]", ""),
+            ):
+                rc_unset, _, err_unset = self.run_helper(
+                    "sync-ci-secret", "--repo", "acme/widget"
+                )
+            self.assertEqual(rc_unset, 1)
+            self.assertIn("AGENT_CONTEXT_TOKEN is not set or empty", err_unset)
+
+            # Unsafe token chars -> rc 2 without leaking
+            for bad_tok in ("has space", "has\nnewline"):
+                os.environ["AGENT_CONTEXT_TOKEN"] = bad_tok
+                with mock.patch.object(
+                    helper,
+                    "_run",
+                    return_value=subprocess.CompletedProcess(["gh"], 0, "[]", ""),
+                ):
+                    rc_utok, _, err_utok = self.run_helper(
+                        "sync-ci-secret", "--repo", "acme/widget"
+                    )
+                self.assertEqual(rc_utok, 2)
+                self.assertNotIn(bad_tok, err_utok)
+                self.assertIn("contains whitespace or control characters", err_utok)
+
+            # gh secret set failure redacts token
+            secret = "ghp_fail_secret_val"
+            os.environ["AGENT_CONTEXT_TOKEN"] = secret
+
+            def fake_fail_set(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
+                if cmd[:3] == ["gh", "secret", "list"]:
+                    return subprocess.CompletedProcess(cmd, 0, "[]", "")
+                return subprocess.CompletedProcess(cmd, 1, "", f"rejected {secret}")
+
+            with mock.patch.object(helper, "_run", side_effect=fake_fail_set):
+                rc_sfail, _, err_sfail = self.run_helper(
+                    "sync-ci-secret", "--repo", "acme/widget"
+                )
+            self.assertEqual(rc_sfail, 1)
+            self.assertNotIn(secret, err_sfail)
+            self.assertIn("***", err_sfail)
 
 
 if __name__ == "__main__":

@@ -34,11 +34,19 @@ When `.github/workflows/context-curate.yml` and `.github/workflows/context-valid
    - If none is set, `auto` falls back to zero-LLM `heuristic` mode (deterministic synthesis without LLM condensation).
 3. **Private `agent-context` install secret** (when `techleek/agent-context` is private and `post-init --private-source-secret AGENT_CONTEXT_TOKEN` was used):
    - Create a fine-grained PAT with read-only **Contents** access to `techleek/agent-context`.
-   - Save it as `AGENT_CONTEXT_TOKEN` in the target repo's Actions secrets.
+   - Save it as `AGENT_CONTEXT_TOKEN` in the target repo's Actions secrets (either via `install_helper.py sync-ci-secret` when `$AGENT_CONTEXT_TOKEN` is in your environment, or manually in GitHub Actions secrets).
    - The generated workflow omits `pip install -e .` (so PR-controlled `pyproject.toml` files cannot execute with the PAT in `env`) and passes the token via in-memory `GIT_CONFIG_COUNT=1` / `GIT_CONFIG_KEY_0=...insteadOf` against the stripped base repo URL (never written to `~/.gitconfig` or printed in `pip` URLs).
 4. **Supply-chain pinning for privileged CI workflows (recommended)**:
    - `context-curate.yml` runs with `contents: write`, `pull-requests: write`, and LLM secrets. For stricter supply-chain control, pin `agent-context` to an immutable tag or commit SHA:
      `install_helper.py post-init --install-source git+https://github.com/techleek/agent-context.git@<commit-sha>`.
+
+### Avoiding Per-Repo PAT Copy-Paste
+
+GitHub personal accounts do not support account-wide Actions secrets. Options to avoid copying `AGENT_CONTEXT_TOKEN` manually into each new repository:
+
+- **Sync automatically from a single stored token**: Store the read-only PAT once (password manager, macOS Keychain, or a raw environment secret in cloud agent sessions) and run `install_helper.py sync-ci-secret --repo-root .` (which checks `gh secret list` and pipes the token to `gh secret set` over stdin). Note that cloud agent environments require a **raw** environment variable rather than a proxy-swapped HTTP header secret because `git` uses base64 Basic auth and `gh secret set` encrypts values client-side before uploading.
+- **GitHub Organization secrets**: If your repositories live in a GitHub Organization, configure `AGENT_CONTEXT_TOKEN` once at the organization level (on GitHub Free for Organizations, org secrets are accessible only to **public** repos; **private** org repos require GitHub Team or Enterprise).
+- **Make `agent-context` public (zero-PAT)**: Publishing `techleek/agent-context` publicly (or releasing a public wheel) removes `AGENT_CONTEXT_TOKEN` from CI, cloud VMs, and `.agents/skills/agent-context/scripts/ctx`, and prevents `context-validate.yml` failures on fork PRs against public target repos (since GitHub withholds repository secrets from fork PRs).
 
 ## 3. Harness Projections (`[sync]`)
 
@@ -92,7 +100,8 @@ verify_command = ""  # e.g. "pytest -q" — must pass before `ctx close` succeed
 
 ## 6. Troubleshooting
 
-- **`pip install` fails in `ensure-ctx` for private `agent-context`**: `git` needs a configured credential helper (for example run `gh auth setup-git`, authenticated via `gh auth login` or `GH_TOKEN`/`GITHUB_TOKEN`), or pass `--source /path/to/local/agent-context`.
+- **`pip install` fails in `ensure-ctx` for private `agent-context`**: Export `AGENT_CONTEXT_TOKEN` (or pass `--token-env <VAR>` to `ensure-ctx`, or `--token-env ""` if a token is interfering with a public fork), configure a git credential helper (`gh auth setup-git` via `gh auth login` or `GH_TOKEN`/`GITHUB_TOKEN`), or pass `--source /path/to/local/agent-context`.
 - **`ctx validate` fails with `AGENTS.md exceeds char limit`**: Raise `[budgets] top_level_chars` in `.context/config.toml` or move non-context reference prose out of `AGENTS.md`.
+- **`ctx validate --check-anchors` fails on external/home-relative paths**: `check-anchors` strips leading `./` and checks any backticked or bare `dir/file.ext` string with a known extension against the repo root (so `.gemini/settings.json` becomes `gemini/settings.json` and fails). Rephrase non-repo paths in prose (for example, `` `settings.json` under the user's `.gemini` dir ``) via `/supersede` and re-run `ctx curate`.
 - **`ctx` name collision**: Another binary named `ctx` may exist on `PATH` (for example ConTeXt at `/usr/bin/ctx`). `install_helper.py` checks `ctx --version` starts with `"agent-context "` and skips unrelated binaries, whereas upstream `.agents/skills/agent-context/scripts/ctx` (used by Step 4 hooks and wrapper-based `.mcp.json`) scans `PATH` before `$CACHE_VENV/bin/ctx` without verifying `--version`. When another `ctx` precedes `~/.local/bin` on `PATH`, put `~/.local/bin` earlier on `PATH` (or point `.mcp.json` directly at the absolute path returned by `ensure-ctx`).
 - **`ctx curate` creates a branch on wrong base**: Check `[pr] default_branch` in `.context/config.toml` and `ref:` in `.github/workflows/context-curate.yml` (fixed automatically by `install_helper.py post-init`).

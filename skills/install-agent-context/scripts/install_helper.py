@@ -5,6 +5,7 @@ Subcommands:
     inspect             Inspect target repository state and existing ctx tooling.
     ensure-ctx          Find or install `agent-context` (`ctx`) in an isolated venv.
     post-init           Apply idempotent post-`ctx init` fixes (URLs, branch, .gitignore, CI auth).
+    sync-ci-secret      Set a GitHub Actions secret from an environment variable via `gh`.
     merge-claude-hooks  Safely merge SessionStart/Stop hooks into `.claude/settings.json`.
 
 Python 3.11+ stdlib only. Never modifies files without explicit subcommand intent.
@@ -29,10 +30,12 @@ DEFAULT_INSTALL_SOURCE = f"git+https://github.com/{CANONICAL_REPO_SLUG}.git"
 # Why: Upstream `agent-context` templates in `config.py`, `templates/scaffolding.py`,
 # and `templates/skill.py` still emit `ericlee88/agent-context` until updated upstream.
 LEGACY_REPO_SLUG = "ericlee88/agent-context"
+DEFAULT_TOKEN_ENV = "AGENT_CONTEXT_TOKEN"
 SESSION_START_CMD = ".context/hooks/session-start.sh"
 STOP_GATE_CMD = ".context/hooks/stop-gate.sh"
 URL_PREFIXES = ("git+", "http://", "https://", "ssh://", "file://")
 SECRET_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+GITHUB_SLUG_RE = re.compile(r"^(?P<owner>[A-Za-z0-9._-]+)/(?P<repo>[A-Za-z0-9._-]+)$")
 GITHUB_REMOTE_RE = re.compile(
     r"^(?:https?://(?:[^@\s/]+@)?github\.com(?::\d+)?/"
     r"|ssh://git@github\.com(?::\d+)?/"
@@ -40,6 +43,8 @@ GITHUB_REMOTE_RE = re.compile(
     r"(?P<owner>[A-Za-z0-9._-]+)/(?P<repo>[A-Za-z0-9._-]+?)(?:\.git)?/?$"
 )
 UNSAFE_SOURCE_RE = re.compile(r"[\s\x00-\x1f\x7f\"'$`\\{}]")
+UNSAFE_TOKEN_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+UNSAFE_GIT_TOKEN_RE = re.compile(r"[\s\x00-\x1f\x7f@]")
 PRIVATE_GITHUB_SOURCE_RE = re.compile(
     r"^git\+(?P<https_url>https://github\.com/"
     r"(?P<repo_path>[A-Za-z0-9._-]+/[A-Za-z0-9._-]+?(?:\.git)?))"
@@ -56,16 +61,25 @@ BARE_YAML_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 YAML_RESERVED_SCALARS = frozenset({"true", "false", "null", "yes", "no", "on", "off", "~"})
 
 
+def _redact_secret(text: str, secret: str) -> str:
+    return text.replace(secret, "***") if secret else text
+
+
 def _run(
     cmd: list[str],
     *,
     cwd: Path | None = None,
     timeout: int = 30,
+    extra_env: dict[str, str] | None = None,
+    stdin_input: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
+        input=stdin_input,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -303,6 +317,9 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             "uv": bool(shutil.which("uv")),
             "pipx": bool(shutil.which("pipx")),
         },
+        "env": {
+            DEFAULT_TOKEN_ENV: bool(os.environ.get(DEFAULT_TOKEN_ENV, "").strip()),
+        },
     }
     print(json.dumps(payload, indent=2))
     return 0
@@ -334,7 +351,66 @@ def _resolve_install_source(source_arg: str | None) -> str:
     return DEFAULT_INSTALL_SOURCE
 
 
+def _github_pip_auth_env(
+    source: str, token_env_name: str, *, explicit: bool = False
+) -> tuple[dict[str, str], str, str | None]:
+    if not token_env_name:
+        return {}, "", None
+    m = PRIVATE_GITHUB_SOURCE_RE.match(source)
+    if not m:
+        return {}, "", None
+    https_url = m.group("https_url")
+    repo_path = m.group("repo_path")
+    owner, repo = repo_path.split("/", 1)
+    if owner in (".", "..") or repo in (".", "..", ".git"):
+        return {}, "", None
+
+    token = os.environ.get(token_env_name, "").strip()
+    if not token:
+        if explicit:
+            print(
+                f"warning: --token-env {token_env_name} is not set; continuing without token auth.",
+                file=sys.stderr,
+            )
+        return {}, "", None
+
+    if UNSAFE_GIT_TOKEN_RE.search(token):
+        return (
+            {},
+            "",
+            f"error: environment variable {token_env_name} contains whitespace, '@', or control characters.",
+        )
+
+    raw_count = os.environ.get("GIT_CONFIG_COUNT", "0").strip()
+    try:
+        base_count = max(0, int(raw_count)) if raw_count else 0
+    except ValueError:
+        base_count = 0
+
+    extra_env = {
+        "GIT_CONFIG_COUNT": str(base_count + 2),
+        f"GIT_CONFIG_KEY_{base_count}": "credential.https://github.com.helper",
+        f"GIT_CONFIG_VALUE_{base_count}": "",
+        f"GIT_CONFIG_KEY_{base_count + 1}": (
+            f"url.https://x-access-token:{token}@github.com/{repo_path}.insteadOf"
+        ),
+        f"GIT_CONFIG_VALUE_{base_count + 1}": https_url,
+    }
+    return extra_env, token, None
+
+
 def cmd_ensure_ctx(args: argparse.Namespace) -> int:
+    token_env_arg = getattr(args, "token_env", None)
+    token_env_explicit = token_env_arg is not None
+    token_env = (token_env_arg if token_env_explicit else DEFAULT_TOKEN_ENV).strip()
+    if token_env and not SECRET_NAME_RE.match(token_env):
+        print(
+            f"error: invalid --token-env '{token_env}'. Expected uppercase letters, digits, "
+            "and underscores (e.g. AGENT_CONTEXT_TOKEN).",
+            file=sys.stderr,
+        )
+        return 2
+
     cache_venv = _default_cache_venv(args.cache_dir)
 
     if not args.source:
@@ -354,10 +430,20 @@ def cmd_ensure_ctx(args: argparse.Namespace) -> int:
         return 1
 
     source = _resolve_install_source(args.source)
+    pip_extra_env, secret_token, auth_err = _github_pip_auth_env(
+        source, token_env, explicit=token_env_explicit
+    )
+    if auth_err:
+        print(auth_err, file=sys.stderr)
+        return 2
+
     venv_ctx = cache_venv / "bin" / "ctx"
 
     if args.dry_run:
-        print(f"would install {source} into {cache_venv}")
+        if secret_token:
+            print(f"would install {source} into {cache_venv} (using ${token_env})")
+        else:
+            print(f"would install {source} into {cache_venv}")
         return 0
 
     venv_python = cache_venv / "bin" / "python"
@@ -402,20 +488,25 @@ def cmd_ensure_ctx(args: argparse.Namespace) -> int:
     pip_cmd.append(source)
 
     try:
-        pip_proc = _run(pip_cmd, timeout=300)
+        if pip_extra_env:
+            pip_proc = _run(pip_cmd, timeout=300, extra_env=pip_extra_env)
+        else:
+            pip_proc = _run(pip_cmd, timeout=300)
     except (OSError, subprocess.TimeoutExpired) as exc:
+        safe_exc = _redact_secret(str(exc), secret_token)
         print(
-            f"error: failed to run pip install for '{source}': {exc}\n"
+            f"error: failed to run pip install for '{source}': {safe_exc}\n"
             "hint: check --source / CTX_INSTALL_SOURCE or try a clean --cache-dir.",
             file=sys.stderr,
         )
         return 1
 
     if pip_proc.returncode != 0:
-        detail = (pip_proc.stderr or pip_proc.stdout or "").strip()
+        detail = _redact_secret((pip_proc.stderr or pip_proc.stdout or "").strip(), secret_token)
         print(f"error: pip install failed for '{source}':\n{detail}", file=sys.stderr)
         print(
-            "hint: if installing from a private GitHub repository, configure git credentials "
+            "hint: if installing from a private GitHub repository, set AGENT_CONTEXT_TOKEN "
+            "(or --token-env <VAR>; pass --token-env \"\" to disable), configure git credentials "
             "(e.g. `gh auth setup-git`), or pass --source /path/to/local/agent-context "
             "(or set CTX_INSTALL_SOURCE).",
             file=sys.stderr,
@@ -1000,6 +1091,154 @@ def cmd_merge_claude_hooks(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# sync-ci-secret
+# --------------------------------------------------------------------------- #
+def cmd_sync_ci_secret(args: argparse.Namespace) -> int:
+    secret_name = (args.secret_name or "").strip()
+    if not SECRET_NAME_RE.match(secret_name):
+        print(
+            f"error: invalid GitHub secret name '{secret_name}'. "
+            "Expected uppercase letters, digits, and underscores (e.g. AGENT_CONTEXT_TOKEN).",
+            file=sys.stderr,
+        )
+        return 2
+
+    raw_token_env = (args.token_env or "").strip()
+    token_env = raw_token_env or secret_name
+    if not SECRET_NAME_RE.match(token_env):
+        print(
+            f"error: invalid --token-env '{token_env}'. "
+            "Expected uppercase letters, digits, and underscores (e.g. AGENT_CONTEXT_TOKEN).",
+            file=sys.stderr,
+        )
+        return 2
+
+    explicit_repo = (args.repo or "").strip()
+    if explicit_repo:
+        m = GITHUB_SLUG_RE.match(explicit_repo)
+        if not m or m.group("owner") in (".", "..") or m.group("repo") in (".", ".."):
+            print(
+                f"error: invalid --repo '{explicit_repo}': expected 'owner/repo'.",
+                file=sys.stderr,
+            )
+            return 2
+        github_repo = explicit_repo
+    else:
+        resolved = _resolve_repo_root(args.repo_root)
+        if resolved is None:
+            return 1
+        repo_root, is_git = resolved
+        if not is_git:
+            print(f"error: {repo_root} is not a git repository; pass --repo owner/repo.", file=sys.stderr)
+            return 1
+        github_repo = _detect_github_repo(repo_root)
+        if not github_repo:
+            print(
+                f"error: could not detect GitHub origin remote for {repo_root}; pass --repo owner/repo.",
+                file=sys.stderr,
+            )
+            return 1
+
+    if not shutil.which("gh"):
+        print(
+            "error: `gh` CLI is not installed; set Actions secret "
+            f"{secret_name} manually on {github_repo}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        list_proc = _run(
+            ["gh", "secret", "list", "--repo", github_repo, "--app", "actions", "--json", "name"],
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"error: failed to list Actions secrets for {github_repo}: {exc}", file=sys.stderr)
+        return 1
+
+    if list_proc.returncode != 0:
+        detail = (list_proc.stderr or list_proc.stdout or "").strip()
+        print(
+            f"error: failed to list Actions secrets for {github_repo}: {detail}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        secrets_list = json.loads(list_proc.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        print(
+            f"error: invalid JSON from `gh secret list` for {github_repo}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not isinstance(secrets_list, list):
+        print(
+            f"error: unexpected output from `gh secret list` for {github_repo}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    already_set = any(
+        isinstance(item, dict) and str(item.get("name", "")).upper() == secret_name.upper()
+        for item in secrets_list
+    )
+    if already_set and not args.force:
+        print(
+            f"sync-ci-secret: {secret_name} is already configured on {github_repo} "
+            "(use --force to overwrite)"
+        )
+        return 0
+
+    token = os.environ.get(token_env, "").strip()
+    if not token:
+        print(
+            f"error: environment variable {token_env} is not set or empty; set it or configure "
+            f"{secret_name} manually in GitHub repository Actions secrets for {github_repo}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if UNSAFE_TOKEN_RE.search(token):
+        print(
+            f"error: environment variable {token_env} contains whitespace or control characters.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.dry_run:
+        verb = "overwrite" if already_set else "set"
+        print(f"would {verb} Actions secret {secret_name} on {github_repo} from ${token_env}")
+        return 0
+
+    try:
+        set_proc = _run(
+            ["gh", "secret", "set", secret_name, "--repo", github_repo, "--app", "actions"],
+            timeout=30,
+            stdin_input=token,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        safe_exc = _redact_secret(str(exc), token)
+        print(
+            f"error: failed to set Actions secret {secret_name} on {github_repo}: {safe_exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if set_proc.returncode != 0:
+        detail = _redact_secret((set_proc.stderr or set_proc.stdout or "").strip(), token)
+        print(
+            f"error: failed to set Actions secret {secret_name} on {github_repo}: {detail}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"configured Actions secret {secret_name} on {github_repo}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 def build_parser() -> argparse.ArgumentParser:
@@ -1016,6 +1255,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ensure = sub.add_parser("ensure-ctx", help="Locate or install the `ctx` CLI.")
     p_ensure.add_argument("--source", default="", help="Override git URL or local checkout path.")
     p_ensure.add_argument("--cache-dir", default="", help="Override cached venv directory.")
+    p_ensure.add_argument(
+        "--token-env",
+        default=None,
+        help=(
+            f"Environment variable holding a GitHub PAT for private git+https installs "
+            f"(default: {DEFAULT_TOKEN_ENV}; pass '' to disable)."
+        ),
+    )
     p_ensure.add_argument(
         "--no-link", action="store_true", help="Do not symlink ~/.local/bin/ctx."
     )
@@ -1037,6 +1284,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="GitHub Actions secret name for installing private agent-context in CI.",
     )
     p_post.set_defaults(func=cmd_post_init)
+
+    p_sync_secret = sub.add_parser(
+        "sync-ci-secret",
+        help="Set a GitHub Actions secret from an environment variable via `gh`.",
+    )
+    p_sync_secret.add_argument("--repo-root", default=".", help="Target repository path.")
+    p_sync_secret.add_argument("--repo", default="", help="Explicit GitHub repo (owner/repo).")
+    p_sync_secret.add_argument(
+        "--secret-name",
+        default=DEFAULT_TOKEN_ENV,
+        help=f"GitHub Actions secret name (default: {DEFAULT_TOKEN_ENV}).",
+    )
+    p_sync_secret.add_argument(
+        "--token-env",
+        default="",
+        help="Source environment variable name (defaults to --secret-name).",
+    )
+    p_sync_secret.add_argument(
+        "--force", action="store_true", help="Overwrite if the Actions secret already exists."
+    )
+    p_sync_secret.add_argument(
+        "--dry-run", action="store_true", help="Print planned action without setting secret."
+    )
+    p_sync_secret.set_defaults(func=cmd_sync_ci_secret)
 
     p_hooks = sub.add_parser(
         "merge-claude-hooks",
