@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".context/hooks/session-start.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
