@@ -57,6 +57,16 @@ INSTALL_STEP_RE = re.compile(
     r"(?:(?:[ \t]*\n)*(?P=indent)[ \t]+[^\n]*(?:\n|\Z))*",
     flags=re.MULTILINE,
 )
+CURATE_STEP_RE = re.compile(
+    r"^(?P<indent>[ \t]*)- name: Run periodic context curation[ \t]*\n"
+    r"(?:(?:[ \t]*\n)*(?P=indent)[ \t]+[^\n]*(?:\n|\Z))*",
+    flags=re.MULTILINE,
+)
+PROVIDER_INTERP_RE = re.compile(
+    r'PROVIDER="\$\{\{\s*inputs\.provider\s*(?:\|\|\s*\'([A-Za-z0-9_-]+)\')?\s*\}\}"'
+)
+DRY_RUN_INTERP_RE = re.compile(r'if \[ "\$\{\{\s*inputs\.dry_run\s*\}\}" = "true" \]; then')
+FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 BARE_YAML_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 YAML_RESERVED_SCALARS = frozenset({"true", "false", "null", "yes", "no", "on", "off", "~"})
 
@@ -752,6 +762,130 @@ def _rewrite_install_step_with_secret(
     return new_text, count > 0
 
 
+def _resolve_pinned_github_source(
+    source: str,
+    token_env_name: str,
+    *,
+    explicit_token_env: bool = False,
+) -> tuple[str | None, str | None, int]:
+    m = PRIVATE_GITHUB_SOURCE_RE.match(source)
+    if not m:
+        return (
+            None,
+            f"error: --pin requires a `git+https://github.com/<owner>/<repo>[.git][@ref]` "
+            f"install source (got '{source}').",
+            2,
+        )
+    https_url = m.group("https_url")
+    repo_path = m.group("repo_path")
+    ref = m.group("ref") or ""
+    fragment = m.group("fragment") or ""
+    owner, repo = repo_path.split("/", 1)
+    if owner in (".", "..") or repo in (".", "..", ".git"):
+        return None, f"error: invalid GitHub repository path '{repo_path}'.", 2
+
+    if ref and FULL_SHA_RE.match(ref.lower()):
+        return source, None, 0
+
+    auth_env, token, auth_err = _github_pip_auth_env(
+        source, token_env_name, explicit=explicit_token_env
+    )
+    if auth_err:
+        return None, auth_err, 2
+
+    cmd = (
+        ["git", "ls-remote", "--", https_url, "HEAD"]
+        if not ref
+        else ["git", "ls-remote", "--", https_url, ref, f"{ref}^{{}}"]
+    )
+    extra_env = {"GIT_TERMINAL_PROMPT": "0", **auth_env}
+    proc = _run(cmd, timeout=30, extra_env=extra_env)
+    if proc.returncode != 0:
+        detail = _redact_secret((proc.stderr or proc.stdout or "").strip(), token)
+        msg = f"error: git ls-remote failed for {https_url}"
+        if detail:
+            msg += f": {detail}"
+        return None, msg, 1
+
+    sha = ""
+    peeled_sha = ""
+    for raw_line in (proc.stdout or "").splitlines():
+        parts = raw_line.split()
+        if len(parts) < 2:
+            continue
+        cand = parts[0].strip().lower()
+        ref_name = parts[1].strip()
+        if ref and (ref_name == f"{ref}^{{}}" or ref_name.endswith("^{}")):
+            peeled_sha = cand
+        elif not sha:
+            sha = cand
+    chosen = peeled_sha or sha
+    if not FULL_SHA_RE.match(chosen):
+        suffix = f" (ref={ref})" if ref else ""
+        return (
+            None,
+            f"error: could not resolve a 40-char commit SHA from git ls-remote for {https_url}{suffix}.",
+            1,
+        )
+
+    pinned = f"git+{https_url}@{chosen}"
+    if fragment:
+        pinned += f"#{fragment}"
+    return pinned, None, 0
+
+
+def _harden_curate_workflow_inputs(workflow_text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        step = match.group(0)
+        step_indent = match.group("indent")
+        has_prov = PROVIDER_INTERP_RE.search(step)
+        has_dry = DRY_RUN_INTERP_RE.search(step)
+        if not has_prov and not has_dry:
+            return step
+
+        to_add: list[str] = []
+        if has_prov and not re.search(r"^[ \t]+INPUT_PROVIDER:", step, flags=re.MULTILINE):
+            to_add.append("INPUT_PROVIDER: ${{ inputs.provider }}")
+        if has_dry and not re.search(r"^[ \t]+INPUT_DRY_RUN:", step, flags=re.MULTILINE):
+            to_add.append("INPUT_DRY_RUN: ${{ inputs.dry_run }}")
+
+        if to_add:
+            env_re = re.compile(
+                r"^(?P<env_indent>[ \t]+)env:[ \t]*(?:#[^\n]*)?\n"
+                r"(?P<body>(?:(?P=env_indent)[ \t]+[^\n]*\n|[ \t]*\n)*)",
+                flags=re.MULTILINE,
+            )
+            env_m = env_re.search(step)
+            if env_m:
+                body = env_m.group("body")
+                key_m = re.search(r"^([ \t]+)[A-Za-z0-9_]+:", body, flags=re.MULTILINE)
+                key_indent = key_m.group(1) if key_m else (env_m.group("env_indent") + "  ")
+                env_insert = "".join(f"{key_indent}{item}\n" for item in to_add)
+                stripped_body = body.rstrip("\n")
+                new_body = (
+                    (stripped_body + "\n" + env_insert) if stripped_body else env_insert
+                )
+                step = step[: env_m.start("body")] + new_body + step[env_m.end("body") :]
+            else:
+                run_m = re.search(r"^[ \t]+run:", step, flags=re.MULTILINE)
+                if run_m:
+                    env_block = (
+                        f"{step_indent}  env:\n"
+                        + "".join(f"{step_indent}    {item}\n" for item in to_add)
+                    )
+                    step = step[: run_m.start()] + env_block + step[run_m.start() :]
+
+        if has_prov:
+            step = PROVIDER_INTERP_RE.sub(
+                lambda m: f'PROVIDER="${{INPUT_PROVIDER:-{m.group(1) or "auto"}}}"', step
+            )
+        if has_dry:
+            step = DRY_RUN_INTERP_RE.sub('if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then', step)
+        return step
+
+    return CURATE_STEP_RE.sub(_repl, workflow_text, count=1)
+
+
 def _ensure_gitignore_entry(gitignore_path: Path, entry: str) -> bool:
     if gitignore_path.exists():
         text = gitignore_path.read_text(encoding="utf-8")
@@ -776,6 +910,17 @@ def cmd_post_init(args: argparse.Namespace) -> int:
         return 1
     repo_root, is_git = resolved
 
+    token_env_arg = getattr(args, "token_env", None)
+    token_env_explicit = token_env_arg is not None
+    token_env = (token_env_arg if token_env_explicit else DEFAULT_TOKEN_ENV).strip()
+    if token_env and not SECRET_NAME_RE.match(token_env):
+        print(
+            f"error: invalid --token-env '{token_env}'. Expected an uppercase environment "
+            "variable name (e.g. AGENT_CONTEXT_TOKEN).",
+            file=sys.stderr,
+        )
+        return 2
+
     explicit_source = bool(args.install_source.strip())
     install_source = args.install_source.strip() if explicit_source else DEFAULT_INSTALL_SOURCE
 
@@ -786,6 +931,16 @@ def cmd_post_init(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if getattr(args, "pin", False):
+        pinned, pin_err, pin_rc = _resolve_pinned_github_source(
+            install_source, token_env, explicit_token_env=token_env_explicit
+        )
+        if pin_err or pinned is None:
+            print(pin_err, file=sys.stderr)
+            return pin_rc
+        install_source = pinned
+        explicit_source = True
 
     docs_url = _derive_docs_url(install_source)
 
@@ -930,6 +1085,7 @@ def cmd_post_init(args: argparse.Namespace) -> int:
                     ".github/workflows/context-curate.yml.",
                     file=sys.stderr,
                 )
+        wf_new = _harden_curate_workflow_inputs(wf_new)
         if _write_if_changed(curate_wf, wf_new):
             modified.append(".github/workflows/context-curate.yml")
 
@@ -1285,6 +1441,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--private-source-secret",
         default="",
         help="GitHub Actions secret name for installing private agent-context in CI.",
+    )
+    p_post.add_argument(
+        "--pin",
+        action="store_true",
+        help="Resolve HEAD/ref via git ls-remote and pin --install-source to a 40-char commit SHA.",
+    )
+    p_post.add_argument(
+        "--token-env",
+        default=None,
+        help=(
+            "Environment variable holding a GitHub PAT for --pin against a private repo "
+            f"(defaults to {DEFAULT_TOKEN_ENV} if set; pass '' to disable)."
+        ),
     )
     p_post.set_defaults(func=cmd_post_init)
 

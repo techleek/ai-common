@@ -634,6 +634,199 @@ class PostInitTests(HelperTestBase):
         self.assertIn("no changes needed", out2)
         self.assertEqual(gi.read_text(encoding="utf-8"), "node_modules/\n.context/.session\n")
 
+    def test_post_init_pin_resolves_sha_with_auth_and_redacts_failures(self):
+        import subprocess
+        from unittest import mock
+
+        self._seed_legacy_files(branch_in_repo="main")
+        pinned_sha = "9922df006ea637b8be1fcb84c062bb5a7a07b949"
+        seen_calls: list[tuple[list[str], dict[str, str] | None]] = []
+        orig_run = helper._run
+
+        def fake_run(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
+            if cmd[:2] == ["git", "ls-remote"]:
+                seen_calls.append((cmd, extra_env))
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=f"{pinned_sha}\tHEAD\n", stderr=""
+                )
+            return orig_run(
+                cmd, cwd=cwd, timeout=timeout, extra_env=extra_env, stdin_input=stdin_input
+            )
+
+        self.addCleanup(os.environ.pop, "CUSTOM_PAT", None)
+        os.environ["CUSTOM_PAT"] = "ghp_super_secret_token_999"
+        with mock.patch.object(helper, "_run", side_effect=fake_run):
+            rc, out, err = self.run_helper(
+                "post-init",
+                "--repo-root",
+                str(self.repo),
+                "--pin",
+                "--token-env",
+                "CUSTOM_PAT",
+                "--private-source-secret",
+                "AGENT_CONTEXT_TOKEN",
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(seen_calls), 1)
+        cmd, extra_env = seen_calls[0]
+        self.assertEqual(
+            cmd, ["git", "ls-remote", "--", "https://github.com/techleek/agent-context.git", "HEAD"]
+        )
+        self.assertEqual(extra_env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(extra_env["GIT_CONFIG_COUNT"], "2")
+        self.assertIn("ghp_super_secret_token_999", extra_env["GIT_CONFIG_KEY_1"])
+
+        expected_src = f"git+https://github.com/techleek/agent-context.git@{pinned_sha}"
+        curate_text = (self.repo / ".github/workflows/context-curate.yml").read_text(
+            encoding="utf-8"
+        )
+        validate_text = (self.repo / ".github/workflows/context-validate.yml").read_text(
+            encoding="utf-8"
+        )
+        wrapper_text = (self.repo / ".agents/skills/agent-context/scripts/ctx").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(expected_src, curate_text)
+        self.assertIn("AGENT_CONTEXT_TOKEN", curate_text)
+        self.assertIn(expected_src, validate_text)
+        self.assertIn(expected_src, wrapper_text)
+        self.assertIn(".github/workflows/context-curate.yml", out)
+
+        # Public/default pin without secret still pins both workflows and wrapper, and redacts token on failure
+        def fake_fail(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
+            if cmd[:2] == ["git", "ls-remote"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    128,
+                    stdout="",
+                    stderr="fatal: auth failed with https://x-access-token:ghp_super_secret_token_999@github.com",
+                )
+            return orig_run(
+                cmd, cwd=cwd, timeout=timeout, extra_env=extra_env, stdin_input=stdin_input
+            )
+
+        shutil.rmtree(self.repo)
+        self.repo.mkdir()
+        self._seed_legacy_files(branch_in_repo="main")
+        with mock.patch.object(helper, "_run", side_effect=fake_fail):
+            rc_fail, _, err_fail = self.run_helper(
+                "post-init",
+                "--repo-root",
+                str(self.repo),
+                "--pin",
+                "--token-env",
+                "CUSTOM_PAT",
+            )
+        self.assertEqual(rc_fail, 1)
+        self.assertIn("***", err_fail)
+        self.assertNotIn("ghp_super_secret_token_999", err_fail)
+
+    def test_post_init_pin_preserves_existing_sha_and_rejects_bad_sha(self):
+        import subprocess
+        from unittest import mock
+
+        self._seed_legacy_files(branch_in_repo="main")
+        pinned_sha = "a" * 40
+        pinned_src = f"git+https://github.com/techleek/agent-context.git@{pinned_sha}"
+        orig_run = helper._run
+
+        def fail_if_ls_remote(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
+            if cmd[:2] == ["git", "ls-remote"]:
+                raise AssertionError(
+                    "git ls-remote should not be called when already pinned to 40-hex SHA"
+                )
+            return orig_run(
+                cmd, cwd=cwd, timeout=timeout, extra_env=extra_env, stdin_input=stdin_input
+            )
+
+        with mock.patch.object(helper, "_run", side_effect=fail_if_ls_remote):
+            rc, _, err = self.run_helper(
+                "post-init",
+                "--repo-root",
+                str(self.repo),
+                "--install-source",
+                pinned_src,
+                "--pin",
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn(
+            pinned_src,
+            (self.repo / ".agents/skills/agent-context/scripts/ctx").read_text(encoding="utf-8"),
+        )
+
+        # Invalid/short SHA returned by git ls-remote fails non-zero before modifying files
+        shutil.rmtree(self.repo)
+        self.repo.mkdir()
+        self._seed_legacy_files(branch_in_repo="main")
+        before_wrap = (self.repo / ".agents/skills/agent-context/scripts/ctx").read_text(
+            encoding="utf-8"
+        )
+
+        def fake_bad_sha(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
+            if cmd[:2] == ["git", "ls-remote"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="deadbeef\tHEAD\n", stderr="")
+            return orig_run(
+                cmd, cwd=cwd, timeout=timeout, extra_env=extra_env, stdin_input=stdin_input
+            )
+
+        with mock.patch.object(helper, "_run", side_effect=fake_bad_sha):
+            rc_bad, _, err_bad = self.run_helper(
+                "post-init", "--repo-root", str(self.repo), "--pin"
+            )
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("40-char commit SHA", err_bad)
+        self.assertEqual(
+            (self.repo / ".agents/skills/agent-context/scripts/ctx").read_text(encoding="utf-8"),
+            before_wrap,
+        )
+
+    def test_post_init_hardens_curate_workflow_inputs_idempotently(self):
+        self._seed_legacy_files(branch_in_repo="main")
+        curate_path = self.repo / ".github/workflows/context-curate.yml"
+        curate_path.write_text(
+            "name: Curate Agent Context\n\n"
+            "jobs:\n"
+            "  curate:\n"
+            "    steps:\n"
+            "      - name: Checkout repository\n"
+            "        uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          ref: main\n\n"
+            "      - name: Install agent-context CLI\n"
+            "        run: |\n"
+            '          pip install "git+https://github.com/techleek/agent-context.git"\n\n'
+            "      - name: Run periodic context curation\n"
+            "        env:\n"
+            "          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n"
+            "          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}\n"
+            "        run: |\n"
+            '          PROVIDER="${{ inputs.provider || \'heuristic\' }}"\n'
+            '          if [ "${{ inputs.dry_run }}" = "true" ]; then\n'
+            '            ctx curate --provider "$PROVIDER" --dry-run\n'
+            "          else\n"
+            '            ctx curate --provider "$PROVIDER" --open-pr\n'
+            "          fi\n",
+            encoding="utf-8",
+        )
+        (self.repo / ".gitignore").write_text(".context/.session/\n", encoding="utf-8")
+
+        rc1, out1, err1 = self.run_helper("post-init", "--repo-root", str(self.repo))
+        self.assertEqual(rc1, 0, err1)
+        self.assertIn(".github/workflows/context-curate.yml", out1)
+        updated = curate_path.read_text(encoding="utf-8")
+        self.assertIn("          INPUT_PROVIDER: ${{ inputs.provider }}", updated)
+        self.assertIn("          INPUT_DRY_RUN: ${{ inputs.dry_run }}", updated)
+        self.assertIn('          PROVIDER="${INPUT_PROVIDER:-heuristic}"', updated)
+        self.assertIn('          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then', updated)
+        run_section = updated.split("run: |", 2)[-1]
+        self.assertNotIn("${{ inputs.", run_section)
+
+        # Second run is strictly idempotent.
+        rc2, out2, err2 = self.run_helper("post-init", "--repo-root", str(self.repo))
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("no changes needed", out2)
+        self.assertEqual(curate_path.read_text(encoding="utf-8"), updated)
+
 
 class MergeClaudeHooksTests(HelperTestBase):
     def test_creates_settings_with_umask_mode_and_warns_until_scripts_exist(self):
