@@ -26,7 +26,7 @@ import sys
 import tempfile
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 CANONICAL_REPO_SLUG = "techleek/agent-context"
 DEFAULT_INSTALL_SOURCE = f"git+https://github.com/{CANONICAL_REPO_SLUG}.git"
@@ -34,21 +34,48 @@ DEFAULT_INSTALL_SOURCE = f"git+https://github.com/{CANONICAL_REPO_SLUG}.git"
 # and `templates/skill.py` still emit `ericlee88/agent-context` until updated upstream.
 LEGACY_REPO_SLUG = "ericlee88/agent-context"
 DEFAULT_TOKEN_ENV = "AGENT_CONTEXT_TOKEN"
-# Tuple of (provider, actions_secret_name, explicit_provider_env_vars).
-# `--provider auto` only scans the canonical actions_secret_name env var
+
+
+class LlmProviderSpec(NamedTuple):
+    provider: str
+    secret_name: str
+    explicit_envs: tuple[str, ...]
+    label: str
+    key_url: str
+
+
+# `--provider auto` only scans the canonical secret_name env var
 # (never generic GOOGLE_API_KEY, which may belong to unrelated GCP/Maps services).
-LLM_PROVIDER_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("anthropic", "ANTHROPIC_API_KEY", ("ANTHROPIC_API_KEY",)),
-    ("openai", "OPENAI_API_KEY", ("OPENAI_API_KEY",)),
-    ("gemini", "GEMINI_API_KEY", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+LLM_PROVIDER_SPECS: tuple[LlmProviderSpec, ...] = (
+    LlmProviderSpec(
+        "anthropic",
+        "ANTHROPIC_API_KEY",
+        ("ANTHROPIC_API_KEY",),
+        "Anthropic",
+        "https://console.anthropic.com/settings/keys",
+    ),
+    LlmProviderSpec(
+        "openai",
+        "OPENAI_API_KEY",
+        ("OPENAI_API_KEY",),
+        "OpenAI",
+        "https://platform.openai.com/api-keys",
+    ),
+    LlmProviderSpec(
+        "gemini",
+        "GEMINI_API_KEY",
+        ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        "Google Gemini (free tier available)",
+        "https://aistudio.google.com/apikey",
+    ),
 )
-LLM_PROVIDERS: tuple[str, ...] = tuple(prov for prov, _, _ in LLM_PROVIDER_SPECS)
-LLM_SECRET_NAMES: tuple[str, ...] = tuple(secret for _, secret, _ in LLM_PROVIDER_SPECS)
+LLM_PROVIDERS: tuple[str, ...] = tuple(spec.provider for spec in LLM_PROVIDER_SPECS)
+LLM_SECRET_NAMES: tuple[str, ...] = tuple(spec.secret_name for spec in LLM_PROVIDER_SPECS)
 LLM_ENV_VARS: tuple[str, ...] = tuple(
-    dict.fromkeys(env for _, _, envs in LLM_PROVIDER_SPECS for env in envs)
+    dict.fromkeys(env for spec in LLM_PROVIDER_SPECS for env in spec.explicit_envs)
 )
 LLM_PROVIDER_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
-    prov: (secret, envs) for prov, secret, envs in LLM_PROVIDER_SPECS
+    spec.provider: (spec.secret_name, spec.explicit_envs) for spec in LLM_PROVIDER_SPECS
 }
 EXIT_NO_LLM_KEY = 3
 SESSION_START_CMD = ".context/hooks/session-start.sh"
@@ -302,6 +329,35 @@ def _maybe_link_local_bin(ctx_exe: Path, *, no_link: bool) -> None:
         print(f"warning: could not symlink {local_ctx}: {exc}", file=sys.stderr)
 
 
+def _format_llm_key_guide(provider: str | None = None) -> str:
+    if provider and provider != "auto":
+        for spec in LLM_PROVIDER_SPECS:
+            if spec.provider == provider:
+                return (
+                    f"Create a {spec.label} key ({spec.secret_name}) at {spec.key_url}, "
+                    "save it as a raw environment variable (never paste keys in chat), and retry."
+                )
+    lines = ["Create an API key at one of the providers below (never paste keys in chat):"]
+    for spec in LLM_PROVIDER_SPECS:
+        lines.append(f"  - {spec.label} ({spec.secret_name}): {spec.key_url}")
+    lines.append(
+        "Store it as a raw environment variable (cloud prompt or `export <KEY>=...`) and re-run "
+        "`sync-llm-secret`, or add it directly in GitHub Actions secrets."
+    )
+    return "\n".join(lines)
+
+
+def _detect_current_branch(repo_root: Path) -> str:
+    try:
+        proc = _run(["git", "-C", str(repo_root), "symbolic-ref", "--short", "HEAD"], timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"warning: git symbolic-ref HEAD failed: {exc}", file=sys.stderr)
+        return ""
+    if proc.returncode == 0:
+        return proc.stdout.strip()
+    return ""
+
+
 # --------------------------------------------------------------------------- #
 # inspect
 # --------------------------------------------------------------------------- #
@@ -341,6 +397,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "is_git_repo": is_git,
         "github_repo": _detect_github_repo(repo_root) if is_git else "",
         "default_branch": _detect_default_branch(repo_root) if is_git else "main",
+        "current_branch": _detect_current_branch(repo_root) if is_git else "",
         "dirty": _is_dirty(repo_root) if is_git else False,
         "already_initialized": (repo_root / ".context" / "config.toml").exists(),
         "existing_files": existing_files,
@@ -1684,7 +1741,9 @@ def cmd_sync_llm_secret(args: argparse.Namespace) -> int:
         return 1
     repo_secrets, org_secrets = listed
     all_secrets = repo_secrets | org_secrets
-    configured = [secret for _, secret, _ in LLM_PROVIDER_SPECS if secret.upper() in all_secrets]
+    configured = [
+        spec.secret_name for spec in LLM_PROVIDER_SPECS if spec.secret_name.upper() in all_secrets
+    ]
 
     chosen_secret = ""
     chosen_env = ""
@@ -1700,11 +1759,11 @@ def cmd_sync_llm_secret(args: argparse.Namespace) -> int:
             )
             return 0
 
-        for _, secret_name, _ in LLM_PROVIDER_SPECS:
-            candidate = os.environ.get(secret_name, "").strip()
+        for spec in LLM_PROVIDER_SPECS:
+            candidate = os.environ.get(spec.secret_name, "").strip()
             if candidate:
-                chosen_secret = secret_name
-                chosen_env = secret_name
+                chosen_secret = spec.secret_name
+                chosen_env = spec.secret_name
                 token = candidate
                 break
 
@@ -1718,9 +1777,8 @@ def cmd_sync_llm_secret(args: argparse.Namespace) -> int:
             checked_list = ", ".join(LLM_SECRET_NAMES)
             print(
                 f"error: no LLM API key environment variable is set (checked {checked_list}); "
-                f"set one and retry, or add {secrets_display} manually in GitHub Actions "
-                f"secrets for {github_repo} (without a key, curation runs in deterministic "
-                f"`heuristic` mode).{google_hint}",
+                f"without a key, curation falls back to deterministic `heuristic` mode.{google_hint}\n"
+                f"{_format_llm_key_guide()}",
                 file=sys.stderr,
             )
             return EXIT_NO_LLM_KEY
@@ -1768,9 +1826,10 @@ def cmd_sync_llm_secret(args: argparse.Namespace) -> int:
                     "pass --provider gemini to sync it as GEMINI_API_KEY)"
                 )
             print(
-                f"error: environment variable {checked} is not set or empty; set it or add "
+                f"error: environment variable {checked} is not set or empty; add "
                 f"{secrets_display} manually in GitHub Actions secrets for {github_repo} "
-                f"(without a key, curation runs in deterministic `heuristic` mode).{google_hint}",
+                f"(without a key, curation falls back to deterministic `heuristic` mode).{google_hint}\n"
+                f"{_format_llm_key_guide(effective_provider)}",
                 file=sys.stderr,
             )
             return EXIT_NO_LLM_KEY
@@ -1784,7 +1843,11 @@ def cmd_sync_llm_secret(args: argparse.Namespace) -> int:
 
     other_configured = [s for s in configured if s != chosen_secret]
     if other_configured:
-        resulting = [s for _, s, _ in LLM_PROVIDER_SPECS if s == chosen_secret or s in configured]
+        resulting = [
+            spec.secret_name
+            for spec in LLM_PROVIDER_SPECS
+            if spec.secret_name == chosen_secret or spec.secret_name in configured
+        ]
         preferred = resulting[0]
         print(
             f"warning: {github_repo} will have multiple LLM secrets ({', '.join(resulting)}); "
