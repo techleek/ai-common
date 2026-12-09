@@ -30,7 +30,7 @@ Review the JSON output before making changes:
 - **GitHub remote & default branch**: Check `github_repo` (`owner/repo`) and `default_branch` (`main`, `master`, etc.).
 - **Existing `AGENTS.md` (`agents_md_chars`)**: Default budget is `8000` chars (`budgets.top_level_chars`). If existing `AGENTS.md` is close to or above `8000` chars, plan to raise `top_level_chars` in `.context/config.toml` or move long prose into linked docs before validating.
 - **Existing `CLAUDE.md` & harness hooks**: If `CLAUDE.md` is already a real non-managed file, `ctx sync` preserves it and appends a managed `@AGENTS.md` block rather than replacing it with a symlink. With `agent-context >= 0.2.0` (`ctx hook --help` succeeds), `ctx hooks --harnesses ...` merges JSON non-destructively across `.claude/settings.json`, `.agents/hooks.json`, `.cursor/hooks.json`, and `.codex/hooks.json` (while removing legacy `session-start.sh`/`stop-gate.sh` entries). Preserve `install_helper.py merge-claude-hooks` only when running pre-0.2 `ctx`.
-- **Python, `ctx`, & token availability**: Verify `python_ok` (`Python 3.11+`), check whether `ctx_path` is already present, and check `env.AGENT_CONTEXT_TOKEN` (`true` means `ensure-ctx` and `sync-ci-secret` can authenticate against private `techleek/agent-context` without extra setup).
+- **Python, `ctx`, & token availability**: Verify `python_ok` (`Python 3.11+`), check whether `ctx_path` is already present, and check the `env` booleans: `env.AGENT_CONTEXT_TOKEN` (`true` means `ensure-ctx` and `sync-ci-secret` can authenticate against private `techleek/agent-context` without extra setup) plus LLM API key availability (`env.ANTHROPIC_API_KEY`, `env.OPENAI_API_KEY`, `env.GEMINI_API_KEY`, `env.GOOGLE_API_KEY`).
 - **Existing `agent-context` issues (if `github_repo` is set)**: Run `gh issue list --label agent-context --state open` (when `gh` is available) so you know if proposal threads already exist before seeding new ones.
 
 ## Step 1 — Confirm configuration (ask only when needed)
@@ -39,8 +39,8 @@ Propose sensible defaults from `inspect` and ask the user only for choices that 
 
 1. **Discussion medium**: Default `github-issues` when `github_repo` is non-empty, otherwise `local` (`.context/discussions.json`). Ask if the user prefers `github-discussions` (requires GitHub Discussions enabled in repo settings) or `local`.
 2. **Harnesses**: Default `all` (`claude`, `cursor`, `skill`), creating `CLAUDE.md -> AGENTS.md`, `.cursor/rules/ctx-*`, `.agents/skills/agent-context/` (with self-bootstrapping `scripts/ctx`), and `.claude/skills/agent-context`.
-3. **GitHub Actions workflows & SHA pinning**: Enabled by default when `github_repo` is present (`--no-workflows` for local/non-GitHub repos). Recommend pinning `agent-context` to an immutable commit SHA via `post-init --pin` so privileged workflows (`context-curate.yml`) do not float on `main`.
-4. **Curation LLM provider (`[llm] provider`)**: Keep default `auto` (uses `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` when present in CI and falls back automatically to deterministic `heuristic` mode when no key is configured). Switch to `heuristic` only if the user explicitly wants zero-LLM curation even when API keys are set.
+3. **GitHub Actions workflows & SHA pinning**: Enabled by default when `github_repo` is present (`--no-workflows` for local/non-GitHub repos). Recommend pinning `agent-context` to an immutable commit SHA via `post-init --pin` so privileged workflows (`context-curate.yml`) do not float on `main`. When `gh` is available with repository admin access, `install_helper.py enable-actions-pr` automates enabling **Allow GitHub Actions to create and approve pull requests** while preserving default permissions (`read`).
+4. **Curation LLM provider (`[llm] provider`) & first-time key setup**: Keep default `auto` (uses `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` when present in CI and falls back automatically to deterministic `heuristic` mode when no key is configured). Switch to `heuristic` only if the user explicitly wants zero-LLM curation even when API keys are set. When generating workflows and no LLM key exists yet on the repo or in the environment, offer first-time setup without ever asking the user to paste a secret in chat: in cloud sessions with secure credential prompts, request a **raw** environment variable secret (never a proxy-swapped HTTP header secret) for `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`; in local CLI sessions, share the provider's API key page (`https://console.anthropic.com/settings/keys`, `https://platform.openai.com/api-keys`, or `https://aistudio.google.com/apikey`) and have them export the key in their shell so `sync-llm-secret` can upload it (or add it directly in GitHub Actions secrets).
 5. **Session hooks**: Ask before wiring harness hooks. Recommend concurrency-safe per-session hooks (`ctx hooks --harnesses all` or a subset of `claude,antigravity,cursor,codex`), which gate `git push` / `gh pr create` via `PreToolUse`/`beforeShellExecution` (`--if-touched`) with zero overhead on read-only or iterative turns and no clone-wide `.git/hooks/pre-push` blocking human pushes. Note that `--with-stop` and `--git-pre-push` are opt-in, and Codex CLI prompts once via `/hooks` to trust new `.codex/hooks.json` entries.
 6. **Private `agent-context` CI secret**: `techleek/agent-context` may be a private repository. If generating GitHub Actions workflows, ask whether CI needs a token secret (for example `AGENT_CONTEXT_TOKEN`) passed via `post-init --private-source-secret AGENT_CONTEXT_TOKEN`. If `AGENT_CONTEXT_TOKEN` is already set in the environment and `gh` is available, `install_helper.py sync-ci-secret` can configure the repository's Actions secret automatically.
 7. **Optional initial seeding**: Ask if the user wants 3–6 initial architectural/workflow facts proposed and curated right away.
@@ -94,6 +94,21 @@ python3 SKILL_DIR/scripts/install_helper.py sync-ci-secret \
   --secret-name AGENT_CONTEXT_TOKEN
 ```
 
+When GitHub Actions workflows are enabled and `gh` is available, automate the repository's Actions PR permission and LLM curation secret too:
+
+```bash
+python3 SKILL_DIR/scripts/install_helper.py enable-actions-pr \
+  --repo-root "$REPO_ROOT"
+python3 SKILL_DIR/scripts/install_helper.py sync-llm-secret \
+  --repo-root "$REPO_ROOT"
+```
+
+- `enable-actions-pr` preserves default permissions (`read` recommended; warns while preserving if already `write`) and turns on **Allow GitHub Actions to create and approve pull requests** (if it fails due to missing admin permissions, report that manual step in Step 6).
+- `sync-llm-secret` skips cleanly if `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` is already configured on the repository; otherwise it syncs the first available key from the environment (mapping `GOOGLE_API_KEY` to `GEMINI_API_KEY`). If it exits non-zero because no key is configured on the repo or in the environment, offer **first-time LLM key setup** (or deterministic `heuristic` mode):
+  - Never ask the user to paste an API key in chat.
+  - In cloud sessions that support credential prompts, request a **raw** environment variable secret (never a proxy-swapped HTTP header secret) for the user's chosen key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`), then re-run `sync-llm-secret`.
+  - In local CLI sessions, share the provider link (`https://console.anthropic.com/settings/keys`, `https://platform.openai.com/api-keys`, or `https://aistudio.google.com/apikey`), ask the user to export the key in their shell (`export ANTHROPIC_API_KEY=...`) and re-run `sync-llm-secret` (or add it in GitHub → Settings → Secrets and variables → Actions).
+
 ## Step 4 — Install hooks safely (if requested)
 
 With `agent-context >= 0.2.0` (`"$CTX" hook --help >/dev/null 2>&1` succeeds), run `ctx hooks` with the selected harnesses (typically `claude,antigravity,cursor,codex` or `all`). This installs `.context/hooks/ctx-hook.sh` and merges non-destructively into `.claude/settings.json`, `.agents/hooks.json`, `.cursor/hooks.json`, and `.codex/hooks.json` without creating a clone-wide `.git/hooks/pre-push` gate (pass `--with-stop` or `--git-pre-push` only if explicitly requested):
@@ -130,9 +145,9 @@ python3 SKILL_DIR/scripts/install_helper.py merge-claude-hooks [--no-stop]
 2. Verify all generated symlinks (`CLAUDE.md`, `.claude/skills/agent-context`, `.cursor/rules/ctx-*`) resolve to valid targets (`ls -la`, `readlink`) and review `git status`.
 3. Report concisely to the user:
    - Files created or modified.
-   - Manual GitHub repository settings needed (refer to `references/configuration.md`):
-     - Keep Actions default permissions at **Read repository contents and packages permissions** and enable **Allow GitHub Actions to create and approve pull requests**.
-     - Add an LLM secret (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`), or note that `heuristic` mode runs without a key.
+   - GitHub repository settings configured vs. remaining manual steps (refer to `references/configuration.md`):
+     - Confirm **Allow GitHub Actions to create and approve pull requests** (and default permissions preserved as `read`) if `enable-actions-pr` succeeded—or report enabling it in **Settings → Actions → General** as a manual step only if `enable-actions-pr` was skipped or failed.
+     - Confirm whichever LLM secret is configured (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`) if `sync-llm-secret` succeeded—or note that `[llm] provider = "auto"` runs in deterministic `heuristic` mode until a key is configured (including how to add one via raw secret prompt, provider API key URL + shell export, or GitHub Actions secrets).
      - Confirm `AGENT_CONTEXT_TOKEN` was synced via `sync-ci-secret`—or remind the user to add it (fine-grained PAT with `Contents: Read` on `techleek/agent-context`) if `sync-ci-secret` was not run.
      - Enable GitHub Discussions (and optional `Agent Context` category) if using `github-discussions`.
    - Remind the user to review `git diff` and commit the bootstrapped files.
