@@ -36,9 +36,9 @@ When `.github/workflows/context-curate.yml` and `.github/workflows/context-valid
    - Create a fine-grained PAT with read-only **Contents** access to `techleek/agent-context`.
    - Save it as `AGENT_CONTEXT_TOKEN` in the target repo's Actions secrets (either via `install_helper.py sync-ci-secret` when `$AGENT_CONTEXT_TOKEN` is in your environment, or manually in GitHub Actions secrets).
    - The generated workflow omits `pip install -e .` (so PR-controlled `pyproject.toml` files cannot execute with the PAT in `env`) and passes the token via in-memory `GIT_CONFIG_COUNT=1` / `GIT_CONFIG_KEY_0=...insteadOf` against the stripped base repo URL (never written to `~/.gitconfig` or printed in `pip` URLs).
-4. **Supply-chain pinning for privileged CI workflows (recommended)**:
-   - `context-curate.yml` runs with `contents: write`, `pull-requests: write`, and LLM secrets. For stricter supply-chain control, pin `agent-context` to an immutable tag or commit SHA:
-     `install_helper.py post-init --install-source git+https://github.com/techleek/agent-context.git@<commit-sha>`.
+4. **Supply-chain pinning & input hardening for privileged CI workflows (recommended)**:
+   - `context-curate.yml` runs with `contents: write`, `pull-requests: write`, and LLM secrets. Run `install_helper.py post-init --pin` (resolves `HEAD` via `git ls-remote` using `$AGENT_CONTEXT_TOKEN` when private) or pass `--install-source git+https://github.com/techleek/agent-context.git@<commit-sha>` to pin both workflows and `.agents/skills/agent-context/scripts/ctx` to an immutable commit SHA.
+   - `install_helper.py post-init` also hardens `context-curate.yml` by moving `${{ inputs.provider }}` and `${{ inputs.dry_run }}` into step `env:` (`INPUT_PROVIDER` / `INPUT_DRY_RUN`) rather than interpolating them inside `run:`.
 
 ### Avoiding Per-Repo PAT Copy-Paste
 
@@ -66,7 +66,7 @@ GitHub personal accounts do not support account-wide Actions secrets. Options to
 - **`.agents/skills/agent-context/`**:
   - Contains `SKILL.md` and executable `scripts/ctx`, plus relative symlink `.claude/skills/agent-context -> ../../.agents/skills/agent-context`.
   - In fresh VMs where `ctx` is not on `PATH`, `.agents/skills/agent-context/scripts/ctx` auto-links `~/.local/bin/ctx` (disable with `CTX_NO_AUTO_LINK=1`) and bootstraps an isolated cache venv if needed. In `agent-context >= 0.2.0`, `scripts/ctx start` no longer auto-installs a clone-wide `.git/hooks/pre-push` gate (pre-0.2 versions armed `.git/hooks/pre-push` unless `CTX_NO_AUTO_HOOK=1`).
-  - Because upstream `ctx sync` and `ctx curate` regenerate `scripts/ctx` using `DEFAULT_INSTALL_SOURCE`, re-run `install_helper.py post-init` after running `ctx sync` or `ctx curate` locally whenever custom `--install-source` or `--private-source-secret` settings are used.
+  - Because upstream `ctx sync` and `ctx curate` regenerate `scripts/ctx` using `DEFAULT_INSTALL_SOURCE`, re-run `install_helper.py post-init` (with `--pin` / `--install-source` / `--private-source-secret` if used) after running `ctx sync` or `ctx curate` locally.
 
 ## 4. MCP Server Setup (`.mcp.json`)
 
@@ -98,6 +98,7 @@ verify_command = ""  # e.g. "pytest -q" — must pass before `ctx close` succeed
 
 - **Per-session state**: Named sessions (via `CTX_SESSION_ID`, `--session`, or harness hook session IDs) store state under `.git/ctx/sessions/<id>.json` with sidecar file locking, leaving concurrent sessions isolated and un-touched/manual pushes unblocked.
 - **Multi-harness lifecycle hooks (`agent-context >= 0.2.0`)**: `ctx hooks --harnesses claude,antigravity,cursor,codex` (or `--harnesses all`) installs `.context/hooks/ctx-hook.sh` and merges non-destructively into `.claude/settings.json`, `.agents/hooks.json`, `.cursor/hooks.json`, and `.codex/hooks.json`:
+  - **Clean `.context/hooks/`**: Multi-harness `>= 0.2.0` setups only need `.context/hooks/ctx-hook.sh`. Deprecated `.context/hooks/session-start.sh`, `.context/hooks/stop-gate.sh`, and `.context/hooks/claude-settings.example.json` are only needed for `--git-pre-push` or manual legacy setups.
   - **Default gate (`PreToolUse` / `beforeShellExecution`)**: Intercepts `git push` and `gh pr create` with `--if-touched` only when that session modified non-context code without running `ctx close`, incurring zero turn cost on read-only or iterative turns.
   - **Automatic upgrade & fail-open behavior**: Upgrading `.claude/settings.json` strips legacy `session-start.sh`/`stop-gate.sh` entries automatically, and `.context/hooks/ctx-hook.sh` probes `ctx hook --help` so environments lacking `agent-context >= 0.2.0` fail open cleanly.
   - **Opt-in gates**: Pass `--with-stop` for `Stop` gates or `--git-pre-push` for the legacy clone-wide `.git/hooks/pre-push` hook.

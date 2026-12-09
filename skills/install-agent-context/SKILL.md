@@ -39,10 +39,11 @@ Propose sensible defaults from `inspect` and ask the user only for choices that 
 
 1. **Discussion medium**: Default `github-issues` when `github_repo` is non-empty, otherwise `local` (`.context/discussions.json`). Ask if the user prefers `github-discussions` (requires GitHub Discussions enabled in repo settings) or `local`.
 2. **Harnesses**: Default `all` (`claude`, `cursor`, `skill`), creating `CLAUDE.md -> AGENTS.md`, `.cursor/rules/ctx-*`, `.agents/skills/agent-context/` (with self-bootstrapping `scripts/ctx`), and `.claude/skills/agent-context`.
-3. **GitHub Actions workflows**: Enabled by default when `github_repo` is present (`--no-workflows` for local/non-GitHub repos).
-4. **Session hooks**: Ask before wiring harness hooks. Recommend concurrency-safe per-session hooks (`ctx hooks --harnesses all` or a subset of `claude,antigravity,cursor,codex`), which gate `git push` / `gh pr create` via `PreToolUse`/`beforeShellExecution` (`--if-touched`) with zero overhead on read-only or iterative turns and no clone-wide `.git/hooks/pre-push` blocking human pushes. Note that `--with-stop` and `--git-pre-push` are opt-in, and Codex CLI prompts once via `/hooks` to trust new `.codex/hooks.json` entries.
-5. **Private `agent-context` CI secret**: `techleek/agent-context` may be a private repository. If generating GitHub Actions workflows, ask whether CI needs a token secret (for example `AGENT_CONTEXT_TOKEN`) passed via `post-init --private-source-secret AGENT_CONTEXT_TOKEN`. If `AGENT_CONTEXT_TOKEN` is already set in the environment and `gh` is available, `install_helper.py sync-ci-secret` can configure the repository's Actions secret automatically.
-6. **Optional initial seeding**: Ask if the user wants 3–6 initial architectural/workflow facts proposed and curated right away.
+3. **GitHub Actions workflows & SHA pinning**: Enabled by default when `github_repo` is present (`--no-workflows` for local/non-GitHub repos). Recommend pinning `agent-context` to an immutable commit SHA via `post-init --pin` so privileged workflows (`context-curate.yml`) do not float on `main`.
+4. **Curation LLM provider (`[llm] provider`)**: Keep default `auto` (uses `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` when present in CI and falls back automatically to deterministic `heuristic` mode when no key is configured). Switch to `heuristic` only if the user explicitly wants zero-LLM curation even when API keys are set.
+5. **Session hooks**: Ask before wiring harness hooks. Recommend concurrency-safe per-session hooks (`ctx hooks --harnesses all` or a subset of `claude,antigravity,cursor,codex`), which gate `git push` / `gh pr create` via `PreToolUse`/`beforeShellExecution` (`--if-touched`) with zero overhead on read-only or iterative turns and no clone-wide `.git/hooks/pre-push` blocking human pushes. Note that `--with-stop` and `--git-pre-push` are opt-in, and Codex CLI prompts once via `/hooks` to trust new `.codex/hooks.json` entries.
+6. **Private `agent-context` CI secret**: `techleek/agent-context` may be a private repository. If generating GitHub Actions workflows, ask whether CI needs a token secret (for example `AGENT_CONTEXT_TOKEN`) passed via `post-init --private-source-secret AGENT_CONTEXT_TOKEN`. If `AGENT_CONTEXT_TOKEN` is already set in the environment and `gh` is available, `install_helper.py sync-ci-secret` can configure the repository's Actions secret automatically.
+7. **Optional initial seeding**: Ask if the user wants 3–6 initial architectural/workflow facts proposed and curated right away.
 
 ## Step 2 — Ensure the `ctx` CLI is available
 
@@ -72,16 +73,18 @@ For an **already-initialized repository** (`already_initialized: true`):
 "$CTX" sync --harnesses <harnesses> --save
 ```
 
-Then run `post-init` to rewrite legacy `ericlee88/agent-context` URLs to `techleek/agent-context`, align `default_branch` in `.context/config.toml` and `context-curate.yml`, add `permissions: contents: read` to `context-validate.yml`, add `.context/.session/` to `.gitignore`, and optionally wire private CI auth:
+Then run `post-init` (pass `--pin` when CI workflows are enabled) to resolve and pin the 40-char commit SHA, rewrite legacy `ericlee88/agent-context` URLs to `techleek/agent-context`, align `default_branch` in `.context/config.toml` and `context-curate.yml`, harden `context-curate.yml` inputs via step `env:` (`INPUT_PROVIDER` / `INPUT_DRY_RUN`), add `permissions: contents: read` to `context-validate.yml`, add `.context/.session/` to `.gitignore`, and optionally wire private CI auth:
 
 ```bash
 python3 SKILL_DIR/scripts/install_helper.py post-init \
+  --pin \
+  [--token-env AGENT_CONTEXT_TOKEN] \
   [--install-source <remote-git-url>] \
   [--default-branch <branch>] \
   [--private-source-secret AGENT_CONTEXT_TOKEN]
 ```
 
-`post-init` never inherits ambient `CTX_INSTALL_SOURCE` (so local paths do not leak into CI) and only rewrites non-legacy URLs when `--install-source` is passed explicitly.
+`post-init` never inherits ambient `CTX_INSTALL_SOURCE` (so local paths do not leak into CI) and only rewrites non-legacy URLs when `--install-source` or `--pin` is passed.
 
 If you passed `--private-source-secret AGENT_CONTEXT_TOKEN` and `$AGENT_CONTEXT_TOKEN` is available in the environment, sync the repository's Actions secret via `gh` (skips cleanly if already configured; pass `--force` to overwrite; sends the secret over stdin without exposing it in command arguments):
 
@@ -99,6 +102,8 @@ With `agent-context >= 0.2.0` (`"$CTX" hook --help >/dev/null 2>&1` succeeds), r
 "$CTX" hooks --harnesses claude,antigravity,cursor,codex [--with-stop] [--git-pre-push]
 ```
 
+Multi-harness setups only need `.context/hooks/ctx-hook.sh` plus the selected harness config files. If an older `0.2.0` build created unused deprecated files (`.context/hooks/session-start.sh`, `.context/hooks/stop-gate.sh`, `.context/hooks/claude-settings.example.json`) and neither `--git-pre-push` nor legacy manual configs are used, delete those three unused files before committing.
+
 If updating an older pre-0.2 `ctx` binary where `ctx hook --help` fails, run `"$CTX" hooks` **without** `--claude` and merge `.claude/settings.json` safely with:
 
 ```bash
@@ -113,7 +118,7 @@ python3 SKILL_DIR/scripts/install_helper.py merge-claude-hooks [--no-stop]
   - Check `"$CTX" list` first; if valid `agent-context` proposal threads already exist, curate or `/supersede` them rather than opening duplicate issues.
   - Otherwise inspect the repository's key architecture, build/test commands, and conventions, propose 3–6 durable facts with evidence paths via `"$CTX" propose`, and run `"$CTX" curate --provider heuristic` (or `--provider auto` when an LLM API key is available in the environment). Note: when using `github-issues` or `github-discussions`, `propose` opens live issues/discussions in the repository.
   - **Anchor-safety pitfall**: `ctx validate --check-anchors` extracts relative paths with extensions (from backticks or bare `dir/file.ext` text) and verifies they exist in the repo. Do not put non-repo or home-relative file paths (such as `.gemini/settings.json`) in backticks or bare `dir/file.ext` form; phrase them in prose (for example, `` `settings.json` under the user's `.gemini` dir ``).
-  - Because `ctx curate` (and `ctx sync`) regenerates `.agents/skills/agent-context/scripts/ctx` using upstream's default URL, re-run `python3 SKILL_DIR/scripts/install_helper.py post-init` (with the same flags used in Step 3) immediately afterward.
+  - Because `ctx curate` (and `ctx sync`) regenerates `.agents/skills/agent-context/scripts/ctx` using upstream's default URL, re-run `python3 SKILL_DIR/scripts/install_helper.py post-init` (reusing the same `--pin`, `--token-env`, `--install-source`, and `--private-source-secret` flags from Step 3) immediately afterward.
 
 ## Step 6 — Verify and report
 
