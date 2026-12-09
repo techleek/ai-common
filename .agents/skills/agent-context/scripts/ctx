@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SELF_REAL="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+SCRIPT_DIR="$(dirname "$SELF_REAL")"
+SCRIPT_REPO_ROOT="$(dirname "$(dirname "$(dirname "$(dirname "$SCRIPT_DIR")")")")"
+
+TARGET_ROOT=""
+SUBCMD=""
+expect_repo_root=0
+expect_opt_val=0
+for arg in "$@"; do
+  if [ "$expect_repo_root" -eq 1 ]; then
+    TARGET_ROOT="$arg"
+    expect_repo_root=0
+    continue
+  fi
+  if [ "$expect_opt_val" -eq 1 ]; then
+    expect_opt_val=0
+    continue
+  fi
+  case "$arg" in
+    --repo-root=*)
+      TARGET_ROOT="${arg#--repo-root=}"
+      ;;
+    --repo-root)
+      expect_repo_root=1
+      ;;
+    --medium=*)
+      ;;
+    --medium)
+      expect_opt_val=1
+      ;;
+    -*)
+      ;;
+    *)
+      if [ -z "$SUBCMD" ]; then
+        SUBCMD="$arg"
+      fi
+      ;;
+  esac
+done
+
+if [ -n "$TARGET_ROOT" ] && [ -d "$TARGET_ROOT" ]; then
+  TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd)"
+elif [ -z "$TARGET_ROOT" ]; then
+  TARGET_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+fi
+
+if [ "${CTX_NO_AUTO_LINK:-0}" != "1" ] && [ -n "${HOME:-}" ]; then
+  LOCAL_CTX="$HOME/.local/bin/ctx"
+  if [ ! -e "$LOCAL_CTX" ] && [ ! -L "$LOCAL_CTX" ]; then
+    mkdir -p "$HOME/.local/bin" 2>/dev/null || true
+    ln -s "$SELF_REAL" "$LOCAL_CTX" 2>/dev/null || true
+  fi
+fi
+
+if [ -f "$SCRIPT_REPO_ROOT/src/agent_context/cli.py" ]; then
+  PYTHONPATH="$SCRIPT_REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m agent_context "$@"
+fi
+
+if [ -f "$TARGET_ROOT/src/agent_context/cli.py" ]; then
+  PYTHONPATH="$TARGET_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m agent_context "$@"
+fi
+
+if python3 -c "import agent_context" >/dev/null 2>&1; then
+  exec python3 -m agent_context "$@"
+fi
+
+IFS=: read -ra PATH_DIRS <<< "${PATH:-}"
+for dir in "${PATH_DIRS[@]}"; do
+  [ -z "$dir" ] && continue
+  CANDIDATE="${dir%/}/ctx"
+  if [ -x "$CANDIDATE" ] && [ ! -d "$CANDIDATE" ]; then
+    CANDIDATE_REAL="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$CANDIDATE" 2>/dev/null || true)"
+    if [ -n "$CANDIDATE_REAL" ] && [ "$CANDIDATE_REAL" != "$SELF_REAL" ]; then
+      exec "$CANDIDATE" "$@"
+    fi
+  fi
+done
+
+CACHE_BASE="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}"
+CACHE_VENV="${CTX_CACHE_DIR:-$CACHE_BASE/agent-context/venv}"
+if [ ! -x "$CACHE_VENV/bin/ctx" ]; then
+  mkdir -p "$(dirname "$CACHE_VENV")"
+  python3 -m venv "$CACHE_VENV"
+  "$CACHE_VENV/bin/pip" install --quiet "${CTX_INSTALL_SOURCE:-git+https://github.com/techleek/agent-context.git@9922df006ea637b8be1fcb84c062bb5a7a07b949}"
+fi
+exec "$CACHE_VENV/bin/ctx" "$@"

@@ -1,0 +1,67 @@
+name: Curate Agent Context
+
+on:
+  schedule:
+    # Weekly on Monday at 09:00 UTC
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "LLM provider override (auto, anthropic, openai, gemini, heuristic)"
+        required: false
+        default: "auto"
+      dry_run:
+        description: "Run without opening a PR"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  issues: read
+  discussions: read
+  pull-requests: write
+
+jobs:
+  curate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install agent-context CLI
+        env:
+          AGENT_CONTEXT_TOKEN: ${{ secrets.AGENT_CONTEXT_TOKEN }}
+        run: |
+          if [ -n "${AGENT_CONTEXT_TOKEN:-}" ]; then
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="url.https://x-access-token:${AGENT_CONTEXT_TOKEN}@github.com/techleek/agent-context.git.insteadOf" \
+            GIT_CONFIG_VALUE_0="https://github.com/techleek/agent-context.git" \
+            pip install "git+https://github.com/techleek/agent-context.git@9922df006ea637b8be1fcb84c062bb5a7a07b949"
+          else
+            pip install "git+https://github.com/techleek/agent-context.git@9922df006ea637b8be1fcb84c062bb5a7a07b949"
+          fi
+
+      - name: Run periodic context curation
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          INPUT_PROVIDER: ${{ inputs.provider }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          PROVIDER="${INPUT_PROVIDER:-auto}"
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            ctx curate --provider "$PROVIDER" --dry-run
+          else
+            ctx curate --provider "$PROVIDER" --open-pr
+          fi

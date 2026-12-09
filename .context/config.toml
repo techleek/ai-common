@@ -1,0 +1,60 @@
+# Agent Context Framework configuration
+# Docs: https://github.com/techleek/agent-context
+
+[medium]
+type = "github-issues"  # github-issues | github-discussions | local
+repo = "techleek/ai-common"  # owner/repo (leave blank to auto-detect from git remote)
+label = "agent-context"
+discussion_category = "Agent Context"
+local_path = ".context/discussions.json"
+close_curated_threads = false
+# GitHub mediums only: contributions from other authors are ignored during curation
+# (logins match case-insensitively). Run `ctx curate --full` after widening this.
+trusted_associations = ["OWNER", "MEMBER", "COLLABORATOR"]
+trusted_users = []
+
+[budgets]
+top_level_chars = 8000
+domain_chars = 12000
+shortlist_max_facts = 15
+shortlist_min_corroborations = 1
+
+[ranking]
+recency_half_life_days = 90.0
+dispute_penalty = 2.0
+auto_archive_dispute_threshold = 3
+pinned_boost = 1000.0
+deduplicate_actor_votes = true
+human_vote_weight = 1
+
+[llm]
+provider = "auto"  # auto | anthropic | openai | gemini | heuristic
+model = ""  # leave blank for provider default
+max_tokens = 4096
+temperature = 0.2
+shard_by_domain = true
+max_threads_per_call = 10
+
+[paths]
+top_level_file = "AGENTS.md"
+domains_dir = ".context/domains"
+archive_dir = ".context/archive"
+state_file = ".context/state.json"
+
+[session]
+min_summary_chars = 15
+require_context_on_code_change = true
+verify_command = "python3 scripts/ai_skills.py validate && python3 -m unittest discover -s tests"
+
+[sync]
+claude_md = true
+cursor_rules = true
+skill_bundle = true
+claude_file = "CLAUDE.md"
+cursor_rules_dir = ".cursor/rules"
+skill_path = ".agents/skills/agent-context/SKILL.md"
+
+[pr]
+default_branch = "main"
+branch_prefix = "context/curate"
+labels = ["agent-context", "automated"]

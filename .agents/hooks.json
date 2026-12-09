@@ -1,0 +1,36 @@
+{
+  "agent-context": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".context/hooks/ctx-hook.sh --harness antigravity --event session_start"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".context/hooks/ctx-hook.sh --harness antigravity --event post_tool"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".context/hooks/ctx-hook.sh --harness antigravity --event pre_tool"
+          }
+        ]
+      }
+    ]
+  }
+}

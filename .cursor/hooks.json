@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": ".context/hooks/ctx-hook.sh --harness cursor --event session_start"
+      }
+    ],
+    "afterFileEdit": [
+      {
+        "command": ".context/hooks/ctx-hook.sh --harness cursor --event post_tool"
+      }
+    ],
+    "afterShellExecution": [
+      {
+        "command": ".context/hooks/ctx-hook.sh --harness cursor --event post_tool",
+        "matcher": "\\bctx\\b|agent_context"
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": ".context/hooks/ctx-hook.sh --harness cursor --event pre_tool",
+        "matcher": "\\bgit\\b.*\\bpush\\b|\\bgh\\b.*\\bpr\\b.*\\bcreate\\b"
+      }
+    ]
+  }
+}

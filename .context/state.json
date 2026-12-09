@@ -1,0 +1,53 @@
+{
+  "next_fact_number": 9,
+  "last_curated_at": "2026-12-08T05:51:51.646310+00:00",
+  "last_thread_updated_at": "2026-12-08T05:51:42+00:00",
+  "processed_keys": [
+    "contrib:3:7507503191",
+    "thread:1:open",
+    "thread:2:open",
+    "thread:3:open",
+    "thread:4:open",
+    "thread:5:open",
+    "thread:6:open",
+    "thread:7:open",
+    "thread:8:open"
+  ],
+  "thread_to_fact": {
+    "1": "F-008",
+    "2": "F-007",
+    "3": "F-001",
+    "4": "F-006",
+    "5": "F-005",
+    "6": "F-004",
+    "7": "F-003",
+    "8": "F-002"
+  },
+  "corroborated_actors": {
+    "F-001": [
+      "agent:agent"
+    ],
+    "F-002": [
+      "agent:agent"
+    ],
+    "F-003": [
+      "agent:agent"
+    ],
+    "F-004": [
+      "agent:agent"
+    ],
+    "F-005": [
+      "agent:agent"
+    ],
+    "F-006": [
+      "agent:agent"
+    ],
+    "F-007": [
+      "agent:agent"
+    ],
+    "F-008": [
+      "agent:agent"
+    ]
+  },
+  "disputed_actors": {}
+}
