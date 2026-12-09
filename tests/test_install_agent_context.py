@@ -110,6 +110,7 @@ class InspectTests(HelperTestBase):
         self.assertTrue(data["is_git_repo"])
         self.assertEqual(data["github_repo"], "acme/widget")
         self.assertEqual(data["default_branch"], "main")
+        self.assertEqual(data["current_branch"], "main")
         self.assertTrue(data["dirty"])
         self.assertTrue(data["already_initialized"])
         self.assertTrue(data["existing_files"]["AGENTS.md"])
@@ -162,6 +163,7 @@ class InspectTests(HelperTestBase):
         data = json.loads(out)
         self.assertEqual(data["github_repo"], "org-name/repo.name")
         self.assertEqual(data["default_branch"], "master")
+        self.assertEqual(data["current_branch"], "feat/setup")
         self.assertFalse(data["dirty"])
         self.assertFalse(data["already_initialized"])
 
@@ -187,6 +189,7 @@ class InspectTests(HelperTestBase):
         self.assertFalse(data_ng["is_git_repo"])
         self.assertEqual(data_ng["github_repo"], "")
         self.assertEqual(data_ng["default_branch"], "main")
+        self.assertEqual(data_ng["current_branch"], "")
 
         # Git subdir, spoofed/non-GitHub remote, detached HEAD, and tilde path
         tilde_repo = self.home / "tilde-repo"
@@ -205,6 +208,7 @@ class InspectTests(HelperTestBase):
         self.assertEqual(data_sub["repo_root"], str(tilde_repo.resolve()))
         self.assertEqual(data_sub["github_repo"], "")
         self.assertEqual(data_sub["default_branch"], "main")
+        self.assertEqual(data_sub["current_branch"], "")
 
         # GitLab remote also returns empty github_repo
         git(tilde_repo, "remote", "set-url", "origin", "git@gitlab.com:team/project.git")
@@ -2488,6 +2492,7 @@ class SyncLlmSecretTests(HelperTestBase):
             )
         self.assertEqual(rc, 3)
         self.assertIn("OPENAI_API_KEY", err)
+        self.assertIn("https://platform.openai.com/api-keys", err)
         self.assertIn("heuristic", err)
 
     def test_validation_exit_codes_and_redacted_gh_errors(self):
@@ -2509,7 +2514,7 @@ class SyncLlmSecretTests(HelperTestBase):
         self.assertEqual(rc_git_slug, 2)
         self.assertIn("invalid --repo", err_git_slug)
 
-        # No key available -> rc 3
+        # No key available -> rc 3 with key-creation URLs and free tier callout
         with (
             mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
             mock.patch.object(helper, "_run", side_effect=self._gh_runner()[1]),
@@ -2519,6 +2524,10 @@ class SyncLlmSecretTests(HelperTestBase):
         self.assertIn("ANTHROPIC_API_KEY", err_none)
         self.assertIn("OPENAI_API_KEY", err_none)
         self.assertIn("GEMINI_API_KEY", err_none)
+        self.assertIn("https://aistudio.google.com/apikey", err_none)
+        self.assertIn("https://console.anthropic.com/settings/keys", err_none)
+        self.assertIn("https://platform.openai.com/api-keys", err_none)
+        self.assertIn("free tier", err_none)
         self.assertIn("heuristic", err_none)
 
         # Unsafe token chars -> rc 2, and does NOT emit multi-secret warning beforehand
