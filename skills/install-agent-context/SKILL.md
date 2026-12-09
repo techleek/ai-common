@@ -82,7 +82,7 @@ For an **already-initialized repository** (`already_initialized: true`):
 "$CTX" sync --harnesses <harnesses> --save
 ```
 
-Then run `post-init` (pass `--pin` when CI workflows are enabled) to resolve and pin the 40-char commit SHA, rewrite legacy `ericlee88/agent-context` URLs to `techleek/agent-context`, align `default_branch` in `.context/config.toml` and `context-curate.yml`, harden `context-curate.yml` inputs via step `env:` (`INPUT_PROVIDER` / `INPUT_DRY_RUN`), add `permissions: contents: read` to `context-validate.yml`, add `.context/.session/` to `.gitignore`, and optionally wire private CI auth:
+Then run `post-init` (pass `--pin` when CI workflows are enabled) to resolve and pin the 40-char commit SHA into workflow-level `AGENT_CONTEXT_SOURCE`, rewrite legacy `ericlee88/agent-context` URLs to `techleek/agent-context`, align `default_branch` in `.context/config.toml`, `context-curate.yml` (`ref:` if present), and single-branch `context-validate.yml` (`on.push.branches`), harden `context-curate.yml` inputs via step `env:` (`INPUT_PROVIDER` / `INPUT_DRY_RUN`), add `permissions: contents: read` to `context-validate.yml`, clean up any stray `*.json.lock` hook lockfiles, add `.context/.session/` to `.gitignore`, sync `CTX_TOKEN_ENV` in `.agents/skills/agent-context/scripts/ctx`, and optionally wire fork-safe, fail-fast private CI auth:
 
 ```bash
 python3 SKILL_DIR/scripts/install_helper.py post-init \
@@ -140,7 +140,7 @@ With `agent-context >= 0.2.0` (`"$CTX" hook --help >/dev/null 2>&1` succeeds), r
 "$CTX" hooks --harnesses claude,antigravity,cursor,codex [--with-stop] [--git-pre-push]
 ```
 
-Multi-harness setups only need `.context/hooks/ctx-hook.sh` plus the selected harness config files. If an older `0.2.0` build created unused deprecated files (`.context/hooks/session-start.sh`, `.context/hooks/stop-gate.sh`, `.context/hooks/claude-settings.example.json`) and neither `--git-pre-push` nor legacy manual configs are used, delete those three unused files before committing.
+Multi-harness setups only need `.context/hooks/ctx-hook.sh` plus the selected harness config files. If an older `0.2.0` build created unused deprecated files (`.context/hooks/session-start.sh`, `.context/hooks/stop-gate.sh`, `.context/hooks/claude-settings.example.json`) and neither `--git-pre-push` nor legacy manual configs are used, delete those three unused files before committing. When running a pre-hardening `ctx` binary that leaves `*.json.lock` files next to hook JSON configs, re-run `post-init` (or delete the stray `*.json.lock` files) afterward.
 
 If updating an older pre-0.2 `ctx` binary where `ctx hook --help` fails, run `"$CTX" hooks` **without** `--claude` and merge `.claude/settings.json` safely with:
 
@@ -160,14 +160,15 @@ python3 SKILL_DIR/scripts/install_helper.py merge-claude-hooks [--no-stop]
 
 ## Step 6 — Validate, open a PR, and report
 
-1. Run validation from `"$REPO_ROOT"`:
+1. Run validation and smoke checks from `"$REPO_ROOT"`:
    ```bash
    "$CTX" validate --check-anchors
+   .agents/skills/agent-context/scripts/ctx --version
    ```
-   This must exit `0`. Verify all generated symlinks (`CLAUDE.md`, `.claude/skills/agent-context`, `.cursor/rules/ctx-*`) resolve to valid targets (`ls -la`, `readlink`) and review `git status`.
+   Both must exit `0` (to smoke-test a fresh wrapper bootstrap cleanly without touching global state, run `TMP_CACHE="$(mktemp -d)" && CTX_CACHE_DIR="$TMP_CACHE" .agents/skills/agent-context/scripts/ctx --version && rm -rf "$TMP_CACHE"`). If `.context/hooks/ctx-hook.sh` is installed, verify running it from a subdirectory (for example `(cd .context && ../.context/hooks/ctx-hook.sh --help)` or invoking a configured hook command with `printf '{}'` from a subdirectory) exits without `127`. Verify all generated symlinks (`CLAUDE.md`, `.claude/skills/agent-context`, `.cursor/rules/ctx-*`) resolve to valid targets (`ls -la`, `readlink`) and review `git status`.
 2. **Commit, push, and open a Pull Request** (when `is_git_repo` and `github_repo` are set, unless the user opted out):
    - Ensure you are on the dedicated branch (run `git -C "$REPO_ROOT" checkout -b chore/install-agent-context` if still on `default_branch` or detached HEAD).
-   - Stage **only** the files created or modified for `agent-context` (for example `AGENTS.md`, `CLAUDE.md`, `.context/`, `.agents/`, `.claude/`, `.cursor/`, `.codex/`, `.github/workflows/context-curate.yml`, `.github/workflows/context-validate.yml`, `.gitignore`, `.mcp.json` — only paths touched by this install; never run `git add -A` when unrelated dirty files exist) and review `git diff --cached --stat`.
+   - Stage **only** the files created or modified for `agent-context` (for example `AGENTS.md`, `CLAUDE.md`, `.context/`, `.agents/`, `.claude/`, `.cursor/`, `.codex/`, `.github/workflows/context-curate.yml`, `.github/workflows/context-validate.yml`, `.gitignore`, `.mcp.json` — only paths touched by this install; never run `git add -A` when unrelated dirty files exist, and exclude any stray `*.json.lock` files if present or re-run `post-init` to remove them) and review `git diff --cached --stat`.
    - Commit the staged changes (for example `git -C "$REPO_ROOT" commit -m "chore: install agent-context knowledge framework"`).
    - If a `ctx` session was opened in `"$REPO_ROOT"` during Step 5 seeding, run `"$CTX" --repo-root "$REPO_ROOT" close --summary "..."` before pushing so the newly installed `PreToolUse` hook does not block `git push` or `gh pr create`.
    - Push and open the PR via `gh`:
