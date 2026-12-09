@@ -60,6 +60,10 @@ class HelperTestBase(unittest.TestCase):
             "CTX_INSTALL_SOURCE": "",
             "AGENT_CONTEXT_HOME": "",
             "AGENT_CONTEXT_TOKEN": "",
+            "ANTHROPIC_API_KEY": "",
+            "OPENAI_API_KEY": "",
+            "GEMINI_API_KEY": "",
+            "GOOGLE_API_KEY": "",
             "GIT_CONFIG_COUNT": "",
         }
         self._old_env = {k: os.environ.get(k) for k in self.env_patch}
@@ -118,13 +122,25 @@ class InspectTests(HelperTestBase):
         self.assertEqual(data["agents_md_chars"], len("# Agents\nRules here.\n"))
         self.assertTrue(data["python_ok"])
         self.assertFalse(data["env"]["AGENT_CONTEXT_TOKEN"])
+        self.assertFalse(data["env"]["ANTHROPIC_API_KEY"])
+        self.assertFalse(data["env"]["OPENAI_API_KEY"])
+        self.assertFalse(data["env"]["GEMINI_API_KEY"])
+        self.assertFalse(data["env"]["GOOGLE_API_KEY"])
 
         secret_val = "github_pat_secret_inspect_123"
+        gemini_val = "AIzaSyFakeSecretInspect456"
         os.environ["AGENT_CONTEXT_TOKEN"] = secret_val
+        os.environ["GOOGLE_API_KEY"] = gemini_val
         rc2, out2, err2 = self.run_helper("inspect", "--repo-root", str(self.repo))
         self.assertEqual(rc2, 0, err2)
         self.assertNotIn(secret_val, out2)
-        self.assertTrue(json.loads(out2)["env"]["AGENT_CONTEXT_TOKEN"])
+        self.assertNotIn(gemini_val, out2)
+        env2 = json.loads(out2)["env"]
+        self.assertTrue(env2["AGENT_CONTEXT_TOKEN"])
+        self.assertFalse(env2["ANTHROPIC_API_KEY"])
+        self.assertFalse(env2["OPENAI_API_KEY"])
+        self.assertFalse(env2["GEMINI_API_KEY"])
+        self.assertTrue(env2["GOOGLE_API_KEY"])
 
     def test_inspect_ssh_remote_and_origin_head_overrides_feature_branch(self):
         git(self.repo, "init", "-q", "-b", "master")
@@ -1689,7 +1705,7 @@ class SyncCiSecretTests(HelperTestBase):
 
         orig_run = helper._run
 
-        def make_runner(existing_names: list[str]):
+        def make_runner(existing_names: list[str], org_names: list[str] | None = None):
             def fake_run(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
                 if cmd[0] != "gh":
                     return orig_run(
@@ -1703,6 +1719,12 @@ class SyncCiSecretTests(HelperTestBase):
                 if cmd[:3] == ["gh", "secret", "list"]:
                     return subprocess.CompletedProcess(
                         cmd, 0, json.dumps([{"name": n} for n in existing_names]), ""
+                    )
+                if cmd[:2] == ["gh", "api"] and any("organization-secrets" in part for part in cmd):
+                    if org_names is None:
+                        return subprocess.CompletedProcess(cmd, 1, "", "gh: Validation Failed (HTTP 422)")
+                    return subprocess.CompletedProcess(
+                        cmd, 0, "\n".join(org_names) + ("\n" if org_names else ""), ""
                     )
                 if cmd[:3] == ["gh", "secret", "set"]:
                     return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -1721,7 +1743,7 @@ class SyncCiSecretTests(HelperTestBase):
             self.assertEqual(rc_dry, 0, err_dry)
             self.assertIn("would set Actions secret AGENT_CONTEXT_TOKEN on acme/widget", out_dry)
             self.assertNotIn(secret, out_dry)
-            self.assertEqual(len(calls), 1)
+            self.assertFalse(any(c[0][:3] == ["gh", "secret", "set"] for c in calls))
 
             # Missing secret -> sets via stdin_input, never in argv
             calls.clear()
@@ -1732,7 +1754,9 @@ class SyncCiSecretTests(HelperTestBase):
             self.assertEqual(rc_set, 0, err_set)
             self.assertIn("configured Actions secret AGENT_CONTEXT_TOKEN on acme/widget", out_set)
             self.assertNotIn(secret, out_set)
-            set_cmd, set_stdin = calls[1]
+            set_calls = [c for c in calls if c[0][:3] == ["gh", "secret", "set"]]
+            self.assertEqual(len(set_calls), 1)
+            set_cmd, set_stdin = set_calls[0]
             self.assertEqual(
                 set_cmd,
                 ["gh", "secret", "set", "AGENT_CONTEXT_TOKEN", "--repo", "acme/widget", "--app", "actions"],
@@ -1749,7 +1773,30 @@ class SyncCiSecretTests(HelperTestBase):
                 )
             self.assertEqual(rc_skip, 0, err_skip)
             self.assertIn("already configured on acme/widget", out_skip)
-            self.assertEqual(len(calls), 1)
+            self.assertFalse(any(c[0][:3] == ["gh", "secret", "set"] for c in calls))
+
+            # Already configured at org level -> skips cleanly unless --force creates repo override
+            calls.clear()
+            with mock.patch.object(
+                helper, "_run", side_effect=make_runner([], org_names=["AGENT_CONTEXT_TOKEN"])
+            ):
+                rc_org, out_org, err_org = self.run_helper(
+                    "sync-ci-secret", "--repo-root", str(self.repo)
+                )
+            self.assertEqual(rc_org, 0, err_org)
+            self.assertIn("via organization secrets", out_org)
+            self.assertFalse(any(c[0][:3] == ["gh", "secret", "set"] for c in calls))
+
+            os.environ["AGENT_CONTEXT_TOKEN"] = secret
+            calls.clear()
+            with mock.patch.object(
+                helper, "_run", side_effect=make_runner([], org_names=["AGENT_CONTEXT_TOKEN"])
+            ):
+                rc_org_dry, out_org_dry, err_org_dry = self.run_helper(
+                    "sync-ci-secret", "--repo-root", str(self.repo), "--force", "--dry-run"
+                )
+            self.assertEqual(rc_org_dry, 0, err_org_dry)
+            self.assertIn("would set Actions secret AGENT_CONTEXT_TOKEN on acme/widget", out_org_dry)
 
             # --force with --repo and --token-env overwrites
             self.addCleanup(os.environ.pop, "SRC_PAT", None)
@@ -1768,12 +1815,13 @@ class SyncCiSecretTests(HelperTestBase):
                 )
             self.assertEqual(rc_force, 0, err_force)
             self.assertIn("configured Actions secret MY_CTX_PAT on other/repo", out_force)
+            set_calls = [c for c in calls if c[0][:3] == ["gh", "secret", "set"]]
             self.assertEqual(
-                calls[1],
-                (
+                set_calls,
+                [(
                     ["gh", "secret", "set", "MY_CTX_PAT", "--repo", "other/repo", "--app", "actions"],
                     "pat_override_456",
-                ),
+                )],
             )
 
     def test_sync_ci_secret_validation_and_error_paths(self):
@@ -1786,7 +1834,7 @@ class SyncCiSecretTests(HelperTestBase):
         self.assertEqual(rc_tenv, 2)
         self.assertIn("invalid --token-env", err_tenv)
 
-        for bad_repo in ("noslash", "../evil", "owner/..", "a/b/c"):
+        for bad_repo in ("noslash", "../evil", "owner/..", "a/b/c", "acme/widget.git", "acme/.git"):
             rc_rep, _, err_rep = self.run_helper("sync-ci-secret", "--repo", bad_repo)
             self.assertEqual(rc_rep, 2, f"expected rc=2 for {bad_repo}")
             self.assertIn("invalid --repo", err_rep)
@@ -1821,11 +1869,12 @@ class SyncCiSecretTests(HelperTestBase):
             self.assertIn("failed to list Actions secrets", err_listfail)
 
             # Unset env var when secret is missing -> rc 1
-            with mock.patch.object(
-                helper,
-                "_run",
-                return_value=subprocess.CompletedProcess(["gh"], 0, "[]", ""),
-            ):
+            def fake_empty_list(cmd, **kwargs):
+                if cmd[:2] == ["gh", "api"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "HTTP 422")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+            with mock.patch.object(helper, "_run", side_effect=fake_empty_list):
                 rc_unset, _, err_unset = self.run_helper(
                     "sync-ci-secret", "--repo", "acme/widget"
                 )
@@ -1835,11 +1884,7 @@ class SyncCiSecretTests(HelperTestBase):
             # Unsafe token chars -> rc 2 without leaking
             for bad_tok in ("has space", "has\nnewline"):
                 os.environ["AGENT_CONTEXT_TOKEN"] = bad_tok
-                with mock.patch.object(
-                    helper,
-                    "_run",
-                    return_value=subprocess.CompletedProcess(["gh"], 0, "[]", ""),
-                ):
+                with mock.patch.object(helper, "_run", side_effect=fake_empty_list):
                     rc_utok, _, err_utok = self.run_helper(
                         "sync-ci-secret", "--repo", "acme/widget"
                     )
@@ -1854,6 +1899,8 @@ class SyncCiSecretTests(HelperTestBase):
             def fake_fail_set(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
                 if cmd[:3] == ["gh", "secret", "list"]:
                     return subprocess.CompletedProcess(cmd, 0, "[]", "")
+                if cmd[:2] == ["gh", "api"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "HTTP 422")
                 return subprocess.CompletedProcess(cmd, 1, "", f"rejected {secret}")
 
             with mock.patch.object(helper, "_run", side_effect=fake_fail_set):
@@ -1863,6 +1910,647 @@ class SyncCiSecretTests(HelperTestBase):
             self.assertEqual(rc_sfail, 1)
             self.assertNotIn(secret, err_sfail)
             self.assertIn("***", err_sfail)
+
+
+class EnableActionsPrTests(HelperTestBase):
+    def _init_github_repo(self) -> None:
+        git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "README.md").write_text("hi\n", encoding="utf-8")
+        git(self.repo, "add", "README.md")
+        git(self.repo, "commit", "-qm", "init")
+        git(self.repo, "remote", "add", "origin", "https://github.com/acme/widget.git")
+
+    def _mock_workflow_api(
+        self,
+        *,
+        default_perm: str = "read",
+        can_approve: bool = False,
+        put_proc: subprocess.CompletedProcess | None = None,
+        get_proc: subprocess.CompletedProcess | None = None,
+        get_exc: Exception | None = None,
+        put_exc: Exception | None = None,
+    ):
+        calls: list[list[str]] = []
+        real_run = helper._run
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "git":
+                return real_run(cmd, **kwargs)
+            calls.append(list(cmd))
+            if "--method" not in cmd:
+                if get_exc is not None:
+                    raise get_exc
+                if get_proc is not None:
+                    return get_proc
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "default_workflow_permissions": default_perm,
+                            "can_approve_pull_request_reviews": can_approve,
+                        }
+                    ),
+                    stderr="",
+                )
+            if put_exc is not None:
+                raise put_exc
+            if put_proc is not None:
+                return put_proc
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        return calls, fake_run
+
+    def test_enables_pr_creation_preserving_read_default(self):
+        self._init_github_repo()
+        calls, fake_run = self._mock_workflow_api(default_perm="read", can_approve=False)
+
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_run),
+        ):
+            rc, out, err = self.run_helper("enable-actions-pr", "--repo-root", str(self.repo))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertIn("enabled GitHub Actions PR creation on acme/widget", out)
+        self.assertIn("default_workflow_permissions=read", out)
+        self.assertEqual(
+            calls,
+            [
+                ["gh", "api", "repos/acme/widget/actions/permissions/workflow"],
+                [
+                    "gh",
+                    "api",
+                    "--method",
+                    "PUT",
+                    "repos/acme/widget/actions/permissions/workflow",
+                    "-f",
+                    "default_workflow_permissions=read",
+                    "-F",
+                    "can_approve_pull_request_reviews=true",
+                ],
+            ],
+        )
+
+    def test_dry_run_skips_put(self):
+        calls, fake_run = self._mock_workflow_api(default_perm="read", can_approve=False)
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_run),
+        ):
+            rc, out, err = self.run_helper("enable-actions-pr", "--repo", "acme/widget", "--dry-run")
+
+        self.assertEqual(rc, 0, err)
+        self.assertIn("would enable GitHub Actions PR creation on acme/widget", out)
+        self.assertEqual(len(calls), 1)
+
+    def test_already_enabled_skips_put(self):
+        calls, fake_run = self._mock_workflow_api(default_perm="read", can_approve=True)
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_run),
+        ):
+            rc, out, err = self.run_helper("enable-actions-pr", "--repo", "acme/widget")
+
+        self.assertEqual(rc, 0, err)
+        self.assertIn("already enabled on acme/widget", out)
+        self.assertEqual(len(calls), 1)
+
+    def test_write_default_refuses_without_explicit_flag(self):
+        calls, fake_run = self._mock_workflow_api(default_perm="write", can_approve=False)
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_run),
+        ):
+            rc, out, err = self.run_helper("enable-actions-pr", "--repo", "acme/widget")
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertIn("--set-read-default", err)
+        self.assertIn("--allow-write-default", err)
+        self.assertEqual(len(calls), 1)
+
+    def test_write_default_with_set_read_default_switches_to_read(self):
+        calls_dry, fake_dry = self._mock_workflow_api(default_perm="write", can_approve=False)
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_dry),
+        ):
+            rc_dry, out_dry, err_dry = self.run_helper(
+                "enable-actions-pr", "--repo", "acme/widget", "--set-read-default", "--dry-run"
+            )
+        self.assertEqual(rc_dry, 0, err_dry)
+        self.assertIn("changing default_workflow_permissions from write to read", out_dry)
+        self.assertEqual(len(calls_dry), 1)
+
+        calls, fake_run = self._mock_workflow_api(default_perm="write", can_approve=False)
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_run),
+        ):
+            rc, out, err = self.run_helper(
+                "enable-actions-pr", "--repo", "acme/widget", "--set-read-default"
+            )
+
+        self.assertEqual(rc, 0, err)
+        self.assertIn("default_workflow_permissions=read", out)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("default_workflow_permissions=read", calls[1])
+
+    def test_write_default_with_allow_write_default_warns_and_preserves(self):
+        calls, fake_run = self._mock_workflow_api(default_perm="write", can_approve=False)
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_run),
+        ):
+            rc, out, err = self.run_helper(
+                "enable-actions-pr", "--repo", "acme/widget", "--allow-write-default"
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertIn("--allow-write-default", err)
+        self.assertIn("default_workflow_permissions=write", out)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("default_workflow_permissions=write", calls[1])
+
+    def test_write_default_when_already_enabled_warns_unless_set_read_default(self):
+        calls_warn, fake_warn = self._mock_workflow_api(default_perm="write", can_approve=True)
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_warn),
+        ):
+            rc, out, err = self.run_helper("enable-actions-pr", "--repo", "acme/widget")
+        self.assertEqual(rc, 0)
+        self.assertIn("--set-read-default", err)
+        self.assertIn("already enabled on acme/widget", out)
+        self.assertEqual(len(calls_warn), 1)
+
+        calls_fix, fake_fix = self._mock_workflow_api(default_perm="write", can_approve=True)
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_fix),
+        ):
+            rc_fix, out_fix, err_fix = self.run_helper(
+                "enable-actions-pr", "--repo", "acme/widget", "--set-read-default"
+            )
+        self.assertEqual(rc_fix, 0, err_fix)
+        self.assertIn("default_workflow_permissions=read", out_fix)
+        self.assertEqual(len(calls_fix), 2)
+        self.assertIn("default_workflow_permissions=read", calls_fix[1])
+
+    def test_enable_actions_pr_rejects_unknown_default_permission(self):
+        calls, fake_run = self._mock_workflow_api(default_perm="none", can_approve=False)
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_run),
+        ):
+            rc, _, err = self.run_helper("enable-actions-pr", "--repo", "acme/widget")
+
+        self.assertEqual(rc, 1)
+        self.assertIn("unexpected `default_workflow_permissions`", err)
+        self.assertEqual(len(calls), 1)
+
+    def test_invalid_repos_and_missing_gh(self):
+        for bad_repo in ("../bad", "acme/widget.git", "acme/.git"):
+            with self.subTest(bad_repo=bad_repo):
+                rc, _, err = self.run_helper("enable-actions-pr", "--repo", bad_repo)
+                self.assertEqual(rc, 2)
+                self.assertIn("invalid --repo", err)
+
+        with mock.patch.object(helper.shutil, "which", return_value=None):
+            rc_nogh, _, err_nogh = self.run_helper("enable-actions-pr", "--repo", "acme/widget")
+        self.assertEqual(rc_nogh, 1)
+        self.assertIn("`gh` CLI is not installed", err_nogh)
+        self.assertIn("Settings → Actions → General", err_nogh)
+
+    def test_api_failure_paths(self):
+        scenarios = [
+            (
+                "get_403",
+                dict(get_proc=subprocess.CompletedProcess([], 1, "", "HTTP 403 Forbidden")),
+                ("Administration", "Settings → Actions → General"),
+            ),
+            (
+                "get_invalid_json",
+                dict(get_proc=subprocess.CompletedProcess([], 0, "{not-json", "")),
+                ("invalid JSON",),
+            ),
+            (
+                "get_timeout",
+                dict(get_exc=subprocess.TimeoutExpired(["gh", "api"], 30)),
+                ("Settings → Actions → General",),
+            ),
+            (
+                "put_409_org_policy",
+                dict(
+                    default_perm="read",
+                    can_approve=False,
+                    put_proc=subprocess.CompletedProcess([], 1, "", "HTTP 409 Conflict"),
+                ),
+                ("HTTP 409", "organization or enterprise policy", "Settings → Actions → General"),
+            ),
+            (
+                "put_oserror",
+                dict(default_perm="read", can_approve=False, put_exc=OSError("gh vanished")),
+                ("gh vanished", "Settings → Actions → General"),
+            ),
+        ]
+        for label, api_kwargs, expected_snippets in scenarios:
+            with self.subTest(label=label):
+                _, fake_run = self._mock_workflow_api(**api_kwargs)
+                with (
+                    mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+                    mock.patch.object(helper, "_run", side_effect=fake_run),
+                ):
+                    rc, _, err = self.run_helper("enable-actions-pr", "--repo", "acme/widget")
+                self.assertEqual(rc, 1)
+                for snippet in expected_snippets:
+                    self.assertIn(snippet, err)
+
+
+class SyncLlmSecretTests(HelperTestBase):
+    def _gh_runner(
+        self,
+        *,
+        repo_names: list[str] | None = None,
+        org_names: list[str] | None = None,
+        org_error: tuple[int, str] | None = (1, "gh: Validation Failed (HTTP 422)"),
+        list_proc: subprocess.CompletedProcess | None = None,
+        set_proc: subprocess.CompletedProcess | None = None,
+    ):
+        calls: list[tuple[list[str], str | None]] = []
+        orig_run = helper._run
+
+        def fake_run(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
+            if cmd[0] != "gh":
+                return orig_run(
+                    cmd,
+                    cwd=cwd,
+                    timeout=timeout,
+                    extra_env=extra_env,
+                    stdin_input=stdin_input,
+                )
+            calls.append((list(cmd), stdin_input))
+            if cmd[:3] == ["gh", "secret", "list"]:
+                if list_proc is not None:
+                    return list_proc
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps([{"name": n} for n in (repo_names or [])]), ""
+                )
+            if cmd[:2] == ["gh", "api"] and any("organization-secrets" in part for part in cmd):
+                if org_names is not None:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, "\n".join(org_names) + ("\n" if org_names else ""), ""
+                    )
+                err_rc, err_msg = org_error or (1, "HTTP 404")
+                return subprocess.CompletedProcess(cmd, err_rc, "", err_msg)
+            if cmd[:3] == ["gh", "secret", "set"]:
+                if set_proc is not None:
+                    return set_proc
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        return calls, fake_run
+
+    def _write_ctx_config(self, repo: Path, provider_value: str) -> None:
+        (repo / ".context").mkdir(parents=True, exist_ok=True)
+        (repo / ".context" / "config.toml").write_text(
+            f'[llm]\nprovider = "{provider_value}"\n', encoding="utf-8"
+        )
+
+    def test_auto_skips_when_llm_secret_already_configured(self):
+        calls, fake_run = self._gh_runner(repo_names=["OPENAI_API_KEY"])
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_run),
+        ):
+            rc, out, err = self.run_helper("sync-llm-secret", "--repo", "acme/widget")
+
+        self.assertEqual(rc, 0, err)
+        self.assertIn("OPENAI_API_KEY is already configured on acme/widget", out)
+        self.assertIn("--provider <name> [--force] to add or replace a key", out)
+        self.assertFalse(any(c[0][:3] == ["gh", "secret", "set"] for c in calls))
+
+    def test_org_secret_skips_and_non_422_warns_without_failing(self):
+        calls, fake_run = self._gh_runner(org_names=["ANTHROPIC_API_KEY"])
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_run),
+        ):
+            rc, out, err = self.run_helper("sync-llm-secret", "--repo", "acme/widget")
+
+        self.assertEqual(rc, 0, err)
+        self.assertIn("ANTHROPIC_API_KEY is already configured on acme/widget", out)
+        self.assertFalse(any(c[0][:3] == ["gh", "secret", "set"] for c in calls))
+
+        calls_explicit, fake_explicit = self._gh_runner(org_names=["OPENAI_API_KEY"])
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_explicit),
+        ):
+            rc_exp, out_exp, err_exp = self.run_helper(
+                "sync-llm-secret", "--repo", "acme/widget", "--provider", "openai"
+            )
+        self.assertEqual(rc_exp, 0, err_exp)
+        self.assertIn("via organization secrets", out_exp)
+        self.assertFalse(any(c[0][:3] == ["gh", "secret", "set"] for c in calls_explicit))
+
+        os.environ["OPENAI_API_KEY"] = "sk-openai-500-warn"
+        _, fake_500 = self._gh_runner(org_error=(1, "HTTP 500 Internal Server Error"))
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_500),
+        ):
+            rc_500, out_500, err_500 = self.run_helper(
+                "sync-llm-secret", "--repo", "acme/widget", "--dry-run"
+            )
+        self.assertEqual(rc_500, 0)
+        self.assertIn("warning: could not check organization Actions secrets", err_500)
+        self.assertIn("would set Actions secret OPENAI_API_KEY", out_500)
+
+    def test_auto_does_not_upload_google_api_key_and_respects_precedence(self):
+        os.environ["GOOGLE_API_KEY"] = "AIzaSyGenericMapsKey999"
+        calls, fake_run = self._gh_runner()
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_run),
+        ):
+            rc_auto, out_auto, err_auto = self.run_helper(
+                "sync-llm-secret", "--repo", "acme/widget"
+            )
+
+        self.assertEqual(rc_auto, 3)
+        self.assertEqual(out_auto, "")
+        self.assertIn("GOOGLE_API_KEY", err_auto)
+        self.assertIn("--provider gemini", err_auto)
+        self.assertIn("heuristic", err_auto)
+        self.assertFalse(any(c[0][:3] == ["gh", "secret", "set"] for c in calls))
+
+        os.environ["GEMINI_API_KEY"] = "AIzaSyGeminiCanonical111"
+        os.environ["OPENAI_API_KEY"] = "sk-openai-precedence-111"
+        os.environ["ANTHROPIC_API_KEY"] = "sk-ant-precedence-222"
+        _, fake_prec = self._gh_runner()
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_prec),
+        ):
+            rc_prec, out_prec, err_prec = self.run_helper(
+                "sync-llm-secret", "--repo", "acme/widget", "--dry-run"
+            )
+        self.assertEqual(rc_prec, 0, err_prec)
+        self.assertIn("from $ANTHROPIC_API_KEY", out_prec)
+
+    def test_gemini_provider_prefers_gemini_over_google(self):
+        os.environ["GOOGLE_API_KEY"] = "AIzaSyFallbackGoogle888"
+        os.environ["GEMINI_API_KEY"] = "AIzaSyPreferredGemini777"
+        _, fake_both = self._gh_runner()
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_both),
+        ):
+            rc_both, out_both, err_both = self.run_helper(
+                "sync-llm-secret", "--repo", "acme/widget", "--provider", "gemini", "--dry-run"
+            )
+        self.assertEqual(rc_both, 0, err_both)
+        self.assertIn(
+            "would set Actions secret GEMINI_API_KEY on acme/widget from $GEMINI_API_KEY",
+            out_both,
+        )
+
+        os.environ.pop("GEMINI_API_KEY", None)
+        google_secret = os.environ["GOOGLE_API_KEY"]
+        calls_fb, fake_fb = self._gh_runner()
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_fb),
+        ):
+            rc_fb, out_fb, err_fb = self.run_helper(
+                "sync-llm-secret", "--repo", "acme/widget", "--provider", "gemini"
+            )
+        self.assertEqual(rc_fb, 0, err_fb)
+        self.assertIn("configured Actions secret GEMINI_API_KEY on acme/widget", out_fb)
+        self.assertNotIn(google_secret, out_fb)
+        set_calls = [c for c in calls_fb if c[0][:3] == ["gh", "secret", "set"]]
+        self.assertEqual(
+            set_calls,
+            [(
+                ["gh", "secret", "set", "GEMINI_API_KEY", "--repo", "acme/widget", "--app", "actions"],
+                google_secret,
+            )],
+        )
+
+    def test_config_toml_provider_behavior(self):
+        git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "README.md").write_text("hi\n", encoding="utf-8")
+        git(self.repo, "add", "README.md")
+        git(self.repo, "commit", "-qm", "init")
+        git(self.repo, "remote", "add", "origin", "https://github.com/acme/widget.git")
+
+        os.environ["ANTHROPIC_API_KEY"] = "sk-ant-cfg-111"
+        os.environ["OPENAI_API_KEY"] = "sk-oai-cfg-222"
+
+        # 1. heuristic in config skips without touching gh
+        self._write_ctx_config(self.repo, "heuristic")
+        calls_heur, fake_heur = self._gh_runner()
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_heur),
+        ):
+            rc_h, out_h, err_h = self.run_helper("sync-llm-secret", "--repo-root", str(self.repo))
+        self.assertEqual(rc_h, 0, err_h)
+        self.assertIn("heuristic", out_h)
+        self.assertEqual(calls_heur, [])
+
+        # Explicit CLI --provider overrides heuristic config
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_heur),
+        ):
+            rc_ov, out_ov, err_ov = self.run_helper(
+                "sync-llm-secret", "--repo-root", str(self.repo), "--provider", "openai", "--dry-run"
+            )
+        self.assertEqual(rc_ov, 0, err_ov)
+        self.assertIn("OPENAI_API_KEY", out_ov)
+
+        # 2. explicit provider in config honors gemini and does NOT auto-upload GOOGLE_API_KEY
+        self._write_ctx_config(self.repo, "gemini")
+        os.environ["GOOGLE_API_KEY"] = "AIzaSyAmbientGoogle333"
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=self._gh_runner()[1]),
+        ):
+            rc_g_err, _, err_g_err = self.run_helper(
+                "sync-llm-secret", "--repo-root", str(self.repo)
+            )
+        self.assertEqual(rc_g_err, 3)
+        self.assertIn("pass --provider gemini", err_g_err)
+
+        os.environ["GEMINI_API_KEY"] = "AIzaSyConfigGemini444"
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=self._gh_runner()[1]),
+        ):
+            rc_g, out_g, err_g = self.run_helper(
+                "sync-llm-secret", "--repo-root", str(self.repo), "--dry-run"
+            )
+        self.assertEqual(rc_g, 0, err_g)
+        self.assertIn("from $GEMINI_API_KEY", out_g)
+
+        # 3. Explicit --repo without --repo-root ignores cwd's .context/config.toml
+        self._write_ctx_config(self.repo, "heuristic")
+        orig_cwd = Path.cwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, orig_cwd)
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=self._gh_runner()[1]),
+        ):
+            rc_cwd, out_cwd, err_cwd = self.run_helper(
+                "sync-llm-secret", "--repo", "acme/widget", "--dry-run"
+            )
+        self.assertEqual(rc_cwd, 0, err_cwd)
+        self.assertIn("ANTHROPIC_API_KEY", out_cwd)
+
+    def test_explicit_provider_token_env_force_and_multi_secret_warning(self):
+        os.environ["OPENAI_API_KEY"] = "sk-openai-explicit-444"
+        calls, fake_run = self._gh_runner(repo_names=["ANTHROPIC_API_KEY"])
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_run),
+        ):
+            rc_oai, out_oai, err_oai = self.run_helper(
+                "sync-llm-secret", "--repo", "acme/widget", "--provider", "openai"
+            )
+        self.assertEqual(rc_oai, 0)
+        self.assertIn("configured Actions secret OPENAI_API_KEY on acme/widget", out_oai)
+        self.assertIn("will have multiple LLM secrets (ANTHROPIC_API_KEY, OPENAI_API_KEY)", err_oai)
+        self.assertIn("prefers ANTHROPIC_API_KEY", err_oai)
+
+        # auto --force adding higher-precedence secret alongside configured secret warns clearly
+        os.environ["ANTHROPIC_API_KEY"] = "sk-ant-force-999"
+        calls_af, fake_af = self._gh_runner(repo_names=["OPENAI_API_KEY"])
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_af),
+        ):
+            rc_af, out_af, err_af = self.run_helper(
+                "sync-llm-secret", "--repo", "acme/widget", "--force", "--dry-run"
+            )
+        self.assertEqual(rc_af, 0)
+        self.assertIn("would set Actions secret ANTHROPIC_API_KEY", out_af)
+        self.assertIn("will have multiple LLM secrets (ANTHROPIC_API_KEY, OPENAI_API_KEY)", err_af)
+        self.assertIn("prefers ANTHROPIC_API_KEY", err_af)
+
+        # Explicit --provider gemini with existing GEMINI_API_KEY skips unless --force (no env leak)
+        with (
+            mock.patch.dict(os.environ, {"CUSTOM_GEMINI_KEY": "AIzaSyCustomKey555"}),
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=self._gh_runner(repo_names=["GEMINI_API_KEY"])[1]),
+        ):
+            rc_skip, out_skip, err_skip = self.run_helper(
+                "sync-llm-secret",
+                "--repo",
+                "acme/widget",
+                "--provider",
+                "gemini",
+                "--token-env",
+                "CUSTOM_GEMINI_KEY",
+            )
+            self.assertEqual(rc_skip, 0, err_skip)
+            self.assertIn("GEMINI_API_KEY is already configured on acme/widget", out_skip)
+
+            rc_force, out_force, err_force = self.run_helper(
+                "sync-llm-secret",
+                "--repo",
+                "acme/widget",
+                "--provider",
+                "gemini",
+                "--token-env",
+                "CUSTOM_GEMINI_KEY",
+                "--force",
+                "--dry-run",
+            )
+            self.assertEqual(rc_force, 0, err_force)
+            self.assertIn(
+                "would overwrite Actions secret GEMINI_API_KEY on acme/widget from $CUSTOM_GEMINI_KEY",
+                out_force,
+            )
+
+    def test_sync_llm_explicit_provider_missing_env(self):
+        _, fake_run = self._gh_runner()
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_run),
+        ):
+            rc, _, err = self.run_helper(
+                "sync-llm-secret", "--repo", "acme/widget", "--provider", "openai"
+            )
+        self.assertEqual(rc, 3)
+        self.assertIn("OPENAI_API_KEY", err)
+        self.assertIn("heuristic", err)
+
+    def test_validation_exit_codes_and_redacted_gh_errors(self):
+        rc_auto, _, err_auto = self.run_helper(
+            "sync-llm-secret", "--repo", "acme/widget", "--token-env", "MY_KEY"
+        )
+        self.assertEqual(rc_auto, 2)
+        self.assertIn("--token-env requires an explicit --provider", err_auto)
+
+        rc_bad, _, err_bad = self.run_helper(
+            "sync-llm-secret", "--repo", "acme/widget", "--provider", "openai", "--token-env", "bad-key"
+        )
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("invalid --token-env", err_bad)
+
+        rc_git_slug, _, err_git_slug = self.run_helper(
+            "sync-llm-secret", "--repo", "acme/widget.git"
+        )
+        self.assertEqual(rc_git_slug, 2)
+        self.assertIn("invalid --repo", err_git_slug)
+
+        # No key available -> rc 3
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=self._gh_runner()[1]),
+        ):
+            rc_none, _, err_none = self.run_helper("sync-llm-secret", "--repo", "acme/widget")
+        self.assertEqual(rc_none, 3)
+        self.assertIn("ANTHROPIC_API_KEY", err_none)
+        self.assertIn("OPENAI_API_KEY", err_none)
+        self.assertIn("GEMINI_API_KEY", err_none)
+        self.assertIn("heuristic", err_none)
+
+        # Unsafe token chars -> rc 2, and does NOT emit multi-secret warning beforehand
+        os.environ["OPENAI_API_KEY"] = "bad key with spaces"
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(
+                helper, "_run", side_effect=self._gh_runner(repo_names=["ANTHROPIC_API_KEY"])[1]
+            ),
+        ):
+            rc_ws, _, err_ws = self.run_helper(
+                "sync-llm-secret", "--repo", "acme/widget", "--provider", "openai"
+            )
+        self.assertEqual(rc_ws, 2)
+        self.assertIn("whitespace or control characters", err_ws)
+        self.assertNotIn("multiple LLM secrets", err_ws)
+
+        # gh failure -> rc 1 with redacted secret
+        secret = "sk-ant-leak-test-secret-777"
+        os.environ.pop("OPENAI_API_KEY", None)
+        os.environ["ANTHROPIC_API_KEY"] = secret
+        _, fake_fail = self._gh_runner(
+            set_proc=subprocess.CompletedProcess([], 1, stdout="", stderr=f"failed: {secret}")
+        )
+        with (
+            mock.patch.object(helper.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(helper, "_run", side_effect=fake_fail),
+        ):
+            rc_fail, _, err_fail = self.run_helper("sync-llm-secret", "--repo", "acme/widget")
+        self.assertEqual(rc_fail, 1)
+        self.assertNotIn(secret, err_fail)
+        self.assertIn("***", err_fail)
 
 
 if __name__ == "__main__":
