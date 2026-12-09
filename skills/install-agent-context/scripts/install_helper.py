@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -33,11 +34,23 @@ DEFAULT_INSTALL_SOURCE = f"git+https://github.com/{CANONICAL_REPO_SLUG}.git"
 # and `templates/skill.py` still emit `ericlee88/agent-context` until updated upstream.
 LEGACY_REPO_SLUG = "ericlee88/agent-context"
 DEFAULT_TOKEN_ENV = "AGENT_CONTEXT_TOKEN"
+# Tuple of (provider, actions_secret_name, explicit_provider_env_vars).
+# `--provider auto` only scans the canonical actions_secret_name env var
+# (never generic GOOGLE_API_KEY, which may belong to unrelated GCP/Maps services).
 LLM_PROVIDER_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("anthropic", "ANTHROPIC_API_KEY", ("ANTHROPIC_API_KEY",)),
     ("openai", "OPENAI_API_KEY", ("OPENAI_API_KEY",)),
     ("gemini", "GEMINI_API_KEY", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
 )
+LLM_PROVIDERS: tuple[str, ...] = tuple(prov for prov, _, _ in LLM_PROVIDER_SPECS)
+LLM_SECRET_NAMES: tuple[str, ...] = tuple(secret for _, secret, _ in LLM_PROVIDER_SPECS)
+LLM_ENV_VARS: tuple[str, ...] = tuple(
+    dict.fromkeys(env for _, _, envs in LLM_PROVIDER_SPECS for env in envs)
+)
+LLM_PROVIDER_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
+    prov: (secret, envs) for prov, secret, envs in LLM_PROVIDER_SPECS
+}
+EXIT_NO_LLM_KEY = 3
 SESSION_START_CMD = ".context/hooks/session-start.sh"
 STOP_GATE_CMD = ".context/hooks/stop-gate.sh"
 URL_PREFIXES = ("git+", "http://", "https://", "ssh://", "file://")
@@ -343,10 +356,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         },
         "env": {
             DEFAULT_TOKEN_ENV: bool(os.environ.get(DEFAULT_TOKEN_ENV, "").strip()),
-            "ANTHROPIC_API_KEY": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
-            "OPENAI_API_KEY": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
-            "GEMINI_API_KEY": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
-            "GOOGLE_API_KEY": bool(os.environ.get("GOOGLE_API_KEY", "").strip()),
+            **{name: bool(os.environ.get(name, "").strip()) for name in LLM_ENV_VARS},
         },
     }
     print(json.dumps(payload, indent=2))
@@ -1362,6 +1372,12 @@ def _resolve_github_repo_arg(explicit_repo: str, repo_root_arg: str) -> tuple[st
                 file=sys.stderr,
             )
             return None, 2
+        if m.group("repo").lower().endswith(".git"):
+            print(
+                f"error: invalid --repo '{explicit}': expected 'owner/repo' (without '.git' suffix).",
+                file=sys.stderr,
+            )
+            return None, 2
         return explicit, 0
 
     resolved = _resolve_repo_root(repo_root_arg)
@@ -1381,7 +1397,7 @@ def _resolve_github_repo_arg(explicit_repo: str, repo_root_arg: str) -> tuple[st
     return github_repo, 0
 
 
-def _list_github_actions_secrets(github_repo: str) -> set[str] | None:
+def _list_github_actions_secrets(github_repo: str) -> tuple[set[str], set[str]] | None:
     try:
         list_proc = _run(
             ["gh", "secret", "list", "--repo", github_repo, "--app", "actions", "--json", "name"],
@@ -1415,11 +1431,45 @@ def _list_github_actions_secrets(github_repo: str) -> set[str] | None:
         )
         return None
 
-    return {
+    repo_secrets = {
         str(item.get("name", "")).upper()
         for item in secrets_list
         if isinstance(item, dict) and item.get("name")
     }
+
+    org_secrets: set[str] = set()
+    try:
+        org_proc = _run(
+            [
+                "gh",
+                "api",
+                "--paginate",
+                f"repos/{github_repo}/actions/organization-secrets",
+                "--jq",
+                ".secrets[]?.name",
+            ],
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(
+            f"warning: could not check organization Actions secrets for {github_repo}: {exc}",
+            file=sys.stderr,
+        )
+    else:
+        if org_proc.returncode == 0:
+            for line in (org_proc.stdout or "").splitlines():
+                name = line.strip().upper()
+                if name and SECRET_NAME_RE.match(name):
+                    org_secrets.add(name)
+        else:
+            detail = (org_proc.stderr or org_proc.stdout or "").strip()
+            if not re.search(r"\b(404|422)\b", detail):
+                print(
+                    f"warning: could not check organization Actions secrets for {github_repo}: {detail}",
+                    file=sys.stderr,
+                )
+
+    return repo_secrets, org_secrets
 
 
 def _set_github_actions_secret(
@@ -1501,16 +1551,24 @@ def cmd_sync_ci_secret(args: argparse.Namespace) -> int:
         )
         return 1
 
-    existing_secrets = _list_github_actions_secrets(github_repo)
-    if existing_secrets is None:
+    listed = _list_github_actions_secrets(github_repo)
+    if listed is None:
         return 1
+    repo_secrets, org_secrets = listed
 
-    already_set = secret_name.upper() in existing_secrets
-    if already_set and not args.force:
-        print(
-            f"sync-ci-secret: {secret_name} is already configured on {github_repo} "
-            "(use --force to overwrite)"
-        )
+    already_in_repo = secret_name.upper() in repo_secrets
+    already_in_org = secret_name.upper() in org_secrets
+    if (already_in_repo or already_in_org) and not args.force:
+        if already_in_repo:
+            print(
+                f"sync-ci-secret: {secret_name} is already configured on {github_repo} "
+                "(use --force to overwrite)"
+            )
+        else:
+            print(
+                f"sync-ci-secret: {secret_name} is already configured on {github_repo} "
+                "via organization secrets (use --force to set a repository-level override)"
+            )
         return 0
 
     token = os.environ.get(token_env, "").strip()
@@ -1527,106 +1585,169 @@ def cmd_sync_ci_secret(args: argparse.Namespace) -> int:
         secret_name,
         token_env,
         token,
-        overwrite=already_set,
+        overwrite=already_in_repo,
         dry_run=args.dry_run,
     )
 
 
-def cmd_sync_llm_secret(args: argparse.Namespace) -> int:
-    provider = (args.provider or "auto").strip().lower()
-    specs_by_provider = {
-        prov: (secret_name, candidate_envs) for prov, secret_name, candidate_envs in LLM_PROVIDER_SPECS
-    }
-    if provider != "auto" and provider not in specs_by_provider:
-        print(
-            f"error: invalid --provider '{args.provider}': expected auto, anthropic, openai, or gemini.",
-            file=sys.stderr,
-        )
-        return 2
+def _read_configured_llm_provider(repo_root: Path) -> tuple[str | None, int]:
+    cfg_path, err = _check_contained_path(repo_root, ".context/config.toml")
+    if err:
+        print(err, file=sys.stderr)
+        return None, 1
+    assert cfg_path is not None
+    if not cfg_path.exists():
+        return None, 0
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        print(f"error: failed to read {cfg_path}: {exc}", file=sys.stderr)
+        return None, 1
+    llm_section = data.get("llm")
+    if not isinstance(llm_section, dict):
+        return None, 0
+    raw_provider = llm_section.get("provider")
+    if isinstance(raw_provider, str) and raw_provider.strip():
+        return raw_provider.strip().lower(), 0
+    return None, 0
 
+
+def cmd_sync_llm_secret(args: argparse.Namespace) -> int:
+    cli_provider = (args.provider or "auto").strip().lower()
     raw_token_env = (args.token_env or "").strip()
-    if raw_token_env and provider == "auto":
+    if raw_token_env and cli_provider == "auto":
         print(
-            "error: --token-env requires an explicit --provider (anthropic, openai, or gemini).",
+            f"error: --token-env requires an explicit --provider ({', '.join(LLM_PROVIDERS)}).",
             file=sys.stderr,
         )
         return 2
     if raw_token_env and not SECRET_NAME_RE.match(raw_token_env):
         print(
             f"error: invalid --token-env '{raw_token_env}'. "
-            "Expected uppercase letters, digits, and underscores (e.g. ANTHROPIC_API_KEY).",
+            f"Expected uppercase letters, digits, and underscores (e.g. {LLM_SECRET_NAMES[0]}).",
             file=sys.stderr,
         )
         return 2
 
-    github_repo, rc = _resolve_github_repo_arg(args.repo, args.repo_root)
+    explicit_repo = (args.repo or "").strip()
+    repo_root_arg = args.repo_root
+    github_repo, rc = _resolve_github_repo_arg(
+        explicit_repo, repo_root_arg if repo_root_arg is not None else "."
+    )
     if github_repo is None:
         return rc
 
+    cfg_provider: str | None = None
+    if not explicit_repo or repo_root_arg is not None:
+        resolved_cfg_root = _resolve_repo_root(
+            repo_root_arg if repo_root_arg is not None else "."
+        )
+        if resolved_cfg_root is None:
+            return 1
+        cfg_root, _ = resolved_cfg_root
+        cfg_provider, cfg_rc = _read_configured_llm_provider(cfg_root)
+        if cfg_rc != 0:
+            return cfg_rc
+
+    if cli_provider == "auto" and cfg_provider:
+        if cfg_provider == "heuristic":
+            print(
+                'sync-llm-secret: .context/config.toml sets [llm] provider = "heuristic"; '
+                "skipping LLM secret sync (pass --provider <name> to override)"
+            )
+            return 0
+        if cfg_provider == "auto":
+            effective_provider = "auto"
+        elif cfg_provider in LLM_PROVIDER_MAP:
+            effective_provider = cfg_provider
+        else:
+            print(
+                f"error: unsupported [llm] provider '{cfg_provider}' in .context/config.toml "
+                f"(expected auto, heuristic, or one of {', '.join(LLM_PROVIDERS)}).",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        effective_provider = cli_provider
+
+    secrets_display = ", ".join(LLM_SECRET_NAMES[:-1]) + f", or {LLM_SECRET_NAMES[-1]}"
     if not shutil.which("gh"):
         print(
             "error: `gh` CLI is not installed; set an LLM Actions secret "
-            f"(ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY) manually on {github_repo}.",
+            f"({secrets_display}) manually on {github_repo}.",
             file=sys.stderr,
         )
         return 1
 
-    existing_secrets = _list_github_actions_secrets(github_repo)
-    if existing_secrets is None:
+    listed = _list_github_actions_secrets(github_repo)
+    if listed is None:
         return 1
+    repo_secrets, org_secrets = listed
+    all_secrets = repo_secrets | org_secrets
+    configured = [secret for _, secret, _ in LLM_PROVIDER_SPECS if secret.upper() in all_secrets]
 
     chosen_secret = ""
     chosen_env = ""
     token = ""
-    already_set = False
 
-    if provider == "auto":
-        configured = [
-            secret_name
-            for _, secret_name, _ in LLM_PROVIDER_SPECS
-            if secret_name.upper() in existing_secrets
-        ]
+    if effective_provider == "auto":
         if configured and not args.force:
             joined = ", ".join(configured)
             verb = "is" if len(configured) == 1 else "are"
             print(
                 f"sync-llm-secret: {joined} {verb} already configured on {github_repo} "
-                "(use --force to overwrite)"
+                "(use --provider <name> [--force] to add or replace a key)"
             )
             return 0
 
-        for _, secret_name, candidate_envs in LLM_PROVIDER_SPECS:
-            for env_name in candidate_envs:
-                candidate = os.environ.get(env_name, "").strip()
-                if candidate:
-                    chosen_secret = secret_name
-                    chosen_env = env_name
-                    token = candidate
-                    break
-            if chosen_secret:
+        for _, secret_name, _ in LLM_PROVIDER_SPECS:
+            candidate = os.environ.get(secret_name, "").strip()
+            if candidate:
+                chosen_secret = secret_name
+                chosen_env = secret_name
+                token = candidate
                 break
 
         if not chosen_secret:
+            google_hint = ""
+            if os.environ.get("GOOGLE_API_KEY", "").strip():
+                google_hint = (
+                    " (GOOGLE_API_KEY is set, but --provider auto does not upload it automatically; "
+                    "pass --provider gemini to sync it as GEMINI_API_KEY)"
+                )
+            checked_list = ", ".join(LLM_SECRET_NAMES)
             print(
-                f"error: no LLM API key environment variable is set (checked ANTHROPIC_API_KEY, "
-                f"OPENAI_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY); set one and retry, or add "
-                f"ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY manually in GitHub Actions "
-                f"secrets for {github_repo} (without a key, curation runs in deterministic `heuristic` mode).",
+                f"error: no LLM API key environment variable is set (checked {checked_list}); "
+                f"set one and retry, or add {secrets_display} manually in GitHub Actions "
+                f"secrets for {github_repo} (without a key, curation runs in deterministic "
+                f"`heuristic` mode).{google_hint}",
                 file=sys.stderr,
             )
-            return 1
-        already_set = chosen_secret.upper() in existing_secrets
+            return EXIT_NO_LLM_KEY
     else:
-        chosen_secret, default_envs = specs_by_provider[provider]
-        already_set = chosen_secret.upper() in existing_secrets
-        if already_set and not args.force:
-            print(
-                f"sync-llm-secret: {chosen_secret} is already configured on {github_repo} "
-                "(use --force to overwrite)"
-            )
+        chosen_secret, default_envs = LLM_PROVIDER_MAP[effective_provider]
+        already_in_repo = chosen_secret.upper() in repo_secrets
+        already_in_org = chosen_secret.upper() in org_secrets
+        if (already_in_repo or already_in_org) and not args.force:
+            if already_in_repo:
+                print(
+                    f"sync-llm-secret: {chosen_secret} is already configured on {github_repo} "
+                    "(use --force to overwrite)"
+                )
+            else:
+                print(
+                    f"sync-llm-secret: {chosen_secret} is already configured on {github_repo} "
+                    "via organization secrets (use --force to set a repository-level override)"
+                )
             return 0
 
-        candidate_envs = (raw_token_env,) if raw_token_env else default_envs
+        if raw_token_env:
+            candidate_envs: tuple[str, ...] = (raw_token_env,)
+        elif cli_provider != "auto":
+            candidate_envs = default_envs
+        else:
+            candidate_envs = (chosen_secret,)
+
         for env_name in candidate_envs:
             candidate = os.environ.get(env_name, "").strip()
             if candidate:
@@ -1636,21 +1757,57 @@ def cmd_sync_llm_secret(args: argparse.Namespace) -> int:
 
         if not token:
             checked = " or ".join(candidate_envs)
+            google_hint = ""
+            if (
+                effective_provider == "gemini"
+                and cli_provider == "auto"
+                and os.environ.get("GOOGLE_API_KEY", "").strip()
+            ):
+                google_hint = (
+                    " (GOOGLE_API_KEY is set, but --provider auto does not upload it automatically; "
+                    "pass --provider gemini to sync it as GEMINI_API_KEY)"
+                )
             print(
                 f"error: environment variable {checked} is not set or empty; set it or add "
-                f"ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY manually in GitHub Actions "
-                f"secrets for {github_repo} (without a key, curation runs in deterministic `heuristic` mode).",
+                f"{secrets_display} manually in GitHub Actions secrets for {github_repo} "
+                f"(without a key, curation runs in deterministic `heuristic` mode).{google_hint}",
                 file=sys.stderr,
             )
-            return 1
+            return EXIT_NO_LLM_KEY
+
+    if UNSAFE_TOKEN_RE.search(token):
+        print(
+            f"error: environment variable {chosen_env} contains whitespace or control characters.",
+            file=sys.stderr,
+        )
+        return 2
+
+    other_configured = [s for s in configured if s != chosen_secret]
+    if other_configured:
+        resulting = [s for _, s, _ in LLM_PROVIDER_SPECS if s == chosen_secret or s in configured]
+        preferred = resulting[0]
+        print(
+            f"warning: {github_repo} will have multiple LLM secrets ({', '.join(resulting)}); "
+            f"`ctx curate --provider auto` prefers {preferred}.",
+            file=sys.stderr,
+        )
 
     return _set_github_actions_secret(
         github_repo,
         chosen_secret,
         chosen_env,
         token,
-        overwrite=already_set,
+        overwrite=(chosen_secret.upper() in repo_secrets),
         dry_run=args.dry_run,
+    )
+
+
+def _actions_pr_manual_hint(github_repo: str) -> str:
+    return (
+        "Ensure you have repository admin permissions (`Administration: Read and write` / "
+        "`repo` scope) and that the setting is not locked by organization or enterprise policy "
+        "(HTTP 409), or enable 'Allow GitHub Actions to create and approve pull requests' "
+        f"manually in Settings → Actions → General on {github_repo}."
     )
 
 
@@ -1668,14 +1825,13 @@ def cmd_enable_actions_pr(args: argparse.Namespace) -> int:
         return 1
 
     endpoint = f"repos/{github_repo}/actions/permissions/workflow"
+    manual_hint = _actions_pr_manual_hint(github_repo)
     try:
         get_proc = _run(["gh", "api", endpoint], timeout=30)
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(
-            f"error: failed to read Actions workflow permissions for {github_repo} ({exc}); "
-            "ensure your token has repository Administration access or enable "
-            "'Allow GitHub Actions to create and approve pull requests' manually in "
-            f"Settings → Actions → General on {github_repo}.",
+            f"error: failed to read Actions workflow permissions for {github_repo} ({exc}). "
+            f"{manual_hint}",
             file=sys.stderr,
         )
         return 1
@@ -1684,9 +1840,7 @@ def cmd_enable_actions_pr(args: argparse.Namespace) -> int:
         detail = (get_proc.stderr or get_proc.stdout or "").strip()
         print(
             f"error: failed to read Actions workflow permissions for {github_repo}: {detail}. "
-            "Ensure you have repository admin permissions (`Administration: Read and write` / "
-            "`repo` scope) or enable 'Allow GitHub Actions to create and approve pull requests' "
-            f"manually in Settings → Actions → General on {github_repo}.",
+            f"{manual_hint}",
             file=sys.stderr,
         )
         return 1
@@ -1717,14 +1871,43 @@ def cmd_enable_actions_pr(args: argparse.Namespace) -> int:
         )
         return 1
 
-    if current_default != "read":
-        print(
-            f"warning: {github_repo} currently has default_workflow_permissions={current_default!r}; "
-            "preserving it (recommended: 'read' in Settings → Actions → General).",
-            file=sys.stderr,
-        )
+    pr_already_enabled = data.get("can_approve_pull_request_reviews") is True
+    if current_default == "write":
+        if args.set_read_default:
+            target_default = "read"
+        elif args.allow_write_default:
+            target_default = "write"
+            print(
+                f"warning: {github_repo} has default_workflow_permissions='write'; preserving it "
+                "per --allow-write-default (recommended: re-run with --set-read-default or switch "
+                "to 'read' in Settings → Actions → General).",
+                file=sys.stderr,
+            )
+        elif pr_already_enabled:
+            print(
+                f"warning: {github_repo} has default_workflow_permissions='write' with PR creation "
+                "already enabled; pass --set-read-default or switch default permissions to 'read' "
+                "in Settings → Actions → General.",
+                file=sys.stderr,
+            )
+            print(
+                f"enable-actions-pr: GitHub Actions PR creation is already enabled on {github_repo} "
+                "(default_workflow_permissions=write)"
+            )
+            return 0
+        else:
+            print(
+                f"error: refusing to enable GitHub Actions PR approval on {github_repo} while "
+                "default_workflow_permissions='write' (workflows without a `permissions:` block "
+                "would receive write-capable PR-approval tokens). Re-run with --set-read-default "
+                "(recommended) or --allow-write-default.",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        target_default = "read"
 
-    if data.get("can_approve_pull_request_reviews") is True:
+    if pr_already_enabled and target_default == current_default:
         print(
             f"enable-actions-pr: GitHub Actions PR creation is already enabled on {github_repo} "
             f"(default_workflow_permissions={current_default})"
@@ -1732,10 +1915,16 @@ def cmd_enable_actions_pr(args: argparse.Namespace) -> int:
         return 0
 
     if args.dry_run:
-        print(
-            f"would enable GitHub Actions PR creation on {github_repo} "
-            f"(preserving default_workflow_permissions={current_default})"
-        )
+        if target_default != current_default:
+            print(
+                f"would enable GitHub Actions PR creation on {github_repo} "
+                f"(changing default_workflow_permissions from {current_default} to {target_default})"
+            )
+        else:
+            print(
+                f"would enable GitHub Actions PR creation on {github_repo} "
+                f"(preserving default_workflow_permissions={current_default})"
+            )
         return 0
 
     try:
@@ -1747,7 +1936,7 @@ def cmd_enable_actions_pr(args: argparse.Namespace) -> int:
                 "PUT",
                 endpoint,
                 "-f",
-                f"default_workflow_permissions={current_default}",
+                f"default_workflow_permissions={target_default}",
                 "-F",
                 "can_approve_pull_request_reviews=true",
             ],
@@ -1755,10 +1944,8 @@ def cmd_enable_actions_pr(args: argparse.Namespace) -> int:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(
-            f"error: failed to update Actions workflow permissions for {github_repo} ({exc}); "
-            "ensure your token has repository Administration access or enable "
-            "'Allow GitHub Actions to create and approve pull requests' manually in "
-            f"Settings → Actions → General on {github_repo}.",
+            f"error: failed to update Actions workflow permissions for {github_repo} ({exc}). "
+            f"{manual_hint}",
             file=sys.stderr,
         )
         return 1
@@ -1767,16 +1954,14 @@ def cmd_enable_actions_pr(args: argparse.Namespace) -> int:
         detail = (put_proc.stderr or put_proc.stdout or "").strip()
         print(
             f"error: failed to update Actions workflow permissions for {github_repo}: {detail}. "
-            "Ensure you have repository admin permissions (`Administration: Read and write` / "
-            "`repo` scope) or enable 'Allow GitHub Actions to create and approve pull requests' "
-            f"manually in Settings → Actions → General on {github_repo}.",
+            f"{manual_hint}",
             file=sys.stderr,
         )
         return 1
 
     print(
         f"enabled GitHub Actions PR creation on {github_repo} "
-        f"(default_workflow_permissions={current_default})"
+        f"(default_workflow_permissions={target_default})"
     )
     return 0
 
@@ -1869,11 +2054,15 @@ def build_parser() -> argparse.ArgumentParser:
         "sync-llm-secret",
         help="Set a GitHub Actions LLM API key secret from an environment variable via `gh`.",
     )
-    p_sync_llm.add_argument("--repo-root", default=".", help="Target repository path.")
+    p_sync_llm.add_argument(
+        "--repo-root",
+        default=None,
+        help="Target repository path (reads `.context/config.toml` [llm] provider when set).",
+    )
     p_sync_llm.add_argument("--repo", default="", help="Explicit GitHub repo (owner/repo).")
     p_sync_llm.add_argument(
         "--provider",
-        choices=("auto", "anthropic", "openai", "gemini"),
+        choices=("auto", *LLM_PROVIDERS),
         default="auto",
         help="LLM provider secret to sync (default: auto-detect).",
     )
@@ -1892,10 +2081,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_actions_pr = sub.add_parser(
         "enable-actions-pr",
-        help="Enable GitHub Actions PR creation while preserving default workflow permissions.",
+        help="Enable GitHub Actions PR creation while preserving safe workflow permissions.",
     )
     p_actions_pr.add_argument("--repo-root", default=".", help="Target repository path.")
     p_actions_pr.add_argument("--repo", default="", help="Explicit GitHub repo (owner/repo).")
+    pr_perm_group = p_actions_pr.add_mutually_exclusive_group()
+    pr_perm_group.add_argument(
+        "--set-read-default",
+        action="store_true",
+        help="Switch default workflow permissions from 'write' to 'read' while enabling PR creation.",
+    )
+    pr_perm_group.add_argument(
+        "--allow-write-default",
+        action="store_true",
+        help="Explicitly allow enabling PR creation when default workflow permissions are 'write'.",
+    )
     p_actions_pr.add_argument(
         "--dry-run",
         action="store_true",
