@@ -120,6 +120,25 @@ DRY_RUN_INTERP_RE = re.compile(r'if \[ "\$\{\{\s*inputs\.dry_run\s*\}\}" = "true
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 BARE_YAML_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 YAML_RESERVED_SCALARS = frozenset({"true", "false", "null", "yes", "no", "on", "off", "~"})
+STRAY_HOOK_LOCK_RELS: tuple[str, ...] = (
+    ".claude/settings.json.lock",
+    ".agents/hooks.json.lock",
+    ".cursor/hooks.json.lock",
+    ".codex/hooks.json.lock",
+)
+STEP_BLOCK_RE = re.compile(
+    r"^(?P<indent>[ \t]*)- name:[ \t]*(?P<name>[^\n]+)\n"
+    r"(?:(?:[ \t]*\n)*(?P=indent)[ \t]+[^\n]*(?:\n|\Z))*",
+    flags=re.MULTILINE,
+)
+TOP_LEVEL_ENV_RE = re.compile(
+    r"^env:[ \t]*(?:#[^\n]*)?\n(?P<body>(?:[ \t]+[^\n]*\n|[ \t]*\n)*)",
+    flags=re.MULTILINE,
+)
+TOP_LEVEL_FLOW_ENV_RE = re.compile(
+    r"^(?P<line>env:[ \t]*\{[ \t]*\}[ \t]*(?:#[^\n]*)?\n)",
+    flags=re.MULTILINE,
+)
 
 
 def _redact_secret(text: str, secret: str) -> str:
@@ -806,60 +825,314 @@ def _ensure_readonly_validate_permissions(workflow_text: str) -> str:
     )
 
 
-def _rewrite_install_step_source(workflow_text: str, install_source: str) -> str:
+def _ensure_workflow_source_env(
+    workflow_text: str, install_source: str, *, force: bool
+) -> tuple[str, bool]:
+    legacy_src = f"git+https://github.com/{LEGACY_REPO_SLUG}.git"
+    env_m = TOP_LEVEL_ENV_RE.search(workflow_text)
+    if env_m:
+        body = env_m.group("body")
+        src_re = re.compile(
+            r'^([ \t]+AGENT_CONTEXT_SOURCE:[ \t]*)("(?:\\.|[^"\\])*"|\'(?:\'\'|[^\'])*\'|[^\s#\n]+)([ \t]*(?:#[^\r\n]*)?\r?\n?)$',
+            flags=re.MULTILINE,
+        )
+        src_m = src_re.search(body)
+        if src_m:
+            raw_val = src_m.group(2)
+            if raw_val.startswith('"') and raw_val.endswith('"') and len(raw_val) >= 2:
+                try:
+                    current_val = json.loads(raw_val)
+                except json.JSONDecodeError:
+                    current_val = raw_val[1:-1]
+            elif raw_val.startswith("'") and raw_val.endswith("'") and len(raw_val) >= 2:
+                current_val = raw_val[1:-1].replace("''", "'")
+            else:
+                current_val = raw_val
+            if force or current_val == legacy_src:
+                new_body = (
+                    body[: src_m.start(2)] + json.dumps(install_source) + body[src_m.end(2) :]
+                )
+                return (
+                    workflow_text[: env_m.start("body")]
+                    + new_body
+                    + workflow_text[env_m.end("body") :],
+                    True,
+                )
+            return workflow_text, True
+
+        if not INSTALL_STEP_RE.search(workflow_text) or not (
+            force or legacy_src in workflow_text
+        ):
+            return workflow_text, False
+
+        key_m = re.search(r"^([ \t]+)[A-Za-z0-9_]+:", body, flags=re.MULTILINE)
+        key_indent = key_m.group(1) if key_m else "  "
+        entry = f"{key_indent}AGENT_CONTEXT_SOURCE: {json.dumps(install_source)}\n"
+        stripped_body = body.rstrip("\n")
+        if stripped_body:
+            tail = body[len(stripped_body) :]
+            new_body = stripped_body + "\n" + entry + tail[1:]
+        else:
+            new_body = entry + body
+        return (
+            workflow_text[: env_m.start("body")] + new_body + workflow_text[env_m.end("body") :],
+            True,
+        )
+
+    if not INSTALL_STEP_RE.search(workflow_text) or not (
+        force or legacy_src in workflow_text
+    ):
+        return workflow_text, False
+
+    flow_m = TOP_LEVEL_FLOW_ENV_RE.search(workflow_text)
+    if flow_m:
+        replacement = f"env:\n  AGENT_CONTEXT_SOURCE: {json.dumps(install_source)}\n"
+        return (
+            workflow_text[: flow_m.start("line")]
+            + replacement
+            + workflow_text[flow_m.end("line") :],
+            True,
+        )
+
+    env_block = f"env:\n  AGENT_CONTEXT_SOURCE: {json.dumps(install_source)}\n\njobs:\n"
+    updated, count = re.subn(
+        r"^jobs:[ \t]*\n",
+        lambda _: env_block,
+        workflow_text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    return updated, count > 0
+
+
+def _rewrite_install_step_source(
+    workflow_text: str, install_source: str, *, use_env_var: bool = True
+) -> str:
+    target = "$AGENT_CONTEXT_SOURCE" if use_env_var else install_source
+
     def _repl(match: re.Match[str]) -> str:
         step = match.group(0)
-        return re.sub(r'pip install "[^"]+"', f'pip install "{install_source}"', step)
+        return re.sub(r'pip install "[^"]+"', f'pip install "{target}"', step)
 
     return INSTALL_STEP_RE.sub(_repl, workflow_text, count=1)
 
 
 def _render_private_install_step(
     indent: str,
-    install_source: str,
     https_url: str,
     repo_path: str,
     secret_name: str,
+    *,
+    is_validate: bool = False,
 ) -> str:
     # Why: Mirrors the `Install agent-context CLI` step in upstream
     # `agent_context/templates/scaffolding.py`, omitting `pip install -e .` so a
     # PR-controlled `pyproject.toml` cannot execute with the private PAT in env,
-    # and passing auth via in-memory `GIT_CONFIG_COUNT` against the stripped base URL.
+    # passing auth via in-memory `GIT_CONFIG_COUNT` against the stripped base URL
+    # with `GIT_TERMINAL_PROMPT=0`, and reading `$AGENT_CONTEXT_SOURCE` from workflow `env:`.
     i1 = indent + "  "
     i2 = indent + "    "
     i3 = indent + "      "
     lines = [
         f"{indent}- name: Install agent-context CLI",
-        f"{i1}env:",
-        f"{i2}{secret_name}: ${{{{ secrets.{secret_name} }}}}",
-        f"{i1}run: |",
-        f'{i2}if [ -n "${{{secret_name}:-}}" ]; then',
-        f"{i3}GIT_CONFIG_COUNT=1 \\",
-        f'{i3}GIT_CONFIG_KEY_0="url.https://x-access-token:${{{secret_name}}}@github.com/{repo_path}.insteadOf" \\',
-        f'{i3}GIT_CONFIG_VALUE_0="{https_url}" \\',
-        f'{i3}pip install "{install_source}"',
-        f"{i2}else",
-        f'{i3}pip install "{install_source}"',
-        f"{i2}fi",
     ]
+    if is_validate:
+        lines.append(f"{i1}id: install-ctx")
+    lines.append(f"{i1}env:")
+    lines.append(f"{i2}{secret_name}: ${{{{ secrets.{secret_name} }}}}")
+    if is_validate:
+        lines.append(
+            f"{i2}IS_FORK_PR: ${{{{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}}}"
+        )
+    lines.extend(
+        [
+            f"{i1}run: |",
+            f'{i2}if [ -n "${{{secret_name}:-}}" ]; then',
+            f"{i3}GIT_TERMINAL_PROMPT=0 \\",
+            f"{i3}GIT_CONFIG_COUNT=1 \\",
+            f'{i3}GIT_CONFIG_KEY_0="url.https://x-access-token:${{{secret_name}}}@github.com/{repo_path}.insteadOf" \\',
+            f'{i3}GIT_CONFIG_VALUE_0="{https_url}" \\',
+            f'{i3}pip install "$AGENT_CONTEXT_SOURCE"',
+        ]
+    )
+    if is_validate:
+        lines.extend(
+            [
+                f'{i3}echo "installed=true" >> "$GITHUB_OUTPUT"',
+                f'{i2}elif [ "${{IS_FORK_PR:-false}}" = "true" ]; then',
+                f'{i3}echo "::notice::Skipping agent-context validation on fork PR because secret {secret_name} is unavailable."',
+                f'{i3}echo "installed=false" >> "$GITHUB_OUTPUT"',
+                f"{i2}else",
+                f'{i3}echo "::error::Missing Actions secret {secret_name} required to install private agent-context package."',
+                f"{i3}exit 1",
+                f"{i2}fi",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"{i2}else",
+                f'{i3}echo "::error::Missing Actions secret {secret_name} required to install private agent-context package."',
+                f"{i3}exit 1",
+                f"{i2}fi",
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 
 def _rewrite_install_step_with_secret(
     workflow_text: str,
-    install_source: str,
     https_url: str,
     repo_path: str,
     secret_name: str,
+    *,
+    is_validate: bool = False,
 ) -> tuple[str, bool]:
     def _repl(match: re.Match[str]) -> str:
         indent = match.group("indent")
         return _render_private_install_step(
-            indent, install_source, https_url, repo_path, secret_name
+            indent, https_url, repo_path, secret_name, is_validate=is_validate
         )
 
     new_text, count = INSTALL_STEP_RE.subn(_repl, workflow_text, count=1)
     return new_text, count > 0
+
+
+def _guard_validate_step_for_fork_skip(workflow_text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        step = match.group(0)
+        if match.group("name").strip() == "Install agent-context CLI":
+            return step
+        if not re.search(r"\bctx\s+validate\b", step):
+            return step
+        indent = match.group("indent")
+        key_m = re.search(
+            rf"^({re.escape(indent)}[ \t]+)(?:id|if|uses|env|run|with|working-directory|continue-on-error):",
+            step,
+            flags=re.MULTILINE,
+        )
+        key_lvl = key_m.group(1) if key_m else (indent + "  ")
+        if re.search(rf"^{re.escape(key_lvl)}if:", step, flags=re.MULTILINE):
+            return step
+        first_nl = step.index("\n")
+        return (
+            step[: first_nl + 1]
+            + f"{key_lvl}if: steps.install-ctx.outputs.installed == 'true'\n"
+            + step[first_nl + 1 :]
+        )
+
+    return STEP_BLOCK_RE.sub(_repl, workflow_text)
+
+
+def _update_validate_push_branch(workflow_text: str, branch: str) -> str:
+    lines = workflow_text.splitlines(keepends=True)
+    on_idx = next(
+        (
+            idx
+            for idx, line in enumerate(lines)
+            if re.match(r"^on:[ \t]*(?:#.*)?$", line.rstrip("\r\n"))
+        ),
+        None,
+    )
+    if on_idx is None:
+        return workflow_text
+
+    on_end = len(lines)
+    for idx in range(on_idx + 1, len(lines)):
+        raw = lines[idx]
+        stripped = raw.lstrip(" \t")
+        if not stripped.strip() or stripped.startswith("#"):
+            continue
+        if len(raw) - len(stripped) == 0:
+            on_end = idx
+            break
+
+    on_child_indent: int | None = None
+    push_idx: int | None = None
+    push_indent = 0
+    for idx in range(on_idx + 1, on_end):
+        raw = lines[idx]
+        stripped = raw.lstrip(" \t")
+        if not stripped.strip() or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(stripped)
+        if on_child_indent is None:
+            on_child_indent = indent
+        if indent == on_child_indent and re.match(
+            r"^[ \t]+push:[ \t]*(?:#.*)?$", raw.rstrip("\r\n")
+        ):
+            push_idx = idx
+            push_indent = indent
+            break
+    if push_idx is None:
+        return workflow_text
+
+    push_end = on_end
+    for idx in range(push_idx + 1, on_end):
+        raw = lines[idx]
+        stripped = raw.lstrip(" \t")
+        if not stripped.strip() or stripped.startswith("#"):
+            continue
+        if len(raw) - len(stripped) <= push_indent:
+            push_end = idx
+            break
+
+    push_child_indent: int | None = None
+    single_inline_re = re.compile(
+        r'^(?:"(?:\\.|[^"\\])*"|\'(?:\'\'|[^\'])*\'|[^,\s#"\'\[\]]+)$'
+    )
+    for idx in range(push_idx + 1, push_end):
+        raw = lines[idx]
+        stripped = raw.lstrip(" \t")
+        if not stripped.strip() or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(stripped)
+        if push_child_indent is None:
+            push_child_indent = indent
+        if indent != push_child_indent or not stripped.startswith("branches:"):
+            continue
+
+        m_inline = re.match(
+            r'^([ \t]+branches:[ \t]*)\[([^\[\]\n]*)\]([ \t]*(?:#[^\r\n]*)?\r?\n?)$',
+            raw,
+        )
+        if m_inline:
+            inner = m_inline.group(2).strip()
+            if inner and single_inline_re.fullmatch(inner):
+                lines[idx] = (
+                    f"{m_inline.group(1)}[{json.dumps(branch)}]{m_inline.group(3)}"
+                )
+                return "".join(lines)
+            return workflow_text
+
+        if not re.match(r"^[ \t]+branches:[ \t]*(?:#.*)?$", raw.rstrip("\r\n")):
+            return workflow_text
+
+        item_re = re.compile(
+            r'^([ \t]*-[ \t]+)(?:"(?:\\.|[^"\\])*"|\'(?:\'\'|[^\'])*\'|[^\s#\n]+)([ \t]*(?:#[^\r\n]*)?\r?\n?)$'
+        )
+        item_matches: list[tuple[int, re.Match[str]]] = []
+        for j in range(idx + 1, push_end):
+            j_raw = lines[j]
+            j_stripped = j_raw.lstrip(" \t")
+            if not j_stripped.strip() or j_stripped.startswith("#"):
+                continue
+            j_indent = len(j_raw) - len(j_stripped)
+            if j_indent < push_child_indent or (
+                j_indent == push_child_indent and not j_stripped.startswith("-")
+            ):
+                break
+            m_item = item_re.match(j_raw)
+            if not m_item:
+                return workflow_text
+            item_matches.append((j, m_item))
+        if len(item_matches) == 1:
+            t_idx, t_m = item_matches[0]
+            lines[t_idx] = f"{t_m.group(1)}{json.dumps(branch)}{t_m.group(2)}"
+            return "".join(lines)
+        return workflow_text
+
+    return workflow_text
 
 
 def _resolve_pinned_github_source(
@@ -1150,6 +1423,16 @@ def cmd_post_init(args: argparse.Namespace) -> int:
             return 1
         checked[rel] = path
 
+    lock_paths: dict[str, Path] = {}
+    for rel in STRAY_HOOK_LOCK_RELS:
+        raw_lock = repo_root / rel
+        if raw_lock.exists() or raw_lock.is_symlink():
+            lock_path, lock_err = _check_contained_path(repo_root, rel)
+            if lock_err or lock_path is None:
+                print(lock_err, file=sys.stderr)
+                return 1
+            lock_paths[rel] = lock_path
+
     if getattr(args, "pin", False):
         pinned, pin_err, pin_rc = _resolve_pinned_github_source(
             install_source, token_env, explicit_token_env=token_env_explicit
@@ -1176,7 +1459,11 @@ def cmd_post_init(args: argparse.Namespace) -> int:
                 continue
             wf_text = wf_path.read_text(encoding="utf-8")
             wf_new, matched = _rewrite_install_step_with_secret(
-                wf_text, install_source, https_url, repo_path, secret_name
+                wf_text,
+                https_url,
+                repo_path,
+                secret_name,
+                is_validate=(rel == ".github/workflows/context-validate.yml"),
             )
             if not matched:
                 unmatched_workflows.append(rel)
@@ -1226,26 +1513,25 @@ def cmd_post_init(args: argparse.Namespace) -> int:
         if _write_if_changed(config_path, cfg_new):
             modified.append(".context/config.toml")
 
+    legacy_pip_src = f"git+https://github.com/{LEGACY_REPO_SLUG}.git"
+
     if curate_wf.is_file():
-        wf_new = wf_updates.get(
-            ".github/workflows/context-curate.yml", curate_wf.read_text(encoding="utf-8")
+        wf_orig = curate_wf.read_text(encoding="utf-8")
+        had_legacy = legacy_pip_src in wf_orig
+        wf_new = wf_updates.get(".github/workflows/context-curate.yml", wf_orig)
+        wf_new, has_env = _ensure_workflow_source_env(
+            wf_new, install_source, force=(explicit_source or bool(secret_name))
         )
         if not secret_name:
-            if explicit_source:
-                wf_new = _rewrite_install_step_source(wf_new, install_source)
-            else:
+            if has_env and (explicit_source or had_legacy):
+                wf_new = _rewrite_install_step_source(wf_new, install_source, use_env_var=True)
+            elif not has_env and not explicit_source:
                 wf_new = wf_new.replace(
-                    f'pip install "git+https://github.com/{LEGACY_REPO_SLUG}.git"',
+                    f'pip install "{legacy_pip_src}"',
                     f'pip install "{install_source}"',
                 )
         if default_branch:
-            wf_new, ref_matched = _update_checkout_ref(wf_new, default_branch)
-            if explicit_branch and not ref_matched:
-                print(
-                    "warning: --default-branch did not match checkout `ref:` in "
-                    ".github/workflows/context-curate.yml.",
-                    file=sys.stderr,
-                )
+            wf_new, _ = _update_checkout_ref(wf_new, default_branch)
         wf_new, residual_inputs = _harden_curate_workflow_inputs(wf_new)
         if residual_inputs:
             print(
@@ -1257,18 +1543,24 @@ def cmd_post_init(args: argparse.Namespace) -> int:
             modified.append(".github/workflows/context-curate.yml")
 
     if validate_wf.is_file():
-        wf_new = wf_updates.get(
-            ".github/workflows/context-validate.yml", validate_wf.read_text(encoding="utf-8")
-        )
-        if not secret_name:
-            if explicit_source:
-                wf_new = _rewrite_install_step_source(wf_new, install_source)
-            else:
-                wf_new = wf_new.replace(
-                    f'pip install "git+https://github.com/{LEGACY_REPO_SLUG}.git"',
-                    f'pip install "{install_source}"',
-                )
+        wf_orig = validate_wf.read_text(encoding="utf-8")
+        had_legacy = legacy_pip_src in wf_orig
+        wf_new = wf_updates.get(".github/workflows/context-validate.yml", wf_orig)
         wf_new = _ensure_readonly_validate_permissions(wf_new)
+        wf_new, has_env = _ensure_workflow_source_env(
+            wf_new, install_source, force=(explicit_source or bool(secret_name))
+        )
+        if secret_name:
+            wf_new = _guard_validate_step_for_fork_skip(wf_new)
+        elif has_env and (explicit_source or had_legacy):
+            wf_new = _rewrite_install_step_source(wf_new, install_source, use_env_var=True)
+        elif not has_env and not explicit_source:
+            wf_new = wf_new.replace(
+                f'pip install "{legacy_pip_src}"',
+                f'pip install "{install_source}"',
+            )
+        if default_branch:
+            wf_new = _update_validate_push_branch(wf_new, default_branch)
         if _write_if_changed(validate_wf, wf_new):
             modified.append(".github/workflows/context-validate.yml")
 
@@ -1283,8 +1575,14 @@ def cmd_post_init(args: argparse.Namespace) -> int:
             )
         else:
             wrapper_new = wrapper_text.replace(
-                f"CTX_INSTALL_SOURCE:-git+https://github.com/{LEGACY_REPO_SLUG}.git",
+                f"CTX_INSTALL_SOURCE:-{legacy_pip_src}",
                 f"CTX_INSTALL_SOURCE:-{install_source}",
+            )
+        if secret_name:
+            wrapper_new = re.sub(
+                r"\$\{CTX_TOKEN_ENV:-[^}]+\}",
+                lambda _: f"${{CTX_TOKEN_ENV:-{secret_name}}}",
+                wrapper_new,
             )
         if _write_if_changed(wrapper_path, wrapper_new, mode=0o755):
             modified.append(".agents/skills/agent-context/scripts/ctx")
@@ -1292,6 +1590,11 @@ def cmd_post_init(args: argparse.Namespace) -> int:
     gitignore_path = checked[".gitignore"]
     if _ensure_gitignore_entry(gitignore_path, ".context/.session/"):
         modified.append(".gitignore")
+
+    for rel, lock_path in lock_paths.items():
+        if lock_path.is_file():
+            lock_path.unlink()
+            modified.append(rel)
 
     if modified:
         for rel in modified:
