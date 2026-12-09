@@ -1468,6 +1468,316 @@ class PostInitTests(HelperTestBase):
         self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
         self.assertEqual((self.repo / ".gitignore").read_text(encoding="utf-8"), "dist/\n")
 
+    def test_post_init_private_secret_preserves_existing_pinned_source(self):
+        self._seed_legacy_files(branch_in_repo="main")
+        (self.repo / ".gitignore").write_text(".context/.session/\n", encoding="utf-8")
+        curate_wf = self.repo / ".github/workflows/context-curate.yml"
+        validate_wf = self.repo / ".github/workflows/context-validate.yml"
+
+        pinned_env_src = "git+https://github.com/myorg/agent-context.git@" + ("a" * 40)
+        pinned_inline_src = "git+https://github.com/otherorg/agent-context.git@" + ("b" * 40)
+        curate_wf.write_text(
+            "name: Curate Agent Context\n\n"
+            "env:\n"
+            f'  AGENT_CONTEXT_SOURCE: "{pinned_env_src}"\n\n'
+            "jobs:\n"
+            "  curate:\n"
+            "    steps:\n"
+            "      - name: Install agent-context CLI\n"
+            '        run: pip install "$AGENT_CONTEXT_SOURCE"\n',
+            encoding="utf-8",
+        )
+        validate_wf.write_text(
+            "name: Validate Agent Context\n\n"
+            "jobs:\n"
+            "  validate:\n"
+            "    steps:\n"
+            "      - name: Install agent-context CLI\n"
+            f'        run: pip install "{pinned_inline_src}"\n'
+            "      - name: Validate\n"
+            "        run: ctx validate --check-anchors\n",
+            encoding="utf-8",
+        )
+
+        rc, _, err = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--private-source-secret",
+            "CUSTOM_PAT",
+        )
+        self.assertEqual(rc, 0, err)
+        curate_out = curate_wf.read_text(encoding="utf-8")
+        val_out = validate_wf.read_text(encoding="utf-8")
+        self.assertIn(f'AGENT_CONTEXT_SOURCE: "{pinned_env_src}"', curate_out)
+        self.assertIn("myorg/agent-context.git.insteadOf", curate_out)
+        self.assertIn(f'AGENT_CONTEXT_SOURCE: "{pinned_inline_src}"', val_out)
+        self.assertIn("otherorg/agent-context.git.insteadOf", val_out)
+
+    def test_post_init_jobs_comments_crlf_and_nonempty_flow_env(self):
+        self._seed_legacy_files(branch_in_repo="main")
+        (self.repo / ".gitignore").write_text(".context/.session/\n", encoding="utf-8")
+        curate_wf = self.repo / ".github/workflows/context-curate.yml"
+        validate_wf = self.repo / ".github/workflows/context-validate.yml"
+
+        # 1. CRLF + comment on jobs: header
+        pinned = "git+https://github.com/techleek/agent-context.git@" + ("d" * 40)
+        validate_wf.write_bytes(
+            (
+                "name: Validate Agent Context\r\n\r\n"
+                "jobs:  # workflow jobs\r\n"
+                "  validate:\r\n"
+                "    steps:\r\n"
+                "      - name: Install agent-context CLI\r\n"
+                '        run: pip install "git+https://github.com/ericlee88/agent-context.git"\r\n'
+                "      - name: Validate\r\n"
+                "        run: ctx validate --check-anchors\r\n"
+            ).encode("utf-8")
+        )
+        curate_wf.write_text(
+            "name: Curate Agent Context\n\n"
+            "jobs: # curate jobs\n"
+            "  curate:\n"
+            "    steps:\n"
+            "      - name: Install agent-context CLI\n"
+            '        run: pip install "git+https://github.com/ericlee88/agent-context.git"\n',
+            encoding="utf-8",
+        )
+
+        rc1, _, err1 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            pinned,
+        )
+        self.assertEqual(rc1, 0, err1)
+        val_text = validate_wf.read_text(encoding="utf-8")
+        self.assertIn("permissions:\n  contents: read\n\n", val_text)
+        self.assertIn(f'env:\n  AGENT_CONTEXT_SOURCE: "{pinned}"\n\njobs:  # workflow jobs\n', val_text)
+        self.assertIn('pip install "$AGENT_CONTEXT_SOURCE"', val_text)
+        # Helper functions also preserve CRLF when invoked directly on \r\n strings.
+        raw_crlf = (
+            "name: Validate\r\n\r\njobs:  # workflow jobs\r\n  validate:\r\n    steps:\r\n"
+            "      - name: Install agent-context CLI\r\n"
+            '        run: pip install "git+https://github.com/ericlee88/agent-context.git"\r\n'
+            "      - run: ctx validate --check-anchors\r\n"
+        )
+        crlf_perms = helper._ensure_readonly_validate_permissions(raw_crlf)
+        self.assertIn("permissions:\r\n  contents: read\r\n\r\n", crlf_perms)
+        crlf_env, has_crlf_env = helper._ensure_workflow_source_env(
+            crlf_perms, pinned, ensure_present=True, overwrite_existing=True
+        )
+        self.assertTrue(has_crlf_env)
+        self.assertIn(f'env:\r\n  AGENT_CONTEXT_SOURCE: "{pinned}"\r\n\r\njobs:  # workflow jobs\r\n', crlf_env)
+        crlf_guarded = helper._guard_validate_step_for_fork_skip(crlf_env)
+        self.assertIn(
+            "      - if: steps.install-ctx.outputs.installed == 'true'\r\n"
+            "        run: ctx validate --check-anchors\r\n",
+            crlf_guarded,
+        )
+        curate_out = curate_wf.read_text(encoding="utf-8")
+        self.assertIn(f'env:\n  AGENT_CONTEXT_SOURCE: "{pinned}"\n\njobs: # curate jobs\n', curate_out)
+
+        # 2. Non-empty flow mapping env: { FOO: bar } avoids duplicate env: key and falls back safely
+        pinned2 = "git+https://github.com/techleek/agent-context.git@" + ("e" * 40)
+        validate_wf.write_text(
+            "name: Validate\n\n"
+            "env: { FOO: bar }\n\n"
+            "jobs:\n"
+            "  validate:\n"
+            "    steps:\n"
+            "      - name: Install agent-context CLI\n"
+            '        run: pip install "git+https://github.com/techleek/agent-context.git"\n'
+            "      - name: Validate\n"
+            "        run: ctx validate --check-anchors\n",
+            encoding="utf-8",
+        )
+        rc2, _, err2 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            pinned2,
+        )
+        self.assertEqual(rc2, 0, err2)
+        val_flow = validate_wf.read_text(encoding="utf-8")
+        self.assertEqual(val_flow.count("env:"), 1)
+        self.assertIn(f'pip install "{pinned2}"', val_flow)
+
+        # 3. Under --private-source-secret, non-empty flow env fails atomically before editing files
+        (self.repo / ".gitignore").write_text("dist/\n", encoding="utf-8")
+        before_curate = curate_wf.read_text(encoding="utf-8")
+        before_val = validate_wf.read_text(encoding="utf-8")
+        rc3, _, err3 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            pinned2,
+            "--private-source-secret",
+            "AGENT_CONTEXT_TOKEN",
+        )
+        self.assertEqual(rc3, 1)
+        self.assertIn("could not ensure top-level", err3)
+        self.assertEqual(curate_wf.read_text(encoding="utf-8"), before_curate)
+        self.assertEqual(validate_wf.read_text(encoding="utf-8"), before_val)
+        self.assertEqual((self.repo / ".gitignore").read_text(encoding="utf-8"), "dist/\n")
+
+    def test_post_init_handles_yaml_hash_single_quotes_glob_branches_nameless_steps_pip_quotes_and_dash_sources(self):
+        self._seed_legacy_files(branch_in_repo="main")
+        (self.repo / ".gitignore").write_text(".context/.session/\n", encoding="utf-8")
+        curate_wf = self.repo / ".github/workflows/context-curate.yml"
+        validate_wf = self.repo / ".github/workflows/context-validate.yml"
+
+        # 1. Leading-dash --install-source rejected with rc=2 (pass via = so argparse hands value to handler)
+        for bad in ("--index-url=https://evil.test/simple", "-r/tmp/req.txt"):
+            rc_bad, _, err_bad = self.run_helper(
+                "post-init", "--repo-root", str(self.repo), f"--install-source={bad}"
+            )
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("invalid --install-source", err_bad)
+
+        # 2. Single-quoted legacy env + unquoted #egg=... scalar + single-quoted & unquoted pip install specs
+        curate_wf.write_text(
+            "name: Curate\n\n"
+            "env:\n"
+            "  AGENT_CONTEXT_SOURCE: 'git+https://github.com/ericlee88/agent-context.git'\n\n"
+            "jobs:\n"
+            "  curate:\n"
+            "    steps:\n"
+            "      - name: Install agent-context CLI\n"
+            "        run: |\n"
+            "          if false; then\n"
+            "            pip install -e .\n"
+            "          else\n"
+            "            pip install 'git+https://github.com/ericlee88/agent-context.git'\n"
+            "          fi\n",
+            encoding="utf-8",
+        )
+        validate_wf.write_text(
+            "name: Validate\n\n"
+            "on:\n"
+            "  pull_request:\n"
+            "  push:\n"
+            "    branches:\n"
+            "      - release#1 # literal branch with #\n\n"
+            "env:\n"
+            "  AGENT_CONTEXT_SOURCE: git+https://github.com/techleek/agent-context.git#egg=agent-context # unquoted\n\n"
+            "jobs:\n"
+            "  validate:\n"
+            "    steps:\n"
+            "      - name: Install agent-context CLI\n"
+            "        run: pip install git+https://github.com/techleek/agent-context.git\n"
+            "      - run: ctx validate --check-anchors\n"
+            "      - id: val_multi\n"
+            "        run: |\n"
+            "          ctx validate --check-anchors\n",
+            encoding="utf-8",
+        )
+
+        new_src = "git+https://github.com/techleek/agent-context.git@" + ("f" * 40) + "#egg=agent-context"
+        rc1, _, err1 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            new_src,
+            "--default-branch",
+            "release#2",
+            "--private-source-secret",
+            "AGENT_CONTEXT_TOKEN",
+        )
+        self.assertEqual(rc1, 0, err1)
+
+        curate_out = curate_wf.read_text(encoding="utf-8")
+        self.assertIn(f'  AGENT_CONTEXT_SOURCE: "{new_src}"\n', curate_out)
+        self.assertNotIn("ericlee88", curate_out)
+
+        val_out = validate_wf.read_text(encoding="utf-8")
+        # Full #egg=agent-context replaced without trailing leftover '#egg=...'
+        self.assertIn(f'  AGENT_CONTEXT_SOURCE: "{new_src}" # unquoted\n', val_out)
+        self.assertNotIn("git+https://github.com/techleek/agent-context.git#egg=agent-context # unquoted", val_out)
+        self.assertIn('      - "release#2" # literal branch with #\n', val_out)
+        self.assertIn(
+            "      - if: steps.install-ctx.outputs.installed == 'true'\n"
+            "        run: ctx validate --check-anchors\n",
+            val_out,
+        )
+        self.assertIn(
+            "      - id: val_multi\n"
+            "        if: steps.install-ctx.outputs.installed == 'true'\n"
+            "        run: |\n",
+            val_out,
+        )
+
+        # Idempotent re-run leaves nameless and id-first steps untouched
+        rc2, out2, err2 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            new_src,
+            "--default-branch",
+            "release#2",
+            "--private-source-secret",
+            "AGENT_CONTEXT_TOKEN",
+        )
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("no changes needed", out2)
+
+        # 3. Single-item globs and inline multi-branch lists stay untouched in push.branches; unquoted pip rewritten
+        curate_wf.write_text(
+            "name: Curate\njobs:\n  curate:\n    steps:\n"
+            "      - name: Install agent-context CLI\n"
+            "        run: |\n"
+            "          pip install -e .\n"
+            "          pip install git+https://github.com/techleek/agent-context.git\n",
+            encoding="utf-8",
+        )
+        for glob_branch in ('["release/*"]', '["**"]', "\n      - \"release/*\""):
+            if glob_branch.startswith("\n"):
+                branches_yaml = f"    branches:{glob_branch}\n"
+            else:
+                branches_yaml = f"    branches: {glob_branch}\n"
+            validate_wf.write_text(
+                "name: Validate\n\non:\n  push:\n"
+                + branches_yaml
+                + "\npermissions:\n  contents: read\n\njobs:\n  validate:\n    steps:\n"
+                "      - name: Install agent-context CLI\n"
+                "        run: pip install 'git+https://github.com/techleek/agent-context.git'\n",
+                encoding="utf-8",
+            )
+            rc_g, _, err_g = self.run_helper(
+                "post-init",
+                "--repo-root",
+                str(self.repo),
+                "--default-branch",
+                "main",
+                "--install-source",
+                new_src,
+            )
+            self.assertEqual(rc_g, 0, err_g)
+            self.assertIn(branches_yaml, validate_wf.read_text(encoding="utf-8"))
+            self.assertIn('pip install "$AGENT_CONTEXT_SOURCE"', validate_wf.read_text(encoding="utf-8"))
+
+        curate_multi = curate_wf.read_text(encoding="utf-8")
+        self.assertIn("pip install -e .", curate_multi)
+        self.assertIn('pip install "$AGENT_CONTEXT_SOURCE"', curate_multi)
+
+        validate_wf.write_text(
+            "name: Validate\n\non:\n  push:\n    branches: [main, release]\n\n"
+            "permissions:\n  contents: read\n\njobs:\n  validate:\n    steps:\n"
+            "      - name: Install agent-context CLI\n"
+            '        run: pip install "$AGENT_CONTEXT_SOURCE"\n',
+            encoding="utf-8",
+        )
+        rc_multi, _, err_multi = self.run_helper(
+            "post-init", "--repo-root", str(self.repo), "--default-branch", "develop"
+        )
+        self.assertEqual(rc_multi, 0, err_multi)
+        self.assertIn("branches: [main, release]", validate_wf.read_text(encoding="utf-8"))
+
 
 class MergeClaudeHooksTests(HelperTestBase):
     def test_creates_settings_with_umask_mode_and_warns_until_scripts_exist(self):
