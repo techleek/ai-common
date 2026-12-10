@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -45,6 +46,11 @@ class Base(unittest.TestCase):
         os.environ.pop("XDG_CONFIG_HOME", None)
         self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
                                  for k, v in old.items()])
+        orig_which = ai.shutil.which
+        p = mock.patch.object(ai.shutil, "which",
+                              side_effect=lambda name, *a, **kw: None if name == "crontab" else orig_which(name, *a, **kw))
+        p.start()
+        self.addCleanup(p.stop)
 
     def run_cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -170,6 +176,115 @@ class HookTests(Base):
         self.assertTrue(any("ai-skills" in c and "update" in c for c in cmds))
         ai.set_claude_hook(False)
         self.assertEqual(json.loads(settings.read_text()), existing)
+
+    def test_claude_hook_preserves_symlink_mode_and_removes_cleanly(self):
+        target = self.tmp / "dotfiles-settings.json"
+        target.write_text('{"model": "y"}\n', encoding="utf-8")
+        target.chmod(0o644)
+        settings = self.home / ".claude/settings.json"
+        settings.symlink_to(target)
+        ai.set_claude_hook(True)
+        self.assertTrue(settings.is_symlink())
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+        self.assertIn("SessionStart", json.loads(target.read_text(encoding="utf-8")).get("hooks", {}))
+        ai.set_claude_hook(False)
+        self.assertTrue(settings.is_symlink())
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"model": "y"})
+
+    def test_claude_hook_guards_corrupt_malformed_and_non_file(self):
+        settings = self.home / ".claude/settings.json"
+        # Dangling symlink
+        settings.symlink_to(self.tmp / "missing-settings.json")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ai.set_claude_hook(True)
+        self.assertIn("leaving it alone", err.getvalue())
+        self.assertTrue(settings.is_symlink())
+        settings.unlink()
+
+        # Directory at settings.json
+        settings.mkdir()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ai.set_claude_hook(True)
+        self.assertIn("leaving it alone", err.getvalue())
+        self.assertTrue(settings.is_dir())
+        settings.rmdir()
+
+        # Corrupt JSON, non-UTF8 bytes, and malformed JSON shapes
+        bad_payloads = [
+            ("invalid json", b"{bad json"),
+            ("non-utf8", b"\xff\xfe"),
+            ("list root", b"[]"),
+            ("null hooks", b'{"hooks": null}'),
+            ("null SessionStart", b'{"hooks": {"SessionStart": null}}'),
+            ("bad group", b'{"hooks": {"SessionStart": [123]}}'),
+        ]
+        for label, raw in bad_payloads:
+            with self.subTest(label=label):
+                settings.write_bytes(raw)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    ai.set_claude_hook(True)
+                self.assertIn("leaving it alone", err.getvalue())
+                self.assertEqual(settings.read_bytes(), raw)
+
+        # Valid JSON with null command in an unrelated hook is handled safely without crashing
+        settings.write_text('{"hooks": {"SessionStart": [{"hooks": [{"command": null}]}]}}', encoding="utf-8")
+        ai.set_claude_hook(True)
+        self.assertEqual(ai.autoupdate_status()["claude"], "on")
+        ai.set_claude_hook(False)
+        self.assertEqual(ai.autoupdate_status()["claude"], "off")
+
+    def test_claude_hook_with_space_in_checkout_path(self):
+        spaced = self.tmp / "checkout with spaces"
+        spaced.mkdir()
+        os.environ["AI_COMMON_HOME"] = str(spaced)
+        ai.set_claude_hook(True)
+        ai.set_claude_hook(True)  # idempotent, does not duplicate
+        data = json.loads((self.home / ".claude/settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(data["hooks"]["SessionStart"]), 1)
+        self.assertEqual(ai.autoupdate_status()["claude"], "on")
+        ai.set_claude_hook(False)
+        self.assertEqual(ai.autoupdate_status()["claude"], "off")
+
+    def test_status_reports_autoupdate_state(self):
+        # Neither OpenCode nor cron present; Claude dir exists without settings.json
+        rc, out = self.run_cli("status")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("autoupdate: claude=off, opencode=n/a, cron=n/a", out)
+        self.assertIn("checkout  :", out)
+
+        # No ~/.claude directory -> claude=n/a
+        shutil.rmtree(self.home / ".claude")
+        self.assertEqual(ai.autoupdate_status()["claude"], "n/a")
+        (self.home / ".claude").mkdir()
+
+        # Malformed settings / dangling symlink -> claude=invalid
+        settings = self.home / ".claude/settings.json"
+        settings.write_text('{"hooks": null}', encoding="utf-8")
+        self.assertEqual(ai.autoupdate_status()["claude"], "invalid")
+        settings.unlink()
+        settings.symlink_to(self.tmp / "missing")
+        self.assertEqual(ai.autoupdate_status()["claude"], "invalid")
+        settings.unlink()
+
+        # OpenCode on / off / foreign, Claude on, cron on / off
+        (self.home / ".config/opencode").mkdir(parents=True)
+        ai.set_claude_hook(True)
+        ai.set_opencode_plugin(True)
+        with mock.patch.object(ai.shutil, "which", return_value="/usr/bin/crontab"):
+            with mock.patch.object(ai, "_read_crontab", return_value=(0, [f"23 * * * * cmd {ai.CRON_MARK}"])):
+                rc, out = self.run_cli("status")
+                self.assertEqual(rc, 0, out)
+                self.assertIn("autoupdate: claude=on, opencode=on, cron=on", out)
+            with mock.patch.object(ai, "_read_crontab", return_value=(1, [])):
+                ai.set_opencode_plugin(False)
+                rc, out = self.run_cli("status")
+                self.assertEqual(rc, 0, out)
+                self.assertIn("autoupdate: claude=on, opencode=off, cron=off", out)
+        (self.home / ".config/opencode/plugins/ai-skills-autoupdate.js").write_text("// foreign\n", encoding="utf-8")
+        self.assertEqual(ai.autoupdate_status()["opencode"], "foreign")
 
     def test_opencode_plugin_skips_when_not_installed(self):
         out, err = io.StringIO(), io.StringIO()
