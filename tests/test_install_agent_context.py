@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import importlib.util
 import io
@@ -8,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import tomllib
 import unittest
 from pathlib import Path
@@ -444,25 +446,42 @@ class PostInitTests(HelperTestBase):
             text = (self.repo / ".github/workflows" / wf_name).read_text(encoding="utf-8")
             self.assertIn(f'AGENT_CONTEXT_SOURCE: "{pinned}"', text)
             self.assertIn("AGENT_CONTEXT_TOKEN: ${{ secrets.AGENT_CONTEXT_TOKEN }}", text)
-            self.assertIn("GIT_TERMINAL_PROMPT=0 \\", text)
-            self.assertIn("GIT_CONFIG_COUNT=1", text)
+            self.assertIn("GIT_CONFIG_COUNT=2", text)
             self.assertIn(
-                'GIT_CONFIG_KEY_0="url.https://x-access-token:${AGENT_CONTEXT_TOKEN}@github.com/techleek/agent-context.git.insteadOf"',
+                'GIT_CONFIG_KEY_1="http.https://github.com/techleek/agent-context.git.extraHeader"',
                 text,
             )
-            self.assertIn(
-                'GIT_CONFIG_VALUE_0="https://github.com/techleek/agent-context.git"',
-                text,
-            )
-            self.assertIn('pip install "$AGENT_CONTEXT_SOURCE"', text)
+            self.assertIn('GIT_CONFIG_VALUE_1="AUTHORIZATION: basic ${AUTH_B64}"', text)
+            self.assertIn('env -u AGENT_CONTEXT_TOKEN', text)
+            self.assertIn('pip install "$CLONE_TARGET"', text)
             self.assertIn(
                 'echo "::error::Missing Actions secret AGENT_CONTEXT_TOKEN required to install private agent-context package."',
                 text,
             )
             self.assertIn("exit 1", text)
-            # Must not expose secret to PR-controlled `pip install -e .`
+            # Must not use insteadOf credential URLs or expose secret to PR-controlled `pip install -e .`
+            self.assertNotIn("insteadOf", text)
             self.assertNotIn("pip install -e .", text)
             self.assertNotIn("ericlee88", text)
+
+            install_blk = text.split("- name: Install agent-context CLI", 1)[1].split("run: |\n", 1)[1]
+            step_script_lines = []
+            for raw_line in install_blk.splitlines():
+                if raw_line and not raw_line.startswith("          "):
+                    break
+                step_script_lines.append(raw_line)
+            proc_sh = subprocess.run(
+                ["bash", "-n"],
+                input=textwrap.dedent("\n".join(step_script_lines)) + "\n",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_sh.returncode, 0, proc_sh.stderr)
+
+        curate_text = (self.repo / ".github/workflows/context-curate.yml").read_text(encoding="utf-8")
+        self.assertIn("concurrency:\n  group: context-curate\n  cancel-in-progress: false\n", curate_text)
+        self.assertNotIn("persist-credentials: false", curate_text)
 
         validate_text = (self.repo / ".github/workflows/context-validate.yml").read_text(
             encoding="utf-8"
@@ -470,6 +489,7 @@ class PostInitTests(HelperTestBase):
         self.assertIn("id: install-ctx", validate_text)
         self.assertIn("IS_FORK_PR:", validate_text)
         self.assertIn("if: steps.install-ctx.outputs.installed == 'true'", validate_text)
+        self.assertIn("with:\n          persist-credentials: false\n", validate_text)
 
         # Subsequent step preserved in both workflows
         self.assertIn(
@@ -710,9 +730,16 @@ class PostInitTests(HelperTestBase):
         self.assertEqual(
             cmd, ["git", "ls-remote", "--", "https://github.com/techleek/agent-context.git", "HEAD"]
         )
+        expected_b64 = base64.b64encode(b"x-access-token:ghp_super_secret_token_999").decode("ascii")
         self.assertEqual(extra_env["GIT_TERMINAL_PROMPT"], "0")
         self.assertEqual(extra_env["GIT_CONFIG_COUNT"], "2")
-        self.assertIn("ghp_super_secret_token_999", extra_env["GIT_CONFIG_KEY_1"])
+        self.assertEqual(extra_env["GIT_CONFIG_KEY_0"], "credential.https://github.com.helper")
+        self.assertEqual(extra_env["GIT_CONFIG_VALUE_0"], "")
+        self.assertEqual(
+            extra_env["GIT_CONFIG_KEY_1"],
+            "http.https://github.com/techleek/agent-context.git.extraHeader",
+        )
+        self.assertEqual(extra_env["GIT_CONFIG_VALUE_1"], f"AUTHORIZATION: basic {expected_b64}")
 
         expected_src = f"git+https://github.com/techleek/agent-context.git@{pinned_sha}"
         curate_text = (self.repo / ".github/workflows/context-curate.yml").read_text(
@@ -764,14 +791,17 @@ class PostInitTests(HelperTestBase):
             (self.repo / ".agents/skills/agent-context/scripts/ctx").read_text(encoding="utf-8"),
         )
 
-        # Auth failure on ls-remote redacts token and includes actionable private-repo hint
+        # Auth failure on ls-remote redacts raw token AND base64 Basic auth and includes actionable private-repo hint
         def fake_fail(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
             if cmd[:2] == ["git", "ls-remote"]:
                 return subprocess.CompletedProcess(
                     cmd,
                     128,
                     stdout="",
-                    stderr="fatal: auth failed with https://x-access-token:ghp_super_secret_token_999@github.com",
+                    stderr=(
+                        "fatal: auth failed with "
+                        f"https://x-access-token:ghp_super_secret_token_999@github.com and basic {expected_b64}"
+                    ),
                 )
             return orig_run(
                 cmd, cwd=cwd, timeout=timeout, extra_env=extra_env, stdin_input=stdin_input
@@ -792,6 +822,7 @@ class PostInitTests(HelperTestBase):
         self.assertEqual(rc_fail, 1)
         self.assertIn("***", err_fail)
         self.assertNotIn("ghp_super_secret_token_999", err_fail)
+        self.assertNotIn(expected_b64, err_fail)
         self.assertIn("AGENT_CONTEXT_TOKEN", err_fail)
 
     def test_post_init_pin_resolves_annotated_tag_and_avoids_suffix_collision(self):
@@ -1253,7 +1284,8 @@ class PostInitTests(HelperTestBase):
         self.assertNotIn('pip install "https', curate_text)
         self.assertIn('echo "::error::Missing Actions secret AGENT_CONTEXT_TOKEN', curate_text)
         self.assertNotIn("IS_FORK_PR", curate_text)
-        self.assertEqual(curate_text.count('pip install "$AGENT_CONTEXT_SOURCE"'), 1)
+        self.assertEqual(curate_text.count('pip install "$CLONE_TARGET"'), 1)
+        self.assertNotIn("insteadOf", curate_text)
 
         val_text = validate_wf.read_text(encoding="utf-8")
         self.assertLess(val_text.index("permissions:"), val_text.index("env:"))
@@ -1510,9 +1542,9 @@ class PostInitTests(HelperTestBase):
         curate_out = curate_wf.read_text(encoding="utf-8")
         val_out = validate_wf.read_text(encoding="utf-8")
         self.assertIn(f'AGENT_CONTEXT_SOURCE: "{pinned_env_src}"', curate_out)
-        self.assertIn("myorg/agent-context.git.insteadOf", curate_out)
+        self.assertIn("http.https://github.com/myorg/agent-context.git.extraHeader", curate_out)
         self.assertIn(f'AGENT_CONTEXT_SOURCE: "{pinned_inline_src}"', val_out)
-        self.assertIn("otherorg/agent-context.git.insteadOf", val_out)
+        self.assertIn("http.https://github.com/otherorg/agent-context.git.extraHeader", val_out)
 
     def test_post_init_jobs_comments_crlf_and_nonempty_flow_env(self):
         self._seed_legacy_files(branch_in_repo="main")
@@ -1777,6 +1809,160 @@ class PostInitTests(HelperTestBase):
         )
         self.assertEqual(rc_multi, 0, err_multi)
         self.assertIn("branches: [main, release]", validate_wf.read_text(encoding="utf-8"))
+
+    def test_ensure_curate_concurrency_and_validate_persist_credentials_false(self):
+        # 1. _ensure_curate_concurrency inserts before env:/jobs:, preserves CRLF, and skips if present.
+        raw_env = "name: Curate\n\nenv:\n  FOO: bar\n\njobs:\n  curate:\n    steps: []\n"
+        with_conc = helper._ensure_curate_concurrency(raw_env)
+        self.assertIn(
+            "concurrency:\n  group: context-curate\n  cancel-in-progress: false\n\nenv:\n",
+            with_conc,
+        )
+        self.assertEqual(helper._ensure_curate_concurrency(with_conc), with_conc)
+
+        custom_conc = "name: Curate\n\nconcurrency:\n  group: custom\n\njobs:\n  curate:\n    steps: []\n"
+        self.assertEqual(helper._ensure_curate_concurrency(custom_conc), custom_conc)
+
+        crlf_curate = "name: Curate\r\n\r\njobs:\r\n  curate:\r\n    steps: []\r\n"
+        crlf_conc = helper._ensure_curate_concurrency(crlf_curate)
+        self.assertIn("concurrency:\r\n  group: context-curate\r\n  cancel-in-progress: false\r\n\r\njobs:", crlf_conc)
+
+        # 2. _ensure_validate_persist_credentials_false handles all checkout variants safely.
+        no_with = (
+            "jobs:\n  validate:\n    steps:\n"
+            "      - name: Checkout repository\n        uses: actions/checkout@v4\n"
+            "      - run: echo ok\n"
+        )
+        added = helper._ensure_validate_persist_credentials_false(no_with)
+        self.assertIn(
+            "        uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n",
+            added,
+        )
+        self.assertEqual(helper._ensure_validate_persist_credentials_false(added), added)
+
+        dash_uses = "jobs:\n  validate:\n    steps:\n      - uses: actions/checkout@v4\n"
+        self.assertIn(
+            "      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n",
+            helper._ensure_validate_persist_credentials_false(dash_uses),
+        )
+
+        existing_with = (
+            "jobs:\r\n  validate:\r\n    steps:\r\n"
+            "      - name: Checkout\r\n        uses: actions/checkout@v4\r\n"
+            "        with:\r\n          fetch-depth: 0\r\n"
+        )
+        merged_with = helper._ensure_validate_persist_credentials_false(existing_with)
+        self.assertIn(
+            "        with:\r\n          persist-credentials: false\r\n          fetch-depth: 0\r\n",
+            merged_with,
+        )
+
+        # Preserves explicit persist-credentials and skips external repository checkouts.
+        ext_checkout = (
+            "jobs:\n  validate:\n    steps:\n"
+            "      - uses: actions/checkout@v4\n        with:\n          repository: org/other\n"
+        )
+        self.assertEqual(helper._ensure_validate_persist_credentials_false(ext_checkout), ext_checkout)
+
+        already_true = (
+            "jobs:\n  validate:\n    steps:\n"
+            "      - uses: actions/checkout@v4\n        with:\n          persist-credentials: true\n"
+        )
+        self.assertEqual(helper._ensure_validate_persist_credentials_false(already_true), already_true)
+
+    def test_rendered_private_install_step_executes_against_real_local_git_and_strips_pip_env(self):
+        # Create a real local git repository with a subdirectory package + commit SHA
+        upstream = self.tmp / "upstream_pkg_repo"
+        (upstream / "subpkg").mkdir(parents=True)
+        (upstream / "subpkg/pyproject.toml").write_text('[project]\nname="agent-context"\n', encoding="utf-8")
+        git(upstream, "init", "-q", "-b", "main")
+        git(upstream, "add", "-A")
+        git(upstream, "commit", "-qm", "initial")
+        sha = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+
+        self._seed_legacy_files(branch_in_repo="main")
+        pinned_sub = f"git+https://github.com/techleek/agent-context.git@{sha}#subdirectory=subpkg"
+        rc, _, err = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            pinned_sub,
+            "--private-source-secret",
+            "CUSTOM_TOKEN",
+        )
+        self.assertEqual(rc, 0, err)
+
+        curate_text = (self.repo / ".github/workflows/context-curate.yml").read_text(encoding="utf-8")
+        blk = curate_text.split("- name: Install agent-context CLI", 1)[1].split("run: |\n", 1)[1]
+        script_lines = []
+        for raw in blk.splitlines():
+            if raw and not raw.startswith("          "):
+                break
+            script_lines.append(raw)
+        step_script = "set -e\n" + textwrap.dedent("\n".join(script_lines)) + "\n"
+
+        # Wrap real git (rewriting https://github.com/... remote add to our local git repo) + log pip env
+        fake_bin = self.tmp / "step_bin"
+        fake_bin.mkdir()
+        git_headers = self.tmp / "git_headers.log"
+        pip_dump = self.tmp / "pip_dump.log"
+        real_git = shutil.which("git")
+        (fake_bin / "git").write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "if 'remote' in args and 'add' in args and args[-1].startswith('https://github.com/'):\n"
+            f"    args[-1] = {str(upstream)!r}\n"
+            "if 'fetch' in args:\n"
+            f"    pathlib.Path({str(git_headers)!r}).write_text(\n"
+            "        os.environ.get('GIT_CONFIG_KEY_1', '') + '=' + os.environ.get('GIT_CONFIG_VALUE_1', ''), encoding='utf-8'\n"
+            "    )\n"
+            f"os.execv({real_git!r}, [{real_git!r}, *args])\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "git").chmod(0o755)
+        (fake_bin / "pip").write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys\n"
+            "payload = {\n"
+            "    'target': sys.argv[-1],\n"
+            "    'has_toml': (pathlib.Path(sys.argv[-1]) / 'pyproject.toml').is_file(),\n"
+            "    'secret': os.environ.get('CUSTOM_TOKEN', 'UNSET'),\n"
+            "    'git_cnt': os.environ.get('GIT_CONFIG_COUNT', 'UNSET'),\n"
+            "    'git_k1': os.environ.get('GIT_CONFIG_KEY_1', 'UNSET'),\n"
+            "}\n"
+            f"pathlib.Path({str(pip_dump)!r}).write_text(json.dumps(payload), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "pip").chmod(0o755)
+
+        secret_val = "ghp_live_bash_test_token_321"
+        expected_b64 = base64.b64encode(f"x-access-token:{secret_val}".encode("utf-8")).decode("ascii")
+        py_parent = str(Path(sys.executable).parent)
+        proc = subprocess.run(
+            ["bash", "-e"],
+            input=step_script,
+            env={
+                "PATH": f"{fake_bin}:{py_parent}:/usr/bin:/bin",
+                "CUSTOM_TOKEN": secret_val,
+                "AGENT_CONTEXT_SOURCE": pinned_sub,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            git_headers.read_text(encoding="utf-8"),
+            f"http.https://github.com/techleek/agent-context.git.extraHeader=AUTHORIZATION: basic {expected_b64}",
+        )
+        dumped = json.loads(pip_dump.read_text(encoding="utf-8"))
+        self.assertTrue(dumped["has_toml"])
+        self.assertTrue(dumped["target"].endswith("/subpkg"))
+        self.assertEqual(dumped["secret"], "UNSET")
+        self.assertEqual(dumped["git_cnt"], "UNSET")
+        self.assertEqual(dumped["git_k1"], "UNSET")
 
 
 class MergeClaudeHooksTests(HelperTestBase):
@@ -2125,17 +2311,32 @@ class EnsureCtxTests(HelperTestBase):
         self.assertIn("(using $AGENT_CONTEXT_TOKEN)", out_dry)
         self.assertNotIn(secret, out_dry)
 
-        # Captures GIT_CONFIG_COUNT=2 when unset and appends when GIT_CONFIG_COUNT is pre-set
-        pip_envs: list[dict[str, str] | None] = []
+        # Captures git fetch extraHeader auth and stripped pip install environment
+        git_envs: list[dict[str, str] | None] = []
+        pip_calls: list[tuple[list[str], dict[str, str] | None, set[str] | None]] = []
 
-        def fake_run(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
+        def fake_run(
+            cmd,
+            *,
+            cwd=None,
+            timeout=30,
+            extra_env=None,
+            stdin_input=None,
+            unset_env=None,
+        ):
+            if cmd[0] == "git" and "fetch" in cmd:
+                git_envs.append(extra_env)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
             if cmd[0].endswith("/pip"):
-                pip_envs.append(extra_env)
+                pip_calls.append((list(cmd), extra_env, unset_env))
                 make_fake_ctx(cache_dir / "bin", "agent-context 0.1.0")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if cmd[0].endswith("/ctx") and cmd[1:] == ["--version"]:
                 return subprocess.CompletedProcess(cmd, 0, "agent-context 0.1.0\n", "")
             return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        expected_b64 = base64.b64encode(f"x-access-token:{secret}".encode("utf-8")).decode("ascii")
+        custom_b64 = base64.b64encode(b"x-access-token:custom_tok_789").decode("ascii")
 
         with (
             mock.patch.object(helper.sys, "executable", str(self._fake_py)),
@@ -2151,20 +2352,24 @@ class EnsureCtxTests(HelperTestBase):
             )
             self.assertEqual(rc1, 0, err1)
             self.assertEqual(
-                pip_envs[-1],
+                git_envs[-1],
                 {
                     "GIT_CONFIG_COUNT": "2",
                     "GIT_CONFIG_KEY_0": "credential.https://github.com.helper",
                     "GIT_CONFIG_VALUE_0": "",
-                    "GIT_CONFIG_KEY_1": (
-                        f"url.https://x-access-token:{secret}@github.com/techleek/agent-context.git.insteadOf"
-                    ),
-                    "GIT_CONFIG_VALUE_1": "https://github.com/techleek/agent-context.git",
+                    "GIT_CONFIG_KEY_1": "http.https://github.com/techleek/agent-context.git.extraHeader",
+                    "GIT_CONFIG_VALUE_1": f"AUTHORIZATION: basic {expected_b64}",
                 },
             )
+            pip_cmd, pip_env, pip_unset = pip_calls[-1]
+            self.assertIsNone(pip_env)
+            self.assertNotIn("github.com", pip_cmd[-1])
+            self.assertTrue({"AGENT_CONTEXT_TOKEN", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}.issubset(pip_unset))
 
-            # Pre-existing GIT_CONFIG_COUNT=1 appends at indices 1 and 2
+            # Pre-existing GIT_CONFIG_COUNT=1 appends at indices 1 and 2 on git, and stays unset for pip
             os.environ["GIT_CONFIG_COUNT"] = "1"
+            os.environ["GIT_CONFIG_KEY_0"] = "user.name"
+            self.addCleanup(os.environ.pop, "GIT_CONFIG_KEY_0", None)
             rc_app, _, err_app = self.run_helper(
                 "ensure-ctx",
                 "--source",
@@ -2174,15 +2379,19 @@ class EnsureCtxTests(HelperTestBase):
                 "--no-link",
             )
             self.assertEqual(rc_app, 0, err_app)
-            self.assertEqual(pip_envs[-1]["GIT_CONFIG_COUNT"], "3")
-            self.assertEqual(pip_envs[-1]["GIT_CONFIG_KEY_1"], "credential.https://github.com.helper")
+            self.assertEqual(git_envs[-1]["GIT_CONFIG_COUNT"], "3")
+            self.assertEqual(git_envs[-1]["GIT_CONFIG_KEY_1"], "credential.https://github.com.helper")
             self.assertEqual(
-                pip_envs[-1]["GIT_CONFIG_KEY_2"],
-                f"url.https://x-access-token:{secret}@github.com/techleek/agent-context.git.insteadOf",
+                git_envs[-1]["GIT_CONFIG_KEY_2"],
+                "http.https://github.com/techleek/agent-context.git.extraHeader",
             )
+            self.assertEqual(git_envs[-1]["GIT_CONFIG_VALUE_2"], f"AUTHORIZATION: basic {expected_b64}")
+            self.assertIn("GIT_CONFIG_KEY_0", pip_calls[-1][2])
             os.environ.pop("GIT_CONFIG_COUNT", None)
+            os.environ.pop("GIT_CONFIG_KEY_0", None)
 
             # --token-env "" disables auth
+            git_count_before = len(git_envs)
             rc_dis, _, err_dis = self.run_helper(
                 "ensure-ctx",
                 "--source",
@@ -2194,7 +2403,8 @@ class EnsureCtxTests(HelperTestBase):
                 "--no-link",
             )
             self.assertEqual(rc_dis, 0, err_dis)
-            self.assertIsNone(pip_envs[-1])
+            self.assertEqual(len(git_envs), git_count_before)
+            self.assertIsNone(pip_calls[-1][1])
 
             # Custom --token-env: warns when unset, uses when set
             rc_warn, _, err_warn = self.run_helper(
@@ -2209,7 +2419,7 @@ class EnsureCtxTests(HelperTestBase):
             )
             self.assertEqual(rc_warn, 0)
             self.assertIn("--token-env CUSTOM_PAT is not set", err_warn)
-            self.assertIsNone(pip_envs[-1])
+            self.assertIsNone(pip_calls[-1][1])
 
             os.environ["CUSTOM_PAT"] = "custom_tok_789"
             rc_cust, _, err_cust = self.run_helper(
@@ -2223,9 +2433,14 @@ class EnsureCtxTests(HelperTestBase):
                 "--no-link",
             )
             self.assertEqual(rc_cust, 0, err_cust)
-            self.assertIn("custom_tok_789", pip_envs[-1]["GIT_CONFIG_KEY_1"])
+            self.assertEqual(
+                git_envs[-1]["GIT_CONFIG_VALUE_1"],
+                f"AUTHORIZATION: basic {custom_b64}",
+            )
+            self.assertIn("CUSTOM_PAT", pip_calls[-1][2])
 
             # Local checkout and non-GitHub URL do NOT receive GIT_CONFIG_* auth
+            git_count_before = len(git_envs)
             local_ac = self.home / "local_ac"
             local_ac.mkdir()
             (local_ac / "pyproject.toml").write_text('[project]\nname = "agent-context"\n')
@@ -2238,7 +2453,8 @@ class EnsureCtxTests(HelperTestBase):
                 "--no-link",
             )
             self.assertEqual(rc_loc, 0, err_loc)
-            self.assertIsNone(pip_envs[-1])
+            self.assertEqual(len(git_envs), git_count_before)
+            self.assertIsNone(pip_calls[-1][1])
 
             rc_gl, _, err_gl = self.run_helper(
                 "ensure-ctx",
@@ -2249,22 +2465,31 @@ class EnsureCtxTests(HelperTestBase):
                 "--no-link",
             )
             self.assertEqual(rc_gl, 0, err_gl)
-            self.assertIsNone(pip_envs[-1])
+            self.assertEqual(len(git_envs), git_count_before)
+            self.assertIsNone(pip_calls[-1][1])
 
-        # Error redaction on pip failure and OSError
-        def fake_fail_pip(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
-            if cmd[0].endswith("/pip"):
+        # Error redaction (both raw token AND base64 Basic credentials) on git fetch / pip failure and OSError
+        def fake_fail_git(
+            cmd,
+            *,
+            cwd=None,
+            timeout=30,
+            extra_env=None,
+            stdin_input=None,
+            unset_env=None,
+        ):
+            if cmd[0] == "git" and "fetch" in cmd:
                 return subprocess.CompletedProcess(
                     cmd,
-                    1,
+                    128,
                     "",
-                    f"fatal: could not read from https://x-access-token:{secret}@github.com/techleek/agent-context.git",
+                    f"fatal: auth failed with {secret} and AUTHORIZATION: basic {expected_b64}",
                 )
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with (
             mock.patch.object(helper.sys, "executable", str(self._fake_py)),
-            mock.patch.object(helper, "_run", side_effect=fake_fail_pip),
+            mock.patch.object(helper, "_run", side_effect=fake_fail_git),
         ):
             rc_f, _, err_f = self.run_helper(
                 "ensure-ctx",
@@ -2276,12 +2501,21 @@ class EnsureCtxTests(HelperTestBase):
             )
             self.assertEqual(rc_f, 1)
             self.assertNotIn(secret, err_f)
+            self.assertNotIn(expected_b64, err_f)
             self.assertIn("***", err_f)
             self.assertIn("AGENT_CONTEXT_TOKEN", err_f)
 
-        def fake_exc_pip(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None):
+        def fake_exc_pip(
+            cmd,
+            *,
+            cwd=None,
+            timeout=30,
+            extra_env=None,
+            stdin_input=None,
+            unset_env=None,
+        ):
             if cmd[0].endswith("/pip"):
-                raise OSError(f"failed with {secret}")
+                raise OSError(f"failed with {secret} and {expected_b64}")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with (
@@ -2298,12 +2532,23 @@ class EnsureCtxTests(HelperTestBase):
             )
             self.assertEqual(rc_exc, 1)
             self.assertNotIn(secret, err_exc)
+            self.assertNotIn(expected_b64, err_exc)
             self.assertIn("***", err_exc)
 
-        # Invalid --token-env and unsafe token chars return 2 without leaking token
+        # Invalid --token-env, invalid ref/subdirectory, and unsafe token chars return 2 without leaking token
         rc_bad_env, _, err_bad_env = self.run_helper("ensure-ctx", "--token-env", "bad-name")
         self.assertEqual(rc_bad_env, 2)
         self.assertIn("invalid --token-env", err_bad_env)
+
+        rc_bad_sub, _, err_bad_sub = self.run_helper(
+            "ensure-ctx",
+            "--source",
+            "git+https://github.com/techleek/agent-context.git#subdirectory=../escape",
+            "--cache-dir",
+            str(cache_dir),
+        )
+        self.assertEqual(rc_bad_sub, 2)
+        self.assertIn("invalid subdirectory", err_bad_sub)
 
         for bad_tok in ("tok with space", "tok@evil", "tok\nline"):
             os.environ["AGENT_CONTEXT_TOKEN"] = bad_tok
@@ -2318,6 +2563,81 @@ class EnsureCtxTests(HelperTestBase):
             self.assertEqual(rc_bad_tok, 2)
             self.assertNotIn(bad_tok, err_bad_tok)
             self.assertIn("contains whitespace, '@', or control characters", err_bad_tok)
+
+    def test_ensure_ctx_real_local_git_clone_strips_secrets_for_pip(self):
+        # Create a real local git repository with two commits and a nested subdirectory package
+        upstream = self.tmp / "real_upstream"
+        (upstream / "pkg").mkdir(parents=True)
+        (upstream / "pkg/marker.txt").write_text("v1\n", encoding="utf-8")
+        git(upstream, "init", "-q", "-b", "main")
+        git(upstream, "add", "-A")
+        git(upstream, "commit", "-qm", "v1")
+        sha1 = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+        (upstream / "pkg/marker.txt").write_text("v2\n", encoding="utf-8")
+        git(upstream, "add", "-A")
+        git(upstream, "commit", "-qm", "v2")
+
+        cache_dir = self.tmp / "real_git_venv"
+        (cache_dir / "bin").mkdir(parents=True)
+        (cache_dir / "bin/python").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (cache_dir / "bin/python").chmod(0o755)
+        (cache_dir / "bin/pip").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (cache_dir / "bin/pip").chmod(0o755)
+
+        secret = "ghp_real_git_clone_secret"
+        os.environ["AGENT_CONTEXT_TOKEN"] = secret
+        orig_run = helper._run
+        cloned_marker = ""
+        pip_saw_secret = "UNSET"
+        pip_saw_git_cfg = "UNSET"
+
+        def intercept_run(cmd, *, cwd=None, timeout=30, extra_env=None, stdin_input=None, unset_env=None):
+            nonlocal cloned_marker, pip_saw_secret, pip_saw_git_cfg
+            if cmd[0] == "git" and "remote" in cmd and "add" in cmd:
+                # Redirect GitHub HTTPS URL to the local git repository while still exercising real git fetch/checkout
+                rewritten = [*cmd[:-1], str(upstream)]
+                return orig_run(rewritten, cwd=cwd, timeout=timeout, extra_env=extra_env, stdin_input=stdin_input, unset_env=unset_env)
+            if cmd[0] == "git":
+                return orig_run(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env, stdin_input=stdin_input, unset_env=unset_env)
+            if cmd[0].endswith("/pip"):
+                if "--version" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "pip 24.0\n", "")
+                target_path = Path(cmd[-1])
+                cloned_marker = (target_path / "marker.txt").read_text(encoding="utf-8").strip()
+                env_probe = orig_run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        'import os; print(os.environ.get("AGENT_CONTEXT_TOKEN","UNSET"), os.environ.get("GIT_CONFIG_COUNT","UNSET"))',
+                    ],
+                    unset_env=unset_env,
+                    extra_env=extra_env,
+                )
+                pip_saw_secret, pip_saw_git_cfg = env_probe.stdout.strip().split(" ", 1)
+                make_fake_ctx(cache_dir / "bin", "agent-context 0.2.0")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0].endswith("/ctx") and cmd[1:] == ["--version"]:
+                return subprocess.CompletedProcess(cmd, 0, "agent-context 0.2.0\n", "")
+            return orig_run(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env, stdin_input=stdin_input, unset_env=unset_env)
+
+        with (
+            mock.patch.object(helper.sys, "executable", str(self._fake_py)),
+            mock.patch.object(helper, "_run", side_effect=intercept_run),
+        ):
+            rc, out, err = self.run_helper(
+                "ensure-ctx",
+                "--source",
+                f"git+https://github.com/techleek/agent-context.git@{sha1}#subdirectory=pkg",
+                "--cache-dir",
+                str(cache_dir),
+                "--no-link",
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(cloned_marker, "v1")
+        self.assertEqual(pip_saw_secret, "UNSET")
+        self.assertEqual(pip_saw_git_cfg, "UNSET")
+        self.assertTrue(out.strip().endswith("/bin/ctx"))
 
 
 class SyncCiSecretTests(HelperTestBase):

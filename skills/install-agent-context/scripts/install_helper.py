@@ -16,6 +16,7 @@ Python 3.11+ stdlib only. Never modifies files without explicit subcommand inten
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import urllib.parse
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -150,7 +152,10 @@ TOP_LEVEL_JOBS_RE = re.compile(r"^jobs:[ \t]*(?:#[^\r\n]*)?\r?\n", flags=re.MULT
 
 
 def _redact_secret(text: str, secret: str) -> str:
-    return text.replace(secret, "***") if secret else text
+    if not secret:
+        return text
+    b64 = base64.b64encode(f"x-access-token:{secret}".encode("utf-8")).decode("ascii")
+    return text.replace(secret, "***").replace(b64, "***")
 
 
 def _run(
@@ -160,8 +165,12 @@ def _run(
     timeout: int = 30,
     extra_env: dict[str, str] | None = None,
     stdin_input: str | None = None,
+    unset_env: set[str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    if unset_env:
+        for key in unset_env:
+            env.pop(key, None)
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
@@ -509,7 +518,7 @@ def _github_pip_auth_env(
     parsed = _parse_github_source(source)
     if parsed is None:
         return {}, "", None
-    https_url, repo_path, _ref, _fragment = parsed
+    https_url, _repo_path, _ref, _fragment = parsed
 
     token = os.environ.get(token_env_name, "").strip()
     if not token:
@@ -533,14 +542,13 @@ def _github_pip_auth_env(
     except ValueError:
         base_count = 0
 
+    auth_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
     extra_env = {
         "GIT_CONFIG_COUNT": str(base_count + 2),
         f"GIT_CONFIG_KEY_{base_count}": "credential.https://github.com.helper",
         f"GIT_CONFIG_VALUE_{base_count}": "",
-        f"GIT_CONFIG_KEY_{base_count + 1}": (
-            f"url.https://x-access-token:{token}@github.com/{repo_path}.insteadOf"
-        ),
-        f"GIT_CONFIG_VALUE_{base_count + 1}": https_url,
+        f"GIT_CONFIG_KEY_{base_count + 1}": f"http.{https_url}.extraHeader",
+        f"GIT_CONFIG_VALUE_{base_count + 1}": f"AUTHORIZATION: basic {auth_b64}",
     }
     return extra_env, token, None
 
@@ -576,6 +584,30 @@ def cmd_ensure_ctx(args: argparse.Namespace) -> int:
     if auth_err:
         print(auth_err, file=sys.stderr)
         return 2
+
+    clone_url = ""
+    clone_ref = ""
+    clone_subdir = ""
+    if pip_extra_env:
+        parsed_gh = _parse_github_source(source)
+        assert parsed_gh is not None
+        clone_url, _repo_path, clone_ref, frag = parsed_gh
+        if clone_ref.startswith("-"):
+            print(f"error: invalid Git ref in install source '{source}'.", file=sys.stderr)
+            return 2
+        if frag:
+            qs = urllib.parse.parse_qs(frag, keep_blank_values=False)
+            subs = qs.get("subdirectory", [])
+            if subs:
+                raw_sub = subs[0]
+                parts = [p for p in raw_sub.strip("/").split("/") if p]
+                if raw_sub.startswith("/") or any(p in (".", "..") for p in parts):
+                    print(
+                        f"error: invalid subdirectory in install source '{source}'.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                clone_subdir = "/".join(parts)
 
     venv_ctx = cache_venv / "bin" / "ctx"
 
@@ -622,16 +654,150 @@ def cmd_ensure_ctx(args: argparse.Namespace) -> int:
             )
             return 1
 
-    pip_cmd = [str(venv_pip), "install", "--quiet"]
+    pip_base_cmd = [str(venv_pip), "install", "--quiet"]
     if args.source:
-        pip_cmd.extend(["--upgrade", "--force-reinstall"])
-    pip_cmd.append(source)
+        pip_base_cmd.extend(["--upgrade", "--force-reinstall"])
+
+    private_hint = (
+        "hint: if installing from a private GitHub repository, set AGENT_CONTEXT_TOKEN "
+        "(or --token-env <VAR>; pass --token-env \"\" to disable), configure git credentials "
+        "(e.g. `gh auth setup-git`), or pass --source /path/to/local/agent-context "
+        "(or set CTX_INSTALL_SOURCE)."
+    )
 
     try:
         if pip_extra_env:
-            pip_proc = _run(pip_cmd, timeout=300, extra_env=pip_extra_env)
+            with tempfile.TemporaryDirectory(prefix="agent-context-src-") as tmp_dir:
+                clone_dir = Path(tmp_dir)
+                proc_init = _run(["git", "-C", str(clone_dir), "init", "--quiet"], timeout=30)
+                proc_rem = (
+                    _run(
+                        ["git", "-C", str(clone_dir), "remote", "add", "origin", clone_url],
+                        timeout=30,
+                    )
+                    if proc_init.returncode == 0
+                    else proc_init
+                )
+                if proc_rem.returncode != 0:
+                    clone_proc = proc_rem
+                elif clone_ref:
+                    shallow = _run(
+                        [
+                            "git",
+                            "-C",
+                            str(clone_dir),
+                            "fetch",
+                            "--quiet",
+                            "--depth",
+                            "1",
+                            "origin",
+                            clone_ref,
+                        ],
+                        timeout=120,
+                        extra_env=pip_extra_env,
+                    )
+                    if shallow.returncode == 0:
+                        clone_proc = _run(
+                            ["git", "-C", str(clone_dir), "checkout", "--quiet", "FETCH_HEAD"],
+                            timeout=30,
+                        )
+                    else:
+                        full_fetch = _run(
+                            ["git", "-C", str(clone_dir), "fetch", "--quiet", "origin"],
+                            timeout=120,
+                            extra_env=pip_extra_env,
+                        )
+                        if full_fetch.returncode != 0:
+                            clone_proc = full_fetch
+                        else:
+                            rev = _run(
+                                [
+                                    "git",
+                                    "-C",
+                                    str(clone_dir),
+                                    "rev-parse",
+                                    "--verify",
+                                    f"{clone_ref}^{{commit}}",
+                                ],
+                                timeout=15,
+                            )
+                            if rev.returncode != 0:
+                                rev = _run(
+                                    [
+                                        "git",
+                                        "-C",
+                                        str(clone_dir),
+                                        "rev-parse",
+                                        "--verify",
+                                        f"origin/{clone_ref}^{{commit}}",
+                                    ],
+                                    timeout=15,
+                                )
+                            if rev.returncode == 0 and rev.stdout.strip():
+                                clone_proc = _run(
+                                    [
+                                        "git",
+                                        "-C",
+                                        str(clone_dir),
+                                        "checkout",
+                                        "--quiet",
+                                        rev.stdout.strip(),
+                                    ],
+                                    timeout=30,
+                                )
+                            else:
+                                clone_proc = rev if rev.returncode != 0 else shallow
+                else:
+                    fetch_head = _run(
+                        [
+                            "git",
+                            "-C",
+                            str(clone_dir),
+                            "fetch",
+                            "--quiet",
+                            "--depth",
+                            "1",
+                            "origin",
+                            "HEAD",
+                        ],
+                        timeout=120,
+                        extra_env=pip_extra_env,
+                    )
+                    if fetch_head.returncode == 0:
+                        clone_proc = _run(
+                            ["git", "-C", str(clone_dir), "checkout", "--quiet", "FETCH_HEAD"],
+                            timeout=30,
+                        )
+                    else:
+                        clone_proc = fetch_head
+
+                if clone_proc.returncode != 0:
+                    detail = _redact_secret(
+                        (clone_proc.stderr or clone_proc.stdout or "").strip(), secret_token
+                    )
+                    print(f"error: git clone failed for '{source}':\n{detail}", file=sys.stderr)
+                    print(private_hint, file=sys.stderr)
+                    return 1
+
+                install_target = clone_dir / clone_subdir if clone_subdir else clone_dir
+                unset_keys = {
+                    k
+                    for k in (
+                        token_env,
+                        "AGENT_CONTEXT_TOKEN",
+                        "GIT_CONFIG_COUNT",
+                        "GIT_CONFIG_PARAMETERS",
+                        *(
+                            k
+                            for k in os.environ
+                            if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+                        ),
+                    )
+                    if k
+                }
+                pip_proc = _run([*pip_base_cmd, str(install_target)], timeout=300, unset_env=unset_keys)
         else:
-            pip_proc = _run(pip_cmd, timeout=300)
+            pip_proc = _run([*pip_base_cmd, source], timeout=300)
     except (OSError, subprocess.TimeoutExpired) as exc:
         safe_exc = _redact_secret(str(exc), secret_token)
         print(
@@ -644,13 +810,7 @@ def cmd_ensure_ctx(args: argparse.Namespace) -> int:
     if pip_proc.returncode != 0:
         detail = _redact_secret((pip_proc.stderr or pip_proc.stdout or "").strip(), secret_token)
         print(f"error: pip install failed for '{source}':\n{detail}", file=sys.stderr)
-        print(
-            "hint: if installing from a private GitHub repository, set AGENT_CONTEXT_TOKEN "
-            "(or --token-env <VAR>; pass --token-env \"\" to disable), configure git credentials "
-            "(e.g. `gh auth setup-git`), or pass --source /path/to/local/agent-context "
-            "(or set CTX_INSTALL_SOURCE).",
-            file=sys.stderr,
-        )
+        print(private_hint, file=sys.stderr)
         return 1
 
     if not _is_agent_context_ctx(venv_ctx):
@@ -832,6 +992,124 @@ def _ensure_readonly_validate_permissions(workflow_text: str) -> str:
     return workflow_text[: m.start()] + block + workflow_text[m.start() :]
 
 
+def _ensure_curate_concurrency(workflow_text: str) -> str:
+    if re.search(r"^concurrency:[ \t]*", workflow_text, flags=re.MULTILINE):
+        return workflow_text
+    env_m = re.search(
+        r"^env:[ \t]*(?:\{[^\r\n]*\}|(?:#[^\r\n]*)?\r?\n)",
+        workflow_text,
+        flags=re.MULTILINE,
+    )
+    jobs_m = TOP_LEVEL_JOBS_RE.search(workflow_text)
+    candidates = [m.start() for m in (env_m, jobs_m) if m is not None]
+    if not candidates:
+        return workflow_text
+    pos = min(candidates)
+    nl = "\r\n" if "\r\n" in workflow_text else "\n"
+    block = f"concurrency:{nl}  group: context-curate{nl}  cancel-in-progress: false{nl}{nl}"
+    return workflow_text[:pos] + block + workflow_text[pos:]
+
+
+def _ensure_validate_persist_credentials_false(workflow_text: str) -> str:
+    lines = workflow_text.splitlines(keepends=True)
+    uses_re = re.compile(r"^[ \t]*(?:-[ \t]+)?uses:[ \t]*actions/checkout@")
+    uses_idx = next((idx for idx, line in enumerate(lines) if uses_re.match(line)), None)
+    if uses_idx is None:
+        return workflow_text
+
+    step_start = uses_idx
+    while step_start > 0:
+        stripped = lines[step_start].lstrip(" \t")
+        if stripped.startswith("- ") or stripped in ("-\n", "-\r\n", "-"):
+            break
+        step_start -= 1
+
+    step_header = lines[step_start]
+    header_stripped = step_header.lstrip(" \t")
+    if not (header_stripped.startswith("- ") or header_stripped in ("-\n", "-\r\n", "-")):
+        return workflow_text
+    step_indent = len(step_header) - len(header_stripped)
+
+    step_end = len(lines)
+    for idx in range(step_start + 1, len(lines)):
+        raw = lines[idx]
+        stripped = raw.lstrip(" \t")
+        if not stripped.strip() or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(stripped)
+        if indent < step_indent or (indent == step_indent and stripped.startswith("-")):
+            step_end = idx
+            break
+
+    step_lines = lines[step_start:step_end]
+    if any(re.match(r"^[ \t]*repository:[ \t]*", line) for line in step_lines):
+        return workflow_text
+
+    nl = "\r\n" if "\r\n" in workflow_text else "\n"
+    uses_rel_idx = uses_idx - step_start
+    uses_line = step_lines[uses_rel_idx]
+    uses_stripped = uses_line.lstrip(" \t")
+    if uses_stripped.startswith("- "):
+        child_lvl = step_header[:step_indent] + "  "
+    else:
+        child_lvl = uses_line[: len(uses_line) - len(uses_stripped)]
+
+    with_idx: int | None = None
+    with_indent_str = ""
+    for idx, line in enumerate(step_lines):
+        m_flow_empty = re.match(
+            r"^([ \t]+)with:[ \t]*\{[ \t]*\}([ \t]*(?:#[^\r\n]*)?\r?\n?)$",
+            line,
+        )
+        if m_flow_empty:
+            with_indent_str = m_flow_empty.group(1)
+            comment_tail = m_flow_empty.group(2).rstrip("\r\n")
+            step_lines[idx] = (
+                f"{with_indent_str}with:{comment_tail}{nl}"
+                f"{with_indent_str}  persist-credentials: false{nl}"
+            )
+            lines[step_start:step_end] = step_lines
+            return "".join(lines)
+        if re.match(r"^[ \t]+with:[ \t]*\{", line):
+            return workflow_text
+        m_block = re.match(r"^([ \t]+)with:[ \t]*(?:#.*)?$", line.rstrip("\r\n"))
+        if m_block:
+            with_idx = idx
+            with_indent_str = m_block.group(1)
+            break
+
+    if with_idx is not None:
+        with_indent = len(with_indent_str)
+        first_child_indent: str | None = None
+        for idx in range(with_idx + 1, len(step_lines)):
+            raw = step_lines[idx]
+            stripped = raw.lstrip(" \t")
+            if not stripped.strip() or stripped.startswith("#"):
+                continue
+            indent = len(raw) - len(stripped)
+            if indent <= with_indent:
+                break
+            if first_child_indent is None:
+                first_child_indent = raw[:indent]
+            if re.match(r"^[ \t]+persist-credentials:[ \t]*", raw):
+                return workflow_text
+        if not step_lines[with_idx].endswith(("\n", "\r")):
+            step_lines[with_idx] += nl
+        child_indent = first_child_indent or (with_indent_str + "  ")
+        step_lines.insert(with_idx + 1, f"{child_indent}persist-credentials: false{nl}")
+        lines[step_start:step_end] = step_lines
+        return "".join(lines)
+
+    if not step_lines[uses_rel_idx].endswith(("\n", "\r")):
+        step_lines[uses_rel_idx] += nl
+    step_lines[uses_rel_idx + 1 : uses_rel_idx + 1] = [
+        f"{child_lvl}with:{nl}",
+        f"{child_lvl}  persist-credentials: false{nl}",
+    ]
+    lines[step_start:step_end] = step_lines
+    return "".join(lines)
+
+
 def _decode_yaml_scalar(raw_val: str) -> str:
     if raw_val.startswith('"') and raw_val.endswith('"') and len(raw_val) >= 2:
         try:
@@ -998,11 +1276,54 @@ def _render_private_install_step(
     # Why: Mirrors the `Install agent-context CLI` step in upstream
     # `agent_context/templates/scaffolding.py`, omitting `pip install -e .` so a
     # PR-controlled `pyproject.toml` cannot execute with the private PAT in env,
-    # passing auth via in-memory `GIT_CONFIG_COUNT` against the stripped base URL
-    # with `GIT_TERMINAL_PROMPT=0`, and reading `$AGENT_CONTEXT_SOURCE` from workflow `env:`.
+    # cloning into a temp dir via in-memory `http.<url>.extraHeader` with
+    # `GIT_TERMINAL_PROMPT=0`, and running local `pip install` with all secret /
+    # `GIT_CONFIG_*` variables unset.
+    del repo_path
     i1 = indent + "  "
     i2 = indent + "    "
     i3 = indent + "      "
+    parse_py = (
+        "import os, re, urllib.parse; "
+        'src = os.environ["AGENT_CONTEXT_SOURCE"]; '
+        'exp = os.environ["CTX_EXPECTED_URL"]; '
+        r'm = re.match(r"^git\+(https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+?(?:\.git)?)(?:@([^@#\s]+))?(?:#([^\s]+))?$", src); '
+        'assert m and m.group(1) == exp, f"unexpected source: {src}"; '
+        'ref = m.group(2) or ""; frag = m.group(3) or ""; '
+        'assert not ref.startswith("-"); '
+        'subs = urllib.parse.parse_qs(frag).get("subdirectory", []) if frag else []; '
+        'sub = subs[0].strip("/") if subs else ""; '
+        'assert not (subs and (subs[0].startswith("/") or any(p in (".", "..") for p in sub.split("/") if p))); '
+        'print(f"{ref}|{sub}")'
+    )
+    auth_py = (
+        "import base64, os; "
+        f'tok = os.environ["{secret_name}"]; '
+        'assert not any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c == "@" for c in tok), '
+        '"invalid token character in env"; '
+        'print(base64.b64encode(("x-access-token:" + tok).encode("utf-8")).decode("ascii"))'
+    )
+    unset_vars = list(
+        dict.fromkeys(
+            [
+                secret_name,
+                "AGENT_CONTEXT_TOKEN",
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_KEY_0",
+                "GIT_CONFIG_VALUE_0",
+                "GIT_CONFIG_KEY_1",
+                "GIT_CONFIG_VALUE_1",
+            ]
+        )
+    )
+    unset_flags = " ".join(f"-u {v}" for v in unset_vars)
+    git_cfg_prefix = (
+        "GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2 "
+        'GIT_CONFIG_KEY_0="credential.https://github.com.helper" GIT_CONFIG_VALUE_0="" '
+        f'GIT_CONFIG_KEY_1="http.{https_url}.extraHeader" GIT_CONFIG_VALUE_1="AUTHORIZATION: basic ${{AUTH_B64}}"'
+    )
+
     lines = [
         f"{indent}- name: Install agent-context CLI",
     ]
@@ -1018,11 +1339,30 @@ def _render_private_install_step(
         [
             f"{i1}run: |",
             f'{i2}if [ -n "${{{secret_name}:-}}" ]; then',
-            f"{i3}GIT_TERMINAL_PROMPT=0 \\",
-            f"{i3}GIT_CONFIG_COUNT=1 \\",
-            f'{i3}GIT_CONFIG_KEY_0="url.https://x-access-token:${{{secret_name}}}@github.com/{repo_path}.insteadOf" \\',
-            f'{i3}GIT_CONFIG_VALUE_0="{https_url}" \\',
-            f'{i3}pip install "$AGENT_CONTEXT_SOURCE"',
+            f'{i3}TMP_CLONE="$(mktemp -d)"',
+            f'{i3}trap \'rm -rf "$TMP_CLONE"\' EXIT',
+            f'{i3}GH_INFO="$(CTX_EXPECTED_URL="{https_url}" python3 -I -c \'{parse_py}\')"',
+            f"{i3}IFS='|' read -r GH_REF GH_SUBDIR <<< \"$GH_INFO\" || true",
+            f'{i3}AUTH_B64="$(python3 -I -c \'{auth_py}\')"',
+            f'{i3}git -C "$TMP_CLONE" init --quiet',
+            f'{i3}git -C "$TMP_CLONE" remote add origin "{https_url}"',
+            f'{i3}if [ -n "$GH_REF" ]; then',
+            f'{i3}  if {git_cfg_prefix} git -C "$TMP_CLONE" fetch --quiet --depth 1 origin "$GH_REF" 2>/dev/null; then',
+            f'{i3}    git -C "$TMP_CLONE" checkout --quiet FETCH_HEAD',
+            f"{i3}  else",
+            f'{i3}    {git_cfg_prefix} git -C "$TMP_CLONE" fetch --quiet origin',
+            f'{i3}    RESOLVED_SHA="$(git -C "$TMP_CLONE" rev-parse --verify "${{GH_REF}}^{{commit}}" 2>/dev/null || git -C "$TMP_CLONE" rev-parse --verify "origin/${{GH_REF}}^{{commit}}")"',
+            f'{i3}    git -C "$TMP_CLONE" checkout --quiet "$RESOLVED_SHA"',
+            f"{i3}  fi",
+            f"{i3}else",
+            f'{i3}  {git_cfg_prefix} git -C "$TMP_CLONE" fetch --quiet --depth 1 origin HEAD',
+            f'{i3}  git -C "$TMP_CLONE" checkout --quiet FETCH_HEAD',
+            f"{i3}fi",
+            f"{i3}unset AUTH_B64",
+            f'{i3}CLONE_TARGET="$TMP_CLONE${{GH_SUBDIR:+/$GH_SUBDIR}}"',
+            f'{i3}env {unset_flags} GIT_TERMINAL_PROMPT=0 pip install "$CLONE_TARGET"',
+            f'{i3}rm -rf "$TMP_CLONE"',
+            f"{i3}trap - EXIT",
         ]
     )
     if is_validate:
@@ -1644,6 +1984,7 @@ def cmd_post_init(args: argparse.Namespace) -> int:
                     )
         if default_branch:
             wf_new, _ = _update_checkout_ref(wf_new, default_branch)
+        wf_new = _ensure_curate_concurrency(wf_new)
         wf_new, residual_inputs = _harden_curate_workflow_inputs(wf_new)
         if residual_inputs:
             print(
@@ -1678,6 +2019,7 @@ def cmd_post_init(args: argparse.Namespace) -> int:
                     )
         if default_branch:
             wf_new = _update_validate_push_branch(wf_new, default_branch)
+        wf_new = _ensure_validate_persist_credentials_false(wf_new)
         if _write_if_changed(validate_wf, wf_new):
             modified.append(".github/workflows/context-validate.yml")
 
@@ -1697,7 +2039,7 @@ def cmd_post_init(args: argparse.Namespace) -> int:
             )
         if secret_name:
             wrapper_new = re.sub(
-                r"\$\{CTX_TOKEN_ENV:-[^}]+\}",
+                r"\$\{CTX_TOKEN_ENV:-[^}]*\}",
                 lambda _: f"${{CTX_TOKEN_ENV:-{secret_name}}}",
                 wrapper_new,
             )

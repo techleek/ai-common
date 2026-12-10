@@ -55,7 +55,7 @@ CTX="$(python3 SKILL_DIR/scripts/install_helper.py ensure-ctx)"
 ```
 
 - Pass `--source <git-url-or-local-checkout>` if installing from a local checkout or custom fork.
-- For private `git+https://github.com/...` sources, `ensure-ctx` automatically reads `$AGENT_CONTEXT_TOKEN` (override with `--token-env <VAR>`, or pass `--token-env ""` to disable) and passes auth via in-memory `GIT_CONFIG_COUNT` without touching `~/.gitconfig` or requiring the private repo to be cloned locally.
+- For private `git+https://github.com/...` sources, `ensure-ctx` automatically reads `$AGENT_CONTEXT_TOKEN` (override with `--token-env <VAR>`, or pass `--token-env ""` to disable) and clones into a temporary directory via `http.<url>.extraHeader` with `GIT_TERMINAL_PROMPT=0` before running `pip install` locally with secret and `GIT_CONFIG_*` environment variables unset (without touching `~/.gitconfig`).
 - **Never** add `agent-context` to the target repository's `pyproject.toml`, `requirements.txt`, or project virtualenv.
 
 ## Step 3 — Initialize or update the repository
@@ -82,7 +82,7 @@ For an **already-initialized repository** (`already_initialized: true`):
 "$CTX" sync --harnesses <harnesses> --save
 ```
 
-Then run `post-init` (pass `--pin` when CI workflows are enabled) to resolve and pin the 40-char commit SHA into workflow-level `AGENT_CONTEXT_SOURCE`, rewrite legacy `ericlee88/agent-context` URLs to `techleek/agent-context`, align `default_branch` in `.context/config.toml`, `context-curate.yml` (`ref:` if present), and single-branch `context-validate.yml` (`on.push.branches`), harden `context-curate.yml` inputs via step `env:` (`INPUT_PROVIDER` / `INPUT_DRY_RUN`), add `permissions: contents: read` to `context-validate.yml`, clean up any stray `*.json.lock` hook lockfiles, add `.context/.session/` to `.gitignore`, sync `CTX_TOKEN_ENV` in `.agents/skills/agent-context/scripts/ctx`, and optionally wire fork-safe, fail-fast private CI auth:
+Then run `post-init` (pass `--pin` when CI workflows are enabled) to resolve and pin the 40-char commit SHA into workflow-level `AGENT_CONTEXT_SOURCE`, rewrite legacy `ericlee88/agent-context` URLs to `techleek/agent-context`, align `default_branch` in `.context/config.toml`, `context-curate.yml` (`ref:` if present), and single-branch `context-validate.yml` (`on.push.branches`), harden `context-curate.yml` (`concurrency` group + step `env:` for `INPUT_PROVIDER` / `INPUT_DRY_RUN`), add `permissions: contents: read` and checkout `persist-credentials: false` to `context-validate.yml`, clean up any stray `*.json.lock` hook lockfiles, add `.context/.session/` to `.gitignore`, sync `CTX_TOKEN_ENV` in `.agents/skills/agent-context/scripts/ctx`, and optionally wire fork-safe, fail-fast private CI auth:
 
 ```bash
 python3 SKILL_DIR/scripts/install_helper.py post-init \
@@ -156,7 +156,7 @@ python3 SKILL_DIR/scripts/install_helper.py merge-claude-hooks [--no-stop]
   - Check `"$CTX" list` first; if valid `agent-context` proposal threads already exist, curate or `/supersede` them rather than opening duplicate issues.
   - Otherwise inspect the repository's key architecture, build/test commands, and conventions, propose 3–6 durable facts with evidence paths via `"$CTX" propose`, and run `"$CTX" curate --provider heuristic` (or `--provider auto` when an LLM API key is available in the environment). Note: when using `github-issues` or `github-discussions`, `propose` opens live issues/discussions in the repository.
   - **Anchor-safety pitfall**: `ctx validate --check-anchors` extracts relative paths with extensions (from backticks or bare `dir/file.ext` text) and verifies they exist in the repo. Do not put non-repo or home-relative file paths (such as `.gemini/settings.json`) in backticks or bare `dir/file.ext` form; phrase them in prose (for example, `` `settings.json` under the user's `.gemini` dir ``).
-  - Because `ctx curate` (and `ctx sync`) regenerates `.agents/skills/agent-context/scripts/ctx` using upstream's default URL, re-run `python3 SKILL_DIR/scripts/install_helper.py post-init` (reusing the same `--pin`, `--token-env`, `--install-source`, and `--private-source-secret` flags from Step 3) immediately afterward.
+  - Current `agent-context` preserves existing pinned `CTX_INSTALL_SOURCE` and `CTX_TOKEN_ENV` during `ctx sync` / `ctx curate`; when running older pre-fix builds, re-run `python3 SKILL_DIR/scripts/install_helper.py post-init` (reusing the same `--pin`, `--token-env`, `--install-source`, and `--private-source-secret` flags from Step 3) immediately afterward.
 
 ## Step 6 — Validate, open a PR, and report
 
@@ -165,7 +165,11 @@ python3 SKILL_DIR/scripts/install_helper.py merge-claude-hooks [--no-stop]
    "$CTX" validate --check-anchors
    .agents/skills/agent-context/scripts/ctx --version
    ```
-   Both must exit `0` (to smoke-test a fresh wrapper bootstrap cleanly without touching global state, run `TMP_CACHE="$(mktemp -d)" && CTX_CACHE_DIR="$TMP_CACHE" .agents/skills/agent-context/scripts/ctx --version && rm -rf "$TMP_CACHE"`). If `.context/hooks/ctx-hook.sh` is installed, verify running it from a subdirectory (for example `(cd .context && ../.context/hooks/ctx-hook.sh --help)` or invoking a configured hook command with `printf '{}'` from a subdirectory) exits without `127`. Verify all generated symlinks (`CLAUDE.md`, `.claude/skills/agent-context`, `.cursor/rules/ctx-*`) resolve to valid targets (`ls -la`, `readlink`) and review `git status`.
+   Both must exit `0` (to smoke-test a fresh wrapper bootstrap cleanly without touching global state, run `TMP_CACHE="$(mktemp -d)" && CTX_CACHE_DIR="$TMP_CACHE" .agents/skills/agent-context/scripts/ctx --version && rm -rf "$TMP_CACHE"`).
+   - If `.context/hooks/ctx-hook.sh` and harness hook configs were installed:
+     - Validate every generated hook JSON file (`.claude/settings.json`, `.agents/hooks.json`, `.cursor/hooks.json`, `.codex/hooks.json`) parses cleanly (`python3 -m json.tool ... >/dev/null`), and confirm `.agents/hooks.json` uses flat `[{"type": "command", "command": ...}]` arrays for `SessionStart` / `Stop` (not `{"hooks": [...]}` groups) alongside matcher groups for `PreToolUse` / `PostToolUse`.
+     - Run `.context/hooks/ctx-hook.sh` from a subdirectory (for example `(cd .context && printf '{}' | ../.context/hooks/ctx-hook.sh --harness claude --event post_tool)`) and confirm exit `0`, valid JSON stdout, and **no `[ctx-hook] warning:`** on stderr (so you catch missing `ctx` / fail-open bypasses before opening the PR).
+   - Verify all generated symlinks (`CLAUDE.md`, `.claude/skills/agent-context`, `.cursor/rules/ctx-*`) resolve to valid targets (`ls -la`, `readlink`) and review `git status`.
 2. **Commit, push, and open a Pull Request** (when `is_git_repo` and `github_repo` are set, unless the user opted out):
    - Ensure you are on the dedicated branch (run `git -C "$REPO_ROOT" checkout -b chore/install-agent-context` if still on `default_branch` or detached HEAD).
    - Stage **only** the files created or modified for `agent-context` (for example `AGENTS.md`, `CLAUDE.md`, `.context/`, `.agents/`, `.claude/`, `.cursor/`, `.codex/`, `.github/workflows/context-curate.yml`, `.github/workflows/context-validate.yml`, `.gitignore`, `.mcp.json` — only paths touched by this install; never run `git add -A` when unrelated dirty files exist, and exclude any stray `*.json.lock` files if present or re-run `post-init` to remove them) and review `git diff --cached --stat`.
