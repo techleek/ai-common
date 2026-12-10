@@ -1468,7 +1468,7 @@ class PostInitTests(HelperTestBase):
         )
         self.assertEqual(rc1, 0, err1)
         self.assertIn(".agents/skills/agent-context/scripts/ctx", out1)
-        self.assertIn('TOKEN_ENV="${CTX_TOKEN_ENV:-CUSTOM_SECRET}"', wrapper.read_text(encoding="utf-8"))
+        self.assertIn('TOKEN_ENV="${CTX_TOKEN_ENV-CUSTOM_SECRET}"', wrapper.read_text(encoding="utf-8"))
 
         rc2, out2, err2 = self.run_helper(
             "post-init",
@@ -1479,6 +1479,17 @@ class PostInitTests(HelperTestBase):
         )
         self.assertEqual(rc2, 0, err2)
         self.assertIn("no changes needed", out2)
+
+        rc3, out3, err3 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--private-source-secret",
+            "OTHER_SECRET",
+        )
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn(".agents/skills/agent-context/scripts/ctx", out3)
+        self.assertIn('TOKEN_ENV="${CTX_TOKEN_ENV-OTHER_SECRET}"', wrapper.read_text(encoding="utf-8"))
 
     def test_post_init_removes_stray_hook_lockfiles_and_refuses_symlinked_lockfiles(self):
         self._seed_legacy_files(branch_in_repo="main")

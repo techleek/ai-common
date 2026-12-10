@@ -2268,8 +2268,8 @@ def cmd_post_init(args: argparse.Namespace) -> int:
             )
         if secret_name:
             wrapper_new = re.sub(
-                r"\$\{CTX_TOKEN_ENV:-[^}]*\}",
-                lambda _: f"${{CTX_TOKEN_ENV:-{secret_name}}}",
+                r"\$\{CTX_TOKEN_ENV:?-[^}]*\}",
+                lambda _: f"${{CTX_TOKEN_ENV-{secret_name}}}",
                 wrapper_new,
             )
         if _write_if_changed(wrapper_path, wrapper_new, mode=0o755):
