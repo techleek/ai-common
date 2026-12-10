@@ -15,7 +15,10 @@ take re-reads all of it, so in the evals the planner cost more than any single w
   results together. In Claude Code, pass `run_in_background: false` on every Agent call (the
   default may be background), and run long commands such as the test suite as blocking calls
   with a timeout, not as background tasks. Each background completion wakes you for a full
-  re-read of your context (34 wakes at ~80k tokens in one eval run).
+  re-read of your context (34 wakes at ~80k tokens in one eval run). In tools where subagents
+  always run in the background (such as OpenCode's `subagent` tool), still dispatch the whole
+  phase in one message and wait until every worker reports back before running `L ingest` —
+  don't poll or sleep, and keep your interim replies to a single short line.
 - **Dispatch with short prompts.** Workers read their own briefs (`references/briefs/`); you send
   only the parameters (`references/briefs/README.md`). Don't read or copy the briefs yourself.
 - **Read outputs through the ledger** (`L summary`, `L status`), not by opening worker files or
@@ -69,7 +72,9 @@ the tool, e.g. `~/.claude/skills/local-review` or `~/.agents/skills/local-review
 1. Resolve the diff. Default: `base=$(git merge-base HEAD origin/<default>)`
    (or the local default branch), then the diff against `base`, plus untracked files.
 2. Make a work dir (WORKDIR) **outside the working tree**:
-   `${TMPDIR:-/tmp}/local-review/<repo>-<shortsha>-<timestamp>/`. Don't use `.git/`: some
+   `${TMPDIR:-/tmp}/local-review/<repo>-<shortsha>-<timestamp>/` (in OpenCode, use
+   `/tmp/opencode/local-review/...` whenever `/tmp/opencode` exists, even if `TMPDIR`
+   points elsewhere, since `/tmp/opencode` is pre-approved for external access). Don't use `.git/`: some
    tools block subagents from writing there. If the temp dir isn't writable, see
    `runtime.md` → "Never downgrade because of file access". Write into it:
    - `diff.patch`: the exact diff under review, so every worker reviews the same bytes,
