@@ -64,6 +64,7 @@ whichever the user's session already uses, rather than mixing providers.
 | Tool | How |
 |---|---|
 | **Claude Code** | Agent/Task tool: `model: "opus"`, `effort: "high"` (levels `low`/`medium`/`high`/`xhigh`/`max`) |
+| **OpenCode** | `subagent` (`agent: "general"`): workers inherit the session model by default; only pass `model` (`providerID/modelID#variant`) when `--models` or the user explicitly specifies one (never guess model IDs) |
 | **Codex** (CLI/IDE) | Model picker or `codex --model gpt-6.2-sol`; effort via `model_reasoning_effort` (`low`/`medium`/`high`/`xhigh`) in `~/.codex/config.toml` or a profile |
 | **Antigravity** (agy) | Model selector plus Low/Medium/High thinking; subagent tiers `pro` / `flash` / `inherit` |
 | **Gemini CLI** | `--model` / `/model` with the Google names above |
@@ -76,6 +77,13 @@ Notes:
   for `--budget high`; `high` is enough for deep roles. Use a general-purpose agent
   type, because workers must write their JSON file; read-only agent types can't
   (see "File access" below).
+- **OpenCode**: use `subagent` with `agent: "general"` (not `explore`, which is read-only
+  and cannot write JSON files). `subagent` always runs in the background and returns via
+  `<background-result>`: launch all workers for a phase in one turn, don't sleep or poll,
+  and wait until every worker finishes before advancing. Omit `model` so workers inherit the
+  session model unless the user explicitly specified models (if no per-role models were set,
+  add one line to the report noting tiers weren't applied). Use `/tmp/opencode` when `TMPDIR`
+  is unset.
 - **Codex**: if your Codex build can't spawn subagents, use the sequential or
   in-context mode below. Don't start `codex exec` processes as workers (see
   "What counts as a worker").
@@ -134,8 +142,8 @@ since the main protection, separate contexts, is gone.
 
 **Paths.** Resolve `SKILL_DIR` from where this skill was loaded. Never assume
 `~/.claude/...`, because the same skill may be loaded from `~/.agents/skills`,
-`~/.gemini/...` or elsewhere. WORKDIR goes in `${TMPDIR:-/tmp}` (or `%TEMP%` on
-Windows). Never put it in the working tree, and avoid `.git/`, because Claude Code blocks
+`~/.gemini/...` or elsewhere. WORKDIR goes in `${TMPDIR:-/tmp}` (or `/tmp/opencode` in
+OpenCode when `TMPDIR` is unset, or `%TEMP%` on Windows). Never put it in the working tree, and avoid `.git/`, because Claude Code blocks
 subagents from writing under it.
 
 **Never downgrade because of file access.** If the shell can't write, write files with

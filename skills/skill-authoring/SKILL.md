@@ -6,8 +6,9 @@ description: Write, update, and publish a shared agent skill in the ai-common re
 # Authoring shared skills (ai-common)
 
 Shared skills live only in `ai-common/skills/<name>/`. Users install them with
-`ai-skills`, which links `~/.agents/skills/<name>` (and `~/.claude/skills/<name>`,
-`~/.gemini/skills/<name>`) to their ai-common checkout. Every installed copy
+`ai-skills`, which links `~/.agents/skills/<name>` (read by Codex, Cursor, and
+OpenCode) as well as `~/.claude/skills/<name>` and `~/.gemini/skills/<name>`
+to their ai-common checkout. Every installed copy
 is that checkout, so an edit under `~/.agents/skills/<name>` is an edit to the
 checkout. Commit it there and open a PR rather than leaving it uncommitted:
 otherwise the next `git pull --ff-only` may fail and other users never get the change.
@@ -32,7 +33,8 @@ otherwise the next `git pull --ff-only` may fail and other users never get the c
 
 ## Keep skills portable
 
-- Work in Claude Code, Codex, Gemini CLI and Cursor: plain Markdown with relative
-  paths to bundled files, no tool-specific syntax unless guarded.
+- Work in Claude Code, Codex, Gemini CLI, Cursor, and OpenCode: plain Markdown
+  with relative paths to bundled files, no tool-specific syntax unless guarded.
+  Keep `name:` and `description:` each on one line in `SKILL.md` frontmatter.
 - Stdlib-only scripts; no machine-specific paths or secrets.
 - Repo-specific knowledge belongs in that repo, not in ai-common.
