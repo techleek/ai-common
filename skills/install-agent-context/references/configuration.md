@@ -36,14 +36,13 @@ When `.github/workflows/context-curate.yml` and `.github/workflows/context-valid
 3. **Private `agent-context` install secret** (when `techleek/agent-context` is private and `post-init --private-source-secret AGENT_CONTEXT_TOKEN` was used):
    - Create a fine-grained PAT with read-only **Contents** access to `techleek/agent-context`.
    - Save it as `AGENT_CONTEXT_TOKEN` in the target repo's Actions secrets (either via `install_helper.py sync-ci-secret` when `$AGENT_CONTEXT_TOKEN` is in your environment, or manually in GitHub Actions secrets).
-   - Both workflows pin the source ref once in workflow-level `env: AGENT_CONTEXT_REF` and replace the 30-line inline `pip install` script with a 3-step checkout-and-install block:
+   - Both workflows pin the source ref once in workflow-level `env: AGENT_CONTEXT_REF` and replace the upstream `Install agent-context CLI` step (and any legacy inline `extraHeader` clone script) with a 3-step checkout-and-install block:
      1. `Check agent-context CLI token` (checks `secrets.AGENT_CONTEXT_TOKEN`; on `context-validate.yml`, fork PRs emit a `::notice::` and `installed=false` while non-fork PRs, `push` runs, and `context-curate.yml` fail fast with `::error::` and `exit 1`).
      2. `Checkout agent-context CLI` using pinned `actions/checkout` (`repository`, `ref: ${{ env.AGENT_CONTEXT_REF }}`, `token: ${{ secrets.AGENT_CONTEXT_TOKEN }}`, `path: .agent-context-cli-src`, `persist-credentials: false`) without running PR-checked-in scripts.
      3. `Install agent-context CLI` (no secrets in `env`, `trap 'rm -rf .agent-context-cli-src' EXIT`, `pip install --quiet ./.agent-context-cli-src[/<subdir>]`).
-   - `post-init` also adds a `concurrency: group: context-curate` block on `context-curate.yml`, adds `persist-credentials: false` on `context-validate.yml`'s repo checkout, and upgrades `ctx validate --check-anchors` to `ctx validate --check-anchors --check-hooks`.
 4. **Supply-chain pinning & input hardening for privileged CI workflows (recommended)**:
    - `context-curate.yml` runs with `contents: write`, `pull-requests: write`, and LLM secrets. Run `install_helper.py post-init --pin` (resolves `HEAD` via `git ls-remote` using `$AGENT_CONTEXT_TOKEN` when private) or pass `--install-source git+https://github.com/techleek/agent-context.git@<commit-sha>` to pin both workflows (`AGENT_CONTEXT_SOURCE` or `AGENT_CONTEXT_REF`) and `.agents/skills/agent-context/scripts/ctx` to an immutable commit SHA.
-   - `install_helper.py post-init` also hardens `context-curate.yml` by adding `concurrency` serialization and moving `${{ inputs.provider }}` and `${{ inputs.dry_run }}` into step `env:` (`INPUT_PROVIDER` / `INPUT_DRY_RUN`) rather than interpolating them inside `run:`.
+   - `install_helper.py post-init` also hardens workflows by adding `concurrency: group: context-curate` serialization and moving `${{ inputs.provider }}` and `${{ inputs.dry_run }}` into step `env:` (`INPUT_PROVIDER` / `INPUT_DRY_RUN`) in `context-curate.yml`, adding `permissions: contents: read` and checkout `persist-credentials: false` on `context-validate.yml`, and (when `--check-hooks` is passed or upstream `>=0.2.0` generated workflows are used) running static `ctx validate --check-anchors --check-hooks`.
 
 ### Avoiding Per-Repo Secret Copy-Paste
 

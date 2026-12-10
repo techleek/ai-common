@@ -82,7 +82,7 @@ For an **already-initialized repository** (`already_initialized: true`):
 "$CTX" sync --harnesses <harnesses> --save
 ```
 
-Then run `post-init` (pass `--pin` when CI workflows are enabled) to resolve and pin the 40-char commit SHA (stored in `AGENT_CONTEXT_SOURCE` for public repos, or `AGENT_CONTEXT_REF` + pinned `actions/checkout` when `--private-source-secret` is set), rewrite legacy `ericlee88/agent-context` URLs to `techleek/agent-context`, align `default_branch` in `.context/config.toml`, `context-curate.yml` (`ref:` if present), and single-branch `context-validate.yml` (`on.push.branches`), harden `context-curate.yml` (`concurrency` group + step `env:` for `INPUT_PROVIDER` / `INPUT_DRY_RUN`), enable `--check-hooks` alongside `--check-anchors` in CI validation, add `permissions: contents: read` and checkout `persist-credentials: false` to `context-validate.yml`, clean up any stray `*.json.lock` hook lockfiles, add `.context/.session/` to `.gitignore`, sync `CTX_TOKEN_ENV` in `.agents/skills/agent-context/scripts/ctx`, and optionally wire fork-safe, fail-fast private CI auth:
+Then run `post-init` (pass `--pin` when CI workflows are enabled) to resolve and pin the 40-char commit SHA (stored in `AGENT_CONTEXT_SOURCE` for public repos, or `AGENT_CONTEXT_REF` + pinned `actions/checkout` when `--private-source-secret` is set), rewrite legacy `ericlee88/agent-context` URLs to `techleek/agent-context`, align `default_branch` in `.context/config.toml`, `context-curate.yml` (`ref:` if present), and single-branch `context-validate.yml` (`on.push.branches`), harden `context-curate.yml` (`concurrency` group + step `env:` for `INPUT_PROVIDER` / `INPUT_DRY_RUN`), optionally add `--check-hooks` alongside `--check-anchors` in CI validation (`--check-hooks`, only when targeting `agent-context` builds that support it), add `permissions: contents: read` and checkout `persist-credentials: false` to `context-validate.yml`, clean up any stray `*.json.lock` hook lockfiles, add `.context/.session/` to `.gitignore`, sync `CTX_TOKEN_ENV` in `.agents/skills/agent-context/scripts/ctx`, and optionally wire fork-safe, fail-fast private CI auth:
 
 ```bash
 python3 SKILL_DIR/scripts/install_helper.py post-init \
@@ -90,7 +90,8 @@ python3 SKILL_DIR/scripts/install_helper.py post-init \
   [--token-env AGENT_CONTEXT_TOKEN] \
   [--install-source <remote-git-url>] \
   [--default-branch <branch>] \
-  [--private-source-secret AGENT_CONTEXT_TOKEN]
+  [--private-source-secret AGENT_CONTEXT_TOKEN] \
+  [--check-hooks]
 ```
 
 `post-init` never inherits ambient `CTX_INSTALL_SOURCE` (so local paths do not leak into CI) and only rewrites non-legacy URLs when `--install-source` or `--pin` is passed.
@@ -162,15 +163,17 @@ python3 SKILL_DIR/scripts/install_helper.py merge-claude-hooks [--no-stop]
 
 1. Run validation and smoke checks from `"$REPO_ROOT"`:
    ```bash
-   if "$CTX" validate --help 2>/dev/null | grep -q -- '--check-hooks'; then
+   if "$CTX" validate --help 2>/dev/null | grep -q -- '--exec-hook-smoke'; then
+     "$CTX" validate --check-anchors --check-hooks --exec-hook-smoke
+   elif "$CTX" validate --help 2>/dev/null | grep -q -- '--check-hooks'; then
      "$CTX" validate --check-anchors --check-hooks
    else
      "$CTX" validate --check-anchors
    fi
    .agents/skills/agent-context/scripts/ctx --version
    ```
-   Both must exit `0` (to smoke-test a fresh wrapper bootstrap cleanly without touching global state, run `TMP_CACHE="$(mktemp -d)" && CTX_CACHE_DIR="$TMP_CACHE" .agents/skills/agent-context/scripts/ctx --version && rm -rf "$TMP_CACHE"`).
-   - If `.context/hooks/ctx-hook.sh` and harness hook configs were installed (already covered automatically when `--check-hooks` is available, or verify manually on older `ctx` builds):
+   Both must exit `0` (to smoke-test a fresh wrapper bootstrap cleanly without touching global state, run `TMP_CACHE="$(mktemp -d)" && CTX_CACHE_DIR="$TMP_CACHE" .agents/skills/agent-context/scripts/ctx --version && rm -rf "$TMP_CACHE"`). Note that `--check-hooks` is static-only (`bash -n`, hook JSON schemas, and symlink containment), whereas `--exec-hook-smoke` additionally executes `.context/hooks/ctx-hook.sh` in a non-secret environment locally.
+   - If `.context/hooks/ctx-hook.sh` and harness hook configs were installed (already covered automatically when `--exec-hook-smoke` is available, or verify manually when only static `--check-hooks` / older `ctx` is present):
      - Validate every generated hook JSON file (`.claude/settings.json`, `.agents/hooks.json`, `.cursor/hooks.json`, `.codex/hooks.json`) parses cleanly (`python3 -m json.tool ... >/dev/null`), and confirm `.agents/hooks.json` uses flat `[{"type": "command", "command": ...}]` arrays for `SessionStart` / `Stop` (not `{"hooks": [...]}` groups) alongside matcher groups for `PreToolUse` / `PostToolUse`.
      - Run `.context/hooks/ctx-hook.sh` from a subdirectory (for example `(cd .context && printf '{}' | ../.context/hooks/ctx-hook.sh --harness claude --event post_tool)`) and confirm exit `0`, valid JSON stdout, and **no `[ctx-hook] warning:`** on stderr (so you catch missing `ctx` / fail-open bypasses before opening the PR).
    - Verify all generated symlinks (`CLAUDE.md`, `.claude/skills/agent-context`, `.cursor/rules/ctx-*`) resolve to valid targets (`ls -la`, `readlink`) and review `git status`.
