@@ -16,7 +16,8 @@ otherwise the next `git pull --ff-only` may fail and other users never get the c
 ## Create a skill
 
 1. `mkdir skills/<name>`: kebab-case, at most 64 chars, and must match `name:` below.
-2. Write `skills/<name>/SKILL.md`:
+2. Write `skills/<name>/SKILL.md` (keep `name:` and `description:` each on one line—`ai-skills`
+   uses a line-based parser, so multiline YAML `>`/`|` parses literally and still passes `validate`):
    ```markdown
    ---
    name: <name>
@@ -35,6 +36,5 @@ otherwise the next `git pull --ff-only` may fail and other users never get the c
 
 - Work in Claude Code, Codex, Gemini CLI, Cursor, and OpenCode: plain Markdown
   with relative paths to bundled files, no tool-specific syntax unless guarded.
-  Keep `name:` and `description:` each on one line in `SKILL.md` frontmatter.
 - Stdlib-only scripts; no machine-specific paths or secrets.
 - Repo-specific knowledge belongs in that repo, not in ai-common.

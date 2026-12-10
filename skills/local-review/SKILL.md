@@ -72,9 +72,9 @@ the tool, e.g. `~/.claude/skills/local-review` or `~/.agents/skills/local-review
 1. Resolve the diff. Default: `base=$(git merge-base HEAD origin/<default>)`
    (or the local default branch), then the diff against `base`, plus untracked files.
 2. Make a work dir (WORKDIR) **outside the working tree**:
-   `${TMPDIR:-/tmp}/local-review/<repo>-<shortsha>-<timestamp>/` (in OpenCode, prefer
-   `/tmp/opencode/local-review/...` when `TMPDIR` is unset, since `/tmp/opencode` is
-   pre-approved for external access). Don't use `.git/`: some
+   `${TMPDIR:-/tmp}/local-review/<repo>-<shortsha>-<timestamp>/` (in OpenCode, use
+   `/tmp/opencode/local-review/...` whenever `/tmp/opencode` exists, even if `TMPDIR`
+   points elsewhere, since `/tmp/opencode` is pre-approved for external access). Don't use `.git/`: some
    tools block subagents from writing there. If the temp dir isn't writable, see
    `runtime.md` → "Never downgrade because of file access". Write into it:
    - `diff.patch`: the exact diff under review, so every worker reviews the same bytes,

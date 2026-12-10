@@ -80,10 +80,10 @@ Notes:
 - **OpenCode**: use `subagent` with `agent: "general"` (not `explore`, which is read-only
   and cannot write JSON files). `subagent` always runs in the background and returns via
   `<background-result>`: launch all workers for a phase in one turn, don't sleep or poll,
-  and wait until every worker finishes before advancing. Omit `model` so workers inherit the
-  session model unless the user explicitly specified models (if no per-role models were set,
-  add one line to the report noting tiers weren't applied). Use `/tmp/opencode` when `TMPDIR`
-  is unset.
+  and wait until every worker reports back before advancing. Omit `model` so workers inherit
+  the session model unless `--models` or the user explicitly specifies one (never guess
+  model IDs; if no per-role models were set, add one line to the report noting tiers
+  weren't applied).
 - **Codex**: if your Codex build can't spawn subagents, use the sequential or
   in-context mode below. Don't start `codex exec` processes as workers (see
   "What counts as a worker").
@@ -143,7 +143,7 @@ since the main protection, separate contexts, is gone.
 **Paths.** Resolve `SKILL_DIR` from where this skill was loaded. Never assume
 `~/.claude/...`, because the same skill may be loaded from `~/.agents/skills`,
 `~/.gemini/...` or elsewhere. WORKDIR goes in `${TMPDIR:-/tmp}` (or `/tmp/opencode` in
-OpenCode when `TMPDIR` is unset, or `%TEMP%` on Windows). Never put it in the working tree, and avoid `.git/`, because Claude Code blocks
+OpenCode whenever `/tmp/opencode` exists, even if `TMPDIR` points elsewhere, or `%TEMP%` on Windows). Never put it in the working tree, and avoid `.git/`, because Claude Code blocks
 subagents from writing under it.
 
 **Never downgrade because of file access.** If the shell can't write, write files with
