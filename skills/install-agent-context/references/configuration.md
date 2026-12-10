@@ -53,7 +53,7 @@ GitHub personal accounts do not support account-wide Actions secrets. Options to
 
 `ctx init --harnesses all` and `ctx sync` project context without duplicating text:
 
-- **`AGENTS.md` (canonical)**: Holds three marker-bounded sections (`instructions`, `shortlist`, `index`) alongside any custom repository prose. Enforced under `[budgets] top_level_chars` (default `8000`). If an existing `AGENTS.md` exceeds `8000` characters, increase `top_level_chars` in `.context/config.toml` or extract bulky prose to separate docs.
+- **`AGENTS.md` (canonical)**: Holds three marker-bounded sections (`instructions`, `shortlist`, `index`) alongside any custom repository prose. Enforced under `[budgets] top_level_chars` (default `8000`). If an existing `AGENTS.md` exceeds `8000` characters, increase `top_level_chars` in `.context/config.toml` or extract bulky prose to separate docs. OpenCode reads `AGENTS.md` natively.
 - **`CLAUDE.md`**:
   - When absent or already a symlink: created as a relative symlink `CLAUDE.md -> AGENTS.md`.
   - When an existing non-empty file has custom content: preserved in place with a managed `<!-- ctx:claude-sync:start --> @AGENTS.md <!-- ctx:claude-sync:end -->` block appended.
@@ -69,9 +69,11 @@ GitHub personal accounts do not support account-wide Actions secrets. Options to
   - `.agents/skills/agent-context/scripts/ctx` does not implicitly symlink `~/.local/bin/ctx` and never executes code from target-repo `src/`. It uses source-hashed per-install immutable venvs with atomic symlink swaps under `$XDG_CACHE_HOME/agent-context/venvs/<hash>` or `$HOME/.cache/agent-context/venvs/<hash>` (synchronized via `flock`, with no shared `/tmp` fallback), isolates `$AGENT_CONTEXT_TOKEN` / `CTX_TOKEN_ENV` to temporary `git` clones via `extraHeader`, and skips ambient `ctx` installs when pinned with `@<ref>` (legacy pre-hardening wrappers auto-linked `~/.local/bin/ctx` unless `CTX_NO_AUTO_LINK=1`). In `agent-context >= 0.2.0`, `scripts/ctx start` no longer auto-installs a clone-wide `.git/hooks/pre-push` gate (pre-0.2 versions armed `.git/hooks/pre-push` unless `CTX_NO_AUTO_HOOK=1`).
   - Current `agent-context` preserves existing pinned `CTX_INSTALL_SOURCE` and custom `CTX_TOKEN_ENV` during `ctx sync` / `ctx curate`; when running older pre-fix `ctx` builds, re-run `install_helper.py post-init` (with `--pin` / `--install-source` / `--private-source-secret` if used) afterward.
 
-## 4. MCP Server Setup (`.mcp.json`)
+## 4. MCP Server Setup (`.mcp.json` / `opencode.jsonc`)
 
-To expose `ctx_session_start`, `ctx_search_facts`, `ctx_propose_fact`, `ctx_corroborate_fact`, `ctx_clarify_fact`, `ctx_dispute_fact`, `ctx_supersede_fact`, and `ctx_session_close` over stdio JSON-RPC (`ctx mcp`), configure `.mcp.json` using the repo's self-bootstrapping wrapper (or, if an unrelated `ctx` binary precedes `~/.local/bin` on `PATH`, use the exact path printed by `ensure-ctx`):
+To expose `ctx_session_start`, `ctx_search_facts`, `ctx_propose_fact`, `ctx_corroborate_fact`, `ctx_clarify_fact`, `ctx_dispute_fact`, `ctx_supersede_fact`, and `ctx_session_close` over stdio JSON-RPC (`ctx mcp`), configure your harness using the repo's self-bootstrapping wrapper (or, if an unrelated `ctx` binary precedes `~/.local/bin` on `PATH`, use the exact path printed by `ensure-ctx`):
+
+For Claude Code / Cursor (`.mcp.json`):
 
 ```json
 {
@@ -79,6 +81,22 @@ To expose `ctx_session_start`, `ctx_search_facts`, `ctx_propose_fact`, `ctx_corr
     "agent-context": {
       "command": ".agents/skills/agent-context/scripts/ctx",
       "args": ["mcp"]
+    }
+  }
+}
+```
+
+For OpenCode V2 (`opencode.jsonc` / `opencode.json`, or `opencode mcp add agent-context -- .agents/skills/agent-context/scripts/ctx mcp`):
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "agent-context": {
+        "type": "local",
+        "command": [".agents/skills/agent-context/scripts/ctx", "mcp"]
+      }
     }
   }
 }
@@ -104,6 +122,7 @@ verify_command = ""  # e.g. "pytest -q" — must pass before `ctx close` succeed
   - **Automatic upgrade & fail-open behavior**: Upgrading `.claude/settings.json` strips legacy `session-start.sh`/`stop-gate.sh` entries automatically, and `.context/hooks/ctx-hook.sh` probes `ctx hook --help` so environments lacking `agent-context >= 0.2.0` fail open cleanly.
   - **Opt-in gates**: Pass `--with-stop` for `Stop` gates or `--git-pre-push` for the legacy clone-wide `.git/hooks/pre-push` hook.
   - **Codex CLI `/hooks` prompt**: New `.codex/hooks.json` hooks require a one-time user trust approval via `/hooks` in Codex CLI.
+  - **OpenCode**: `ctx hooks` does not generate an `.opencode/plugins/` hook; OpenCode reads `AGENTS.md` and `.agents/skills/agent-context/` natively.
 - **Pre-0.2 `agent-context` fallback**: Older `ctx hooks` overwrote `.claude/settings.json` when `--claude` was passed; use `install_helper.py merge-claude-hooks [--no-stop]` on pre-0.2 installs.
 - `.context/.session/` is ignored via `.gitignore` (and `.git/ctx/` is stored inside `.git/`).
 
