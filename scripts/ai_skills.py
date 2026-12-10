@@ -37,6 +37,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -107,6 +108,7 @@ DEFAULT_TARGETS = ("claude", "gemini", "antigravity", "antigravity-cli")
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 HOOK_MARK = "ai-skills update"
+HOOK_CMD_RE = re.compile(r"ai-skills['\"]?\s+update\b")
 OPENCODE_PLUGIN_MARK = "// Managed by ai-skills (ai-skills update)"
 CRON_MARK = "# ai-skills autoupdate"
 
@@ -135,11 +137,14 @@ def load_state() -> dict:
 
 def atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+        if mode is not None:
+            os.chmod(tmp, mode)
         tmp.replace(path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -357,11 +362,50 @@ def self_cmd() -> str:
 
 def hook_command() -> str:
     # Background + no output: never slows or pollutes session start; throttled.
-    return f"({self_cmd()} update --quiet --max-age 3600 >/dev/null 2>&1 &)"
+    return f"({self_cmd()} update --quiet --max-age 3600 >/dev/null 2>&1 &) # {HOOK_MARK}"
 
 
 def claude_settings() -> Path:
     return home() / ".claude" / "settings.json"
+
+
+def _is_ai_skills_hook(h: object) -> bool:
+    if not isinstance(h, dict):
+        return False
+    cmd = h.get("command")
+    return isinstance(cmd, str) and (HOOK_MARK in cmd or bool(HOOK_CMD_RE.search(cmd)))
+
+
+def _read_claude_settings(p: Path) -> tuple[dict | None, str]:
+    if not p.parent.is_dir():
+        return None, "n/a"
+    if p.is_symlink() and not p.exists():
+        return None, "dangling"
+    target = p.resolve() if p.is_symlink() else p
+    if target.exists() and not target.is_file():
+        return None, "non-file"
+    if not target.is_file():
+        return {}, "absent"
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, "invalid"
+    if not isinstance(data, dict):
+        return None, "invalid"
+    if "hooks" in data:
+        hooks = data["hooks"]
+        if not isinstance(hooks, dict):
+            return None, "invalid"
+        if "SessionStart" in hooks:
+            ss = hooks["SessionStart"]
+            if not isinstance(ss, list):
+                return None, "invalid"
+            for g in ss:
+                if not isinstance(g, dict):
+                    return None, "invalid"
+                if "hooks" in g and not isinstance(g["hooks"], list):
+                    return None, "invalid"
+    return data, "ok"
 
 
 def set_claude_hook(enable: bool) -> None:
@@ -370,29 +414,31 @@ def set_claude_hook(enable: bool) -> None:
         log("skip      Claude hook (~/.claude not found)")
         return
     with state_lock():
-        if p.is_symlink() and not p.exists():
-            warn(f"{p} is a dangling symlink; leaving it alone")
+        data, status = _read_claude_settings(p)
+        if status in ("dangling", "non-file", "invalid"):
+            warn(f"{p} is {status}; leaving it alone")
             return
+        assert data is not None
         target = p.resolve() if p.is_symlink() else p
-        if target.exists() and not target.is_file():
-            warn(f"{p} is not a file; leaving it alone")
-            return
-        try:
-            data = json.loads(target.read_text(encoding="utf-8")) if target.is_file() else {}
-        except json.JSONDecodeError:
-            warn(f"{p} is not valid JSON; leaving it alone")
-            return
-        groups = data.setdefault("hooks", {}).setdefault("SessionStart", [])
+        hooks = data.get("hooks")
+        if not isinstance(hooks, dict):
+            hooks = {}
+            data["hooks"] = hooks
+        groups = hooks.get("SessionStart")
+        if not isinstance(groups, list):
+            groups = []
+            hooks["SessionStart"] = groups
         # drop any previous ai-skills hook
         for g in groups:
-            g["hooks"] = [h for h in g.get("hooks", []) if HOOK_MARK not in h.get("command", "")]
+            if isinstance(g.get("hooks"), list):
+                g["hooks"] = [h for h in g["hooks"] if not _is_ai_skills_hook(h)]
         groups[:] = [g for g in groups if g.get("hooks")]
         if enable:
             groups.append({"hooks": [{"type": "command", "command": hook_command()}]})
         if not groups:
-            data["hooks"].pop("SessionStart")
-        if not data["hooks"]:
-            data.pop("hooks")
+            hooks.pop("SessionStart", None)
+        if not hooks:
+            data.pop("hooks", None)
         atomic_write(target, json.dumps(data, indent=2) + "\n")
         log(f"{'enabled' if enable else 'disabled':9} Claude Code SessionStart hook in {p}")
 
@@ -495,12 +541,38 @@ def set_opencode_plugin(enable: bool) -> None:
         log(f"disabled  OpenCode auto-update plugin in {p}")
 
 
+def _opencode_plugin_state(p: Path) -> str:
+    for ancestor in (opencode_config_dir(), p.parent):
+        if (ancestor.exists() or ancestor.is_symlink()) and not ancestor.is_dir():
+            return "foreign"
+    try:
+        st = p.lstat()
+    except FileNotFoundError:
+        return "off" if opencode_installed() else "n/a"
+    except OSError:
+        return "foreign"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return "foreign"
+    try:
+        text = p.read_text(encoding="utf-8", errors="ignore")
+    except FileNotFoundError:
+        return "off" if opencode_installed() else "n/a"
+    except OSError:
+        return "foreign"
+    return "on" if OPENCODE_PLUGIN_MARK in text else "foreign"
+
+
+def _read_crontab() -> tuple[int, list[str]]:
+    cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+    return cur.returncode, (cur.stdout.splitlines() if cur.returncode == 0 else [])
+
+
 def set_cron(enable: bool) -> None:
     if not shutil.which("crontab"):
         log("skip      cron (crontab not available)")
         return
-    cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
-    lines = [l for l in cur.stdout.splitlines() if CRON_MARK not in l] if cur.returncode == 0 else []
+    _, existing = _read_crontab()
+    lines = [l for l in existing if CRON_MARK not in l]
     if enable:
         lines.append(f"23 * * * * {self_cmd()} update --quiet >/dev/null 2>&1 {CRON_MARK}")
     subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n", text=True, check=True)
@@ -570,39 +642,25 @@ def cmd_update(args, state) -> int:
 
 
 def autoupdate_status() -> dict[str, str]:
-    # Claude Code
-    cp = claude_settings()
-    if not cp.parent.is_dir():
+    data, claude_file_st = _read_claude_settings(claude_settings())
+    if claude_file_st == "n/a":
         claude_st = "n/a"
-    elif cp.is_file():
-        try:
-            data = json.loads(cp.read_text(encoding="utf-8"))
-            groups = data.get("hooks", {}).get("SessionStart", [])
-            has_hook = any(HOOK_MARK in h.get("command", "")
-                           for g in groups for h in g.get("hooks", []))
-            claude_st = "on" if has_hook else "off"
-        except json.JSONDecodeError:
-            claude_st = "invalid"
+    elif claude_file_st in ("dangling", "non-file", "invalid"):
+        claude_st = "invalid"
     else:
-        claude_st = "off"
+        assert data is not None
+        hooks = data.get("hooks") or {}
+        groups = hooks.get("SessionStart") or []
+        has_hook = any(_is_ai_skills_hook(h) for g in groups for h in (g.get("hooks") or []))
+        claude_st = "on" if has_hook else "off"
 
-    # OpenCode
-    op = opencode_plugin()
-    if not opencode_installed() and not (op.exists() or op.is_symlink()):
-        opencode_st = "n/a"
-    elif _is_owned_opencode_plugin(op):
-        opencode_st = "on"
-    elif op.exists() or op.is_symlink():
-        opencode_st = "foreign"
-    else:
-        opencode_st = "off"
+    opencode_st = _opencode_plugin_state(opencode_plugin())
 
-    # Cron
     if not shutil.which("crontab"):
         cron_st = "n/a"
     else:
-        cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
-        cron_st = "on" if cur.returncode == 0 and any(CRON_MARK in l for l in cur.stdout.splitlines()) else "off"
+        rc, lines = _read_crontab()
+        cron_st = "on" if rc == 0 and any(CRON_MARK in l for l in lines) else "off"
 
     return {"claude": claude_st, "opencode": opencode_st, "cron": cron_st}
 
@@ -610,13 +668,13 @@ def autoupdate_status() -> dict[str, str]:
 def cmd_status(args, state) -> int:
     avail = available()
     sel = set(selected(state))
-    print(f"checkout : {checkout()}")
+    print(f"checkout  : {checkout()}")
     if (checkout() / ".git").exists():
         r = git("log", "-1", "--format=%h %cr %s")
-        print(f"revision : {r.stdout.strip()}")
-    print(f"selection: {'all' if state.get('skills') == '*' else ', '.join(state.get('skills', [])) or '(none)'}")
+        print(f"revision  : {r.stdout.strip()}")
+    print(f"selection : {'all' if state.get('skills') == '*' else ', '.join(state.get('skills', [])) or '(none)'}")
     targets = {"hub": hub_dir(), **active_targets(state)}
-    print("targets  : " + ", ".join(f"{k}={v}" for k, v in targets.items()))
+    print("targets   : " + ", ".join(f"{k}={v}" for k, v in targets.items()))
     print("autoupdate: " + ", ".join(f"{k}={v}" for k, v in autoupdate_status().items()))
     bad = 0
     for name, path in avail.items():
