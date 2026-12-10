@@ -444,44 +444,48 @@ class PostInitTests(HelperTestBase):
 
         for wf_name in ("context-curate.yml", "context-validate.yml"):
             text = (self.repo / ".github/workflows" / wf_name).read_text(encoding="utf-8")
-            self.assertIn(f'AGENT_CONTEXT_SOURCE: "{pinned}"', text)
+            self.assertIn('AGENT_CONTEXT_REF: "v0.1.0"', text)
+            self.assertNotIn("AGENT_CONTEXT_SOURCE", text)
             self.assertIn("AGENT_CONTEXT_TOKEN: ${{ secrets.AGENT_CONTEXT_TOKEN }}", text)
-            self.assertIn("GIT_CONFIG_COUNT=2", text)
-            self.assertIn(
-                'GIT_CONFIG_KEY_1="http.https://github.com/techleek/agent-context.git.extraHeader"',
-                text,
-            )
-            self.assertIn('GIT_CONFIG_VALUE_1="AUTHORIZATION: basic ${AUTH_B64}"', text)
-            self.assertIn('env -u AGENT_CONTEXT_TOKEN', text)
-            self.assertIn('pip install "$CLONE_TARGET"', text)
+            self.assertIn(f"uses: {helper.CHECKOUT_ACTION}", text)
+            self.assertIn("repository: techleek/agent-context", text)
+            self.assertIn("ref: ${{ env.AGENT_CONTEXT_REF }}", text)
+            self.assertIn("token: ${{ secrets.AGENT_CONTEXT_TOKEN }}", text)
+            self.assertIn("path: .agent-context-cli-src", text)
+            self.assertIn("persist-credentials: false", text)
+            self.assertIn("trap 'rm -rf .agent-context-cli-src' EXIT", text)
+            self.assertIn("pip install --quiet ./.agent-context-cli-src", text)
             self.assertIn(
                 'echo "::error::Missing Actions secret AGENT_CONTEXT_TOKEN required to install private agent-context package."',
                 text,
             )
             self.assertIn("exit 1", text)
-            # Must not use insteadOf credential URLs or expose secret to PR-controlled `pip install -e .`
+            # Must not use insteadOf credential URLs, inline git extraHeader, or PR-controlled `pip install -e .`
             self.assertNotIn("insteadOf", text)
+            self.assertNotIn("extraHeader", text)
             self.assertNotIn("pip install -e .", text)
             self.assertNotIn("ericlee88", text)
 
-            install_blk = text.split("- name: Install agent-context CLI", 1)[1].split("run: |\n", 1)[1]
-            step_script_lines = []
-            for raw_line in install_blk.splitlines():
-                if raw_line and not raw_line.startswith("          "):
-                    break
-                step_script_lines.append(raw_line)
-            proc_sh = subprocess.run(
-                ["bash", "-n"],
-                input=textwrap.dedent("\n".join(step_script_lines)) + "\n",
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc_sh.returncode, 0, proc_sh.stderr)
+            for step_header in ("- name: Check agent-context CLI token", "- name: Install agent-context CLI"):
+                step_blk = text.split(step_header, 1)[1].split("run: |\n", 1)[1]
+                step_script_lines = []
+                for raw_line in step_blk.splitlines():
+                    if raw_line and not raw_line.startswith("          "):
+                        break
+                    step_script_lines.append(raw_line)
+                proc_sh = subprocess.run(
+                    ["bash", "-n"],
+                    input=textwrap.dedent("\n".join(step_script_lines)) + "\n",
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc_sh.returncode, 0, proc_sh.stderr)
 
         curate_text = (self.repo / ".github/workflows/context-curate.yml").read_text(encoding="utf-8")
         self.assertIn("concurrency:\n  group: context-curate\n  cancel-in-progress: false\n", curate_text)
-        self.assertNotIn("persist-credentials: false", curate_text)
+        # Only `Checkout agent-context CLI` sets `persist-credentials: false` in curate.yml.
+        self.assertEqual(curate_text.count("persist-credentials: false"), 1)
 
         validate_text = (self.repo / ".github/workflows/context-validate.yml").read_text(
             encoding="utf-8"
@@ -489,14 +493,17 @@ class PostInitTests(HelperTestBase):
         self.assertIn("id: install-ctx", validate_text)
         self.assertIn("IS_FORK_PR:", validate_text)
         self.assertIn("if: steps.install-ctx.outputs.installed == 'true'", validate_text)
+        # Both repo checkout and `Checkout agent-context CLI` set `persist-credentials: false`.
+        self.assertEqual(validate_text.count("persist-credentials: false"), 2)
         self.assertIn("with:\n          persist-credentials: false\n", validate_text)
 
-        # Subsequent step preserved in both workflows
+        # Subsequent step preserved in both workflows without forcing --check-hooks
         self.assertIn(
             "Run periodic context curation",
             (self.repo / ".github/workflows/context-curate.yml").read_text(encoding="utf-8"),
         )
         self.assertIn("run: ctx validate --check-anchors", validate_text)
+        self.assertNotIn("--check-hooks", validate_text)
 
         # Idempotent re-run
         curate_before = (self.repo / ".github/workflows/context-curate.yml").read_text(
@@ -751,9 +758,11 @@ class PostInitTests(HelperTestBase):
         wrapper_text = (self.repo / ".agents/skills/agent-context/scripts/ctx").read_text(
             encoding="utf-8"
         )
-        self.assertIn(expected_src, curate_text)
+        self.assertIn(f'AGENT_CONTEXT_REF: "{pinned_sha}"', curate_text)
+        self.assertIn("repository: techleek/agent-context", curate_text)
         self.assertIn("AGENT_CONTEXT_TOKEN", curate_text)
-        self.assertIn(expected_src, validate_text)
+        self.assertIn(f'AGENT_CONTEXT_REF: "{pinned_sha}"', validate_text)
+        self.assertIn("repository: techleek/agent-context", validate_text)
         self.assertIn(expected_src, wrapper_text)
         self.assertIn(".github/workflows/context-curate.yml", out)
 
@@ -1280,16 +1289,19 @@ class PostInitTests(HelperTestBase):
         self.assertEqual(rc, 0, err)
 
         curate_text = curate_wf.read_text(encoding="utf-8")
-        self.assertEqual(curate_text.count("AGENT_CONTEXT_SOURCE:"), 1)
+        self.assertEqual(curate_text.count("AGENT_CONTEXT_REF:"), 1)
+        self.assertNotIn("AGENT_CONTEXT_SOURCE", curate_text)
         self.assertNotIn('pip install "https', curate_text)
         self.assertIn('echo "::error::Missing Actions secret AGENT_CONTEXT_TOKEN', curate_text)
         self.assertNotIn("IS_FORK_PR", curate_text)
-        self.assertEqual(curate_text.count('pip install "$CLONE_TARGET"'), 1)
+        self.assertEqual(curate_text.count("pip install --quiet ./.agent-context-cli-src"), 1)
         self.assertNotIn("insteadOf", curate_text)
+        self.assertNotIn("extraHeader", curate_text)
 
         val_text = validate_wf.read_text(encoding="utf-8")
         self.assertLess(val_text.index("permissions:"), val_text.index("env:"))
-        self.assertEqual(val_text.count("AGENT_CONTEXT_SOURCE:"), 1)
+        self.assertEqual(val_text.count("AGENT_CONTEXT_REF:"), 1)
+        self.assertNotIn("AGENT_CONTEXT_SOURCE", val_text)
         self.assertIn("id: install-ctx", val_text)
         self.assertIn(
             "IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}",
@@ -1300,12 +1312,14 @@ class PostInitTests(HelperTestBase):
         self.assertIn("::notice::Skipping agent-context validation on fork PR", val_text)
         self.assertIn('echo "installed=false" >> "$GITHUB_OUTPUT"', val_text)
         self.assertIn('echo "::error::Missing Actions secret AGENT_CONTEXT_TOKEN', val_text)
+        self.assertEqual(val_text.count("if: steps.install-ctx.outputs.installed == 'true'"), 3)
         self.assertIn(
             "      - name: Validate\n"
             "        if: steps.install-ctx.outputs.installed == 'true'\n"
-            "        run: ctx validate --check-anchors",
+            "        run: ctx validate --check-anchors\n",
             val_text,
         )
+        self.assertNotIn("--check-hooks", val_text)
 
         # Idempotent re-run
         rc2, out2, err2 = self.run_helper(
@@ -1322,7 +1336,8 @@ class PostInitTests(HelperTestBase):
 
         # Does not overwrite an explicit custom `if:` on the validate step
         custom_val = validate_wf.read_text(encoding="utf-8").replace(
-            "if: steps.install-ctx.outputs.installed == 'true'", "if: always()"
+            "      - name: Validate\n        if: steps.install-ctx.outputs.installed == 'true'",
+            "      - name: Validate\n        if: always()",
         )
         validate_wf.write_text(custom_val, encoding="utf-8")
         rc3, _, err3 = self.run_helper(
@@ -1336,8 +1351,8 @@ class PostInitTests(HelperTestBase):
         )
         self.assertEqual(rc3, 0, err3)
         after_custom = validate_wf.read_text(encoding="utf-8")
-        self.assertEqual(after_custom.count("if:"), 1)
-        self.assertIn("if: always()", after_custom)
+        self.assertEqual(after_custom.count("if: always()"), 1)
+        self.assertEqual(after_custom.count("if: steps.install-ctx.outputs.installed == 'true'"), 2)
 
     def test_post_init_updates_validate_push_branch_and_skips_missing_curate_ref_warning(self):
         self._seed_legacy_files(branch_in_repo="main")
@@ -1453,7 +1468,7 @@ class PostInitTests(HelperTestBase):
         )
         self.assertEqual(rc1, 0, err1)
         self.assertIn(".agents/skills/agent-context/scripts/ctx", out1)
-        self.assertIn('TOKEN_ENV="${CTX_TOKEN_ENV:-CUSTOM_SECRET}"', wrapper.read_text(encoding="utf-8"))
+        self.assertIn('TOKEN_ENV="${CTX_TOKEN_ENV-CUSTOM_SECRET}"', wrapper.read_text(encoding="utf-8"))
 
         rc2, out2, err2 = self.run_helper(
             "post-init",
@@ -1464,6 +1479,17 @@ class PostInitTests(HelperTestBase):
         )
         self.assertEqual(rc2, 0, err2)
         self.assertIn("no changes needed", out2)
+
+        rc3, out3, err3 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--private-source-secret",
+            "OTHER_SECRET",
+        )
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn(".agents/skills/agent-context/scripts/ctx", out3)
+        self.assertIn('TOKEN_ENV="${CTX_TOKEN_ENV-OTHER_SECRET}"', wrapper.read_text(encoding="utf-8"))
 
     def test_post_init_removes_stray_hook_lockfiles_and_refuses_symlinked_lockfiles(self):
         self._seed_legacy_files(branch_in_repo="main")
@@ -1541,10 +1567,14 @@ class PostInitTests(HelperTestBase):
         self.assertEqual(rc, 0, err)
         curate_out = curate_wf.read_text(encoding="utf-8")
         val_out = validate_wf.read_text(encoding="utf-8")
-        self.assertIn(f'AGENT_CONTEXT_SOURCE: "{pinned_env_src}"', curate_out)
-        self.assertIn("http.https://github.com/myorg/agent-context.git.extraHeader", curate_out)
-        self.assertIn(f'AGENT_CONTEXT_SOURCE: "{pinned_inline_src}"', val_out)
-        self.assertIn("http.https://github.com/otherorg/agent-context.git.extraHeader", val_out)
+        self.assertIn(f'AGENT_CONTEXT_REF: "{"a" * 40}"', curate_out)
+        self.assertNotIn("AGENT_CONTEXT_SOURCE", curate_out)
+        self.assertIn("repository: myorg/agent-context", curate_out)
+        self.assertIn(f'AGENT_CONTEXT_REF: "{"b" * 40}"', val_out)
+        self.assertNotIn("AGENT_CONTEXT_SOURCE", val_out)
+        self.assertIn("repository: otherorg/agent-context", val_out)
+        self.assertIn("run: ctx validate --check-anchors\n", val_out)
+        self.assertNotIn("--check-hooks", val_out)
 
     def test_post_init_jobs_comments_crlf_and_nonempty_flow_env(self):
         self._seed_legacy_files(branch_in_repo="main")
@@ -1723,12 +1753,14 @@ class PostInitTests(HelperTestBase):
         self.assertEqual(rc1, 0, err1)
 
         curate_out = curate_wf.read_text(encoding="utf-8")
-        self.assertIn(f'  AGENT_CONTEXT_SOURCE: "{new_src}"\n', curate_out)
+        self.assertIn(f'  AGENT_CONTEXT_REF: "{"f" * 40}"\n', curate_out)
+        self.assertNotIn("AGENT_CONTEXT_SOURCE", curate_out)
         self.assertNotIn("ericlee88", curate_out)
 
         val_out = validate_wf.read_text(encoding="utf-8")
         # Full #egg=agent-context replaced without trailing leftover '#egg=...'
-        self.assertIn(f'  AGENT_CONTEXT_SOURCE: "{new_src}" # unquoted\n', val_out)
+        self.assertIn(f'  AGENT_CONTEXT_REF: "{"f" * 40}" # unquoted\n', val_out)
+        self.assertNotIn("AGENT_CONTEXT_SOURCE", val_out)
         self.assertNotIn("git+https://github.com/techleek/agent-context.git#egg=agent-context # unquoted", val_out)
         self.assertIn('      - "release#2" # literal branch with #\n', val_out)
         self.assertIn(
@@ -1739,9 +1771,11 @@ class PostInitTests(HelperTestBase):
         self.assertIn(
             "      - id: val_multi\n"
             "        if: steps.install-ctx.outputs.installed == 'true'\n"
-            "        run: |\n",
+            "        run: |\n"
+            "          ctx validate --check-anchors\n",
             val_out,
         )
+        self.assertNotIn("--check-hooks", val_out)
 
         # Idempotent re-run leaves nameless and id-first steps untouched
         rc2, out2, err2 = self.run_helper(
@@ -1870,16 +1904,8 @@ class PostInitTests(HelperTestBase):
         )
         self.assertEqual(helper._ensure_validate_persist_credentials_false(already_true), already_true)
 
-    def test_rendered_private_install_step_executes_against_real_local_git_and_strips_pip_env(self):
-        # Create a real local git repository with a subdirectory package + commit SHA
-        upstream = self.tmp / "upstream_pkg_repo"
-        (upstream / "subpkg").mkdir(parents=True)
-        (upstream / "subpkg/pyproject.toml").write_text('[project]\nname="agent-context"\n', encoding="utf-8")
-        git(upstream, "init", "-q", "-b", "main")
-        git(upstream, "add", "-A")
-        git(upstream, "commit", "-qm", "initial")
-        sha = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
-
+    def test_rendered_private_install_steps_execute_token_gate_and_cleanup_trap(self):
+        sha = "c" * 40
         self._seed_legacy_files(branch_in_repo="main")
         pinned_sub = f"git+https://github.com/techleek/agent-context.git@{sha}#subdirectory=subpkg"
         rc, _, err = self.run_helper(
@@ -1894,75 +1920,681 @@ class PostInitTests(HelperTestBase):
         self.assertEqual(rc, 0, err)
 
         curate_text = (self.repo / ".github/workflows/context-curate.yml").read_text(encoding="utf-8")
-        blk = curate_text.split("- name: Install agent-context CLI", 1)[1].split("run: |\n", 1)[1]
-        script_lines = []
-        for raw in blk.splitlines():
-            if raw and not raw.startswith("          "):
-                break
-            script_lines.append(raw)
-        step_script = "set -e\n" + textwrap.dedent("\n".join(script_lines)) + "\n"
+        val_text = (self.repo / ".github/workflows/context-validate.yml").read_text(encoding="utf-8")
+        for wf in (curate_text, val_text):
+            self.assertIn(f'AGENT_CONTEXT_REF: "{sha}"', wf)
+            self.assertIn(f"uses: {helper.CHECKOUT_ACTION}", wf)
+            self.assertIn("repository: techleek/agent-context", wf)
+            self.assertIn("ref: ${{ env.AGENT_CONTEXT_REF }}", wf)
+            self.assertIn("token: ${{ secrets.CUSTOM_TOKEN }}", wf)
+            self.assertIn("path: .agent-context-cli-src", wf)
+            self.assertIn("persist-credentials: false", wf)
 
-        # Wrap real git (rewriting https://github.com/... remote add to our local git repo) + log pip env
+        def _extract_step_yaml_block(wf_text: str, step_header: str) -> str:
+            tail = wf_text.split(step_header, 1)[1]
+            lines = []
+            for raw in tail.splitlines()[1:]:
+                if raw and not raw.startswith("        "):
+                    break
+                lines.append(raw)
+            return "\n".join(lines)
+
+        for wf in (curate_text, val_text):
+            install_blk = _extract_step_yaml_block(wf, "- name: Install agent-context CLI")
+            self.assertIn("pip install --quiet ./.agent-context-cli-src/subpkg", install_blk)
+            self.assertNotIn("env:", install_blk)
+            self.assertNotIn("secrets.", install_blk)
+
+        def _extract_step_script(wf_text: str, step_header: str) -> str:
+            blk = wf_text.split(step_header, 1)[1].split("run: |\n", 1)[1]
+            script_lines = []
+            for raw in blk.splitlines():
+                if raw and not raw.startswith("          "):
+                    break
+                script_lines.append(raw)
+            return textwrap.dedent("\n".join(script_lines)) + "\n"
+
+        check_script = _extract_step_script(val_text, "- name: Check agent-context CLI token")
+        curate_check_script = _extract_step_script(
+            curate_text, "- name: Check agent-context CLI token"
+        )
+        install_script = _extract_step_script(curate_text, "- name: Install agent-context CLI")
+        for s in (check_script, curate_check_script, install_script):
+            syn = subprocess.run(["bash", "-n"], input=s, capture_output=True, text=True, check=False)
+            self.assertEqual(syn.returncode, 0, syn.stderr)
+
+        # 1a. Execute curate workflow Check agent-context CLI token (missing fails 1, present exits 0)
+        res_cur_missing = subprocess.run(
+            ["bash", "-e"],
+            input=curate_check_script,
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_cur_missing.returncode, 1)
+        self.assertIn("Missing Actions secret CUSTOM_TOKEN", res_cur_missing.stdout)
+
+        res_cur_ok = subprocess.run(
+            ["bash", "-e"],
+            input=curate_check_script,
+            env={"PATH": "/usr/bin:/bin", "CUSTOM_TOKEN": "ghp_secret_123"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_cur_ok.returncode, 0, res_cur_ok.stderr)
+
+        # 1b. Execute validate Check agent-context CLI token branches (missing non-fork, fork skip, present)
+        gh_out = self.tmp / "github_output"
+        gh_out.write_text("", encoding="utf-8")
+        res_missing = subprocess.run(
+            ["bash", "-e"],
+            input=check_script,
+            env={"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": str(gh_out), "IS_FORK_PR": "false"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_missing.returncode, 1)
+        self.assertIn("Missing Actions secret CUSTOM_TOKEN", res_missing.stdout)
+
+        gh_out.write_text("", encoding="utf-8")
+        res_fork = subprocess.run(
+            ["bash", "-e"],
+            input=check_script,
+            env={"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": str(gh_out), "IS_FORK_PR": "true"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_fork.returncode, 0, res_fork.stderr)
+        self.assertIn("::notice::Skipping agent-context validation on fork PR", res_fork.stdout)
+        self.assertEqual(gh_out.read_text(encoding="utf-8").strip(), "installed=false")
+
+        gh_out.write_text("", encoding="utf-8")
+        res_present = subprocess.run(
+            ["bash", "-e"],
+            input=check_script,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "GITHUB_OUTPUT": str(gh_out),
+                "IS_FORK_PR": "false",
+                "CUSTOM_TOKEN": "ghp_secret_123",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_present.returncode, 0, res_present.stderr)
+        self.assertEqual(gh_out.read_text(encoding="utf-8").strip(), "installed=true")
+
+        # 2. Execute Install agent-context CLI with fake pip and verify EXIT trap cleanup on success & failure
         fake_bin = self.tmp / "step_bin"
         fake_bin.mkdir()
-        git_headers = self.tmp / "git_headers.log"
-        pip_dump = self.tmp / "pip_dump.log"
-        real_git = shutil.which("git")
-        (fake_bin / "git").write_text(
-            f"#!{sys.executable}\n"
-            "import os, pathlib, sys\n"
-            "args = sys.argv[1:]\n"
-            "if 'remote' in args and 'add' in args and args[-1].startswith('https://github.com/'):\n"
-            f"    args[-1] = {str(upstream)!r}\n"
-            "if 'fetch' in args:\n"
-            f"    pathlib.Path({str(git_headers)!r}).write_text(\n"
-            "        os.environ.get('GIT_CONFIG_KEY_1', '') + '=' + os.environ.get('GIT_CONFIG_VALUE_1', ''), encoding='utf-8'\n"
-            "    )\n"
-            f"os.execv({real_git!r}, [{real_git!r}, *args])\n",
-            encoding="utf-8",
-        )
-        (fake_bin / "git").chmod(0o755)
+        pip_dump = self.tmp / "pip_dump.json"
         (fake_bin / "pip").write_text(
             f"#!{sys.executable}\n"
             "import json, os, pathlib, sys\n"
             "payload = {\n"
             "    'target': sys.argv[-1],\n"
             "    'has_toml': (pathlib.Path(sys.argv[-1]) / 'pyproject.toml').is_file(),\n"
-            "    'secret': os.environ.get('CUSTOM_TOKEN', 'UNSET'),\n"
-            "    'git_cnt': os.environ.get('GIT_CONFIG_COUNT', 'UNSET'),\n"
-            "    'git_k1': os.environ.get('GIT_CONFIG_KEY_1', 'UNSET'),\n"
             "}\n"
-            f"pathlib.Path({str(pip_dump)!r}).write_text(json.dumps(payload), encoding='utf-8')\n",
+            f"pathlib.Path({str(pip_dump)!r}).write_text(json.dumps(payload), encoding='utf-8')\n"
+            "sys.exit(int(os.environ.get('FAKE_PIP_RC', '0')))\n",
             encoding="utf-8",
         )
         (fake_bin / "pip").chmod(0o755)
-
-        secret_val = "ghp_live_bash_test_token_321"
-        expected_b64 = base64.b64encode(f"x-access-token:{secret_val}".encode("utf-8")).decode("ascii")
         py_parent = str(Path(sys.executable).parent)
-        proc = subprocess.run(
+
+        work_ok = self.tmp / "work_ok"
+        (work_ok / ".agent-context-cli-src/subpkg").mkdir(parents=True)
+        (work_ok / ".agent-context-cli-src/subpkg/pyproject.toml").write_text(
+            '[project]\nname="agent-context"\n', encoding="utf-8"
+        )
+        proc_ok = subprocess.run(
             ["bash", "-e"],
-            input=step_script,
-            env={
-                "PATH": f"{fake_bin}:{py_parent}:/usr/bin:/bin",
-                "CUSTOM_TOKEN": secret_val,
-                "AGENT_CONTEXT_SOURCE": pinned_sub,
-            },
+            cwd=work_ok,
+            input=install_script,
+            env={"PATH": f"{fake_bin}:{py_parent}:/usr/bin:/bin"},
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(
-            git_headers.read_text(encoding="utf-8"),
-            f"http.https://github.com/techleek/agent-context.git.extraHeader=AUTHORIZATION: basic {expected_b64}",
-        )
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
         dumped = json.loads(pip_dump.read_text(encoding="utf-8"))
+        self.assertEqual(dumped["target"], "./.agent-context-cli-src/subpkg")
         self.assertTrue(dumped["has_toml"])
-        self.assertTrue(dumped["target"].endswith("/subpkg"))
-        self.assertEqual(dumped["secret"], "UNSET")
-        self.assertEqual(dumped["git_cnt"], "UNSET")
-        self.assertEqual(dumped["git_k1"], "UNSET")
+        self.assertFalse((work_ok / ".agent-context-cli-src").exists())
+
+        work_fail = self.tmp / "work_fail"
+        (work_fail / ".agent-context-cli-src/subpkg").mkdir(parents=True)
+        proc_fail = subprocess.run(
+            ["bash", "-e"],
+            cwd=work_fail,
+            input=install_script,
+            env={"PATH": f"{fake_bin}:{py_parent}:/usr/bin:/bin", "FAKE_PIP_RC": "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_fail.returncode, 1)
+        self.assertFalse((work_fail / ".agent-context-cli-src").exists())
+
+    def test_post_init_upgrades_legacy_extra_header_private_workflow_cleanly(self):
+        self._seed_legacy_files(branch_in_repo="main")
+        (self.repo / ".gitignore").write_text(".context/.session/\n", encoding="utf-8")
+        curate_wf = self.repo / ".github/workflows/context-curate.yml"
+        validate_wf = self.repo / ".github/workflows/context-validate.yml"
+
+        pinned = "git+https://github.com/techleek/agent-context.git@" + ("d" * 40)
+        curate_wf.write_text(
+            "name: Curate Agent Context\n\n"
+            "concurrency:\n"
+            "  group: context-curate\n"
+            "  cancel-in-progress: false\n\n"
+            "env:\n"
+            '  OTHER_VAR: "keep"\n'
+            f'  AGENT_CONTEXT_SOURCE: "{pinned}"\n\n'
+            "jobs:\n"
+            "  curate:\n"
+            "    steps:\n"
+            "      - name: Install agent-context CLI\n"
+            "        env:\n"
+            "          AGENT_CONTEXT_TOKEN: ${{ secrets.AGENT_CONTEXT_TOKEN }}\n"
+            "        run: |\n"
+            '          TMP_CLONE="$(mktemp -d)"\n'
+            '          git -c http.extraHeader="x" clone "$AGENT_CONTEXT_SOURCE" "$TMP_CLONE"\n'
+            '          pip install "$TMP_CLONE"\n'
+            "      - name: Run periodic context curation\n"
+            "        run: |\n"
+            "          ctx validate --check-anchors\n"
+            "          ctx curate --open-pr\n",
+            encoding="utf-8",
+        )
+        validate_wf.write_text(
+            "name: Validate Agent Context\n\n"
+            "permissions:\n"
+            "  contents: read\n\n"
+            "env:\n"
+            '  OTHER_VAR: "keep"\n'
+            f'  AGENT_CONTEXT_SOURCE: "{pinned}"\n\n'
+            "jobs:\n"
+            "  validate:\n"
+            "    steps:\n"
+            "      - name: Checkout repository\n"
+            "        uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "      - name: Install agent-context CLI\n"
+            "        id: install-ctx\n"
+            "        env:\n"
+            "          AGENT_CONTEXT_TOKEN: ${{ secrets.AGENT_CONTEXT_TOKEN }}\n"
+            "        run: |\n"
+            '          echo "installed=true" >> "$GITHUB_OUTPUT"\n'
+            "      - name: Validate\n"
+            "        if: steps.install-ctx.outputs.installed == 'true'\n"
+            "        run: ctx validate --check-anchors\n",
+            encoding="utf-8",
+        )
+
+        rc1, _, err1 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--private-source-secret",
+            "AGENT_CONTEXT_TOKEN",
+        )
+        self.assertEqual(rc1, 0, err1)
+
+        for wf in (curate_wf, validate_wf):
+            txt = wf.read_text(encoding="utf-8")
+            self.assertNotIn("AGENT_CONTEXT_SOURCE", txt)
+            self.assertNotIn("TMP_CLONE", txt)
+            self.assertNotIn("extraHeader", txt)
+            self.assertIn(f"uses: {helper.CHECKOUT_ACTION}", txt)
+            self.assertIn("- name: Check agent-context CLI token", txt)
+            self.assertIn("- name: Checkout agent-context CLI", txt)
+            self.assertIn("- name: Install agent-context CLI", txt)
+            self.assertIn("pip install --quiet ./.agent-context-cli-src", txt)
+            self.assertIn("ctx validate --check-anchors", txt)
+            self.assertNotIn("--check-hooks", txt)
+            # `AGENT_CONTEXT_SOURCE` removal must not leave a blank line inside `env:`.
+            self.assertIn(
+                f'env:\n  OTHER_VAR: "keep"\n  AGENT_CONTEXT_REF: "{"d" * 40}"\n\n',
+                txt,
+            )
+
+        rc2, out2, err2 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--private-source-secret",
+            "AGENT_CONTEXT_TOKEN",
+        )
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("no changes needed", out2)
+
+    def test_post_init_private_secret_rejects_unsafe_ref_subdir_and_handles_bare_and_pin(self):
+        self._seed_legacy_files(branch_in_repo="main")
+        for bad_sub in ("/abs/path", "../escape", "sub/../escape"):
+            rc, _, err = self.run_helper(
+                "post-init",
+                "--repo-root",
+                str(self.repo),
+                "--install-source",
+                f"git+https://github.com/techleek/agent-context.git@v0.1.0#subdirectory={bad_sub}",
+                "--private-source-secret",
+                "AGENT_CONTEXT_TOKEN",
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("invalid subdirectory", err)
+
+        rc_bad_ref, _, err_bad_ref = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            "git+https://github.com/techleek/agent-context.git@-badref",
+            "--private-source-secret",
+            "AGENT_CONTEXT_TOKEN",
+        )
+        self.assertEqual(rc_bad_ref, 2)
+        self.assertIn("invalid Git ref", err_bad_ref)
+
+        # Bare source without @ref produces empty AGENT_CONTEXT_REF: ""
+        rc_bare, _, err_bare = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            "git+https://github.com/techleek/agent-context.git",
+            "--private-source-secret",
+            "AGENT_CONTEXT_TOKEN",
+        )
+        self.assertEqual(rc_bare, 0, err_bare)
+        curate_text = (self.repo / ".github/workflows/context-curate.yml").read_text(encoding="utf-8")
+        self.assertIn('AGENT_CONTEXT_REF: ""', curate_text)
+
+        # --pin + --private-source-secret + #subdirectory=subpkg updates to resolved SHA cleanly
+        pinned_sha = "e" * 40
+        pinned_sub = f"git+https://github.com/techleek/agent-context.git@{pinned_sha}#subdirectory=subpkg"
+        with mock.patch.object(
+            helper, "_resolve_pinned_github_source", return_value=(pinned_sub, None, 0)
+        ):
+            rc_pin, _, err_pin = self.run_helper(
+                "post-init",
+                "--repo-root",
+                str(self.repo),
+                "--pin",
+                "--install-source",
+                "git+https://github.com/techleek/agent-context.git@main#subdirectory=subpkg",
+                "--private-source-secret",
+                "AGENT_CONTEXT_TOKEN",
+            )
+        self.assertEqual(rc_pin, 0, err_pin)
+        val_text = (self.repo / ".github/workflows/context-validate.yml").read_text(encoding="utf-8")
+        self.assertIn(f'AGENT_CONTEXT_REF: "{pinned_sha}"', val_text)
+        self.assertIn("pip install --quiet ./.agent-context-cli-src/subpkg", val_text)
+
+    def test_post_init_check_hooks_opt_in_and_idempotency(self):
+        self._seed_legacy_files(branch_in_repo="main")
+        cur_wf = self.repo / ".github/workflows/context-curate.yml"
+        cur_wf.write_text(
+            cur_wf.read_text(encoding="utf-8").replace(
+                "        run: ctx curate --open-pr\n",
+                "        run: |\n          ctx validate --check-anchors\n          ctx curate --open-pr\n",
+            ),
+            encoding="utf-8",
+        )
+        pinned = "git+https://github.com/techleek/agent-context.git@" + ("a" * 40)
+
+        rc1, _, err1 = self.run_helper(
+            "post-init", "--repo-root", str(self.repo), "--install-source", pinned
+        )
+        self.assertEqual(rc1, 0, err1)
+        val_wf = self.repo / ".github/workflows/context-validate.yml"
+        self.assertNotIn("--check-hooks", val_wf.read_text(encoding="utf-8"))
+        self.assertNotIn("--check-hooks", cur_wf.read_text(encoding="utf-8"))
+
+        rc2, out2, err2 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            pinned,
+            "--check-hooks",
+        )
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("context-validate.yml", out2)
+        self.assertIn("run: ctx validate --check-anchors --check-hooks", val_wf.read_text(encoding="utf-8"))
+        self.assertIn("ctx validate --check-anchors --check-hooks", cur_wf.read_text(encoding="utf-8"))
+
+        rc3, out3, err3 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            pinned,
+            "--check-hooks",
+        )
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("no changes needed", out3)
+
+    def test_post_init_without_private_secret_updates_and_preserves_private_workflows(self):
+        self._seed_legacy_files(branch_in_repo="main")
+        (self.repo / ".gitignore").write_text(".context/.session/\n", encoding="utf-8")
+        sha1, sha2, sha3 = "1" * 40, "2" * 40, "3" * 40
+        rc1, _, err1 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            f"git+https://github.com/customorg/agent-context.git@{sha1}#subdirectory=oldsub",
+            "--private-source-secret",
+            "CUSTOM_PAT",
+        )
+        self.assertEqual(rc1, 0, err1)
+
+        curate_wf = self.repo / ".github/workflows/context-curate.yml"
+        val_wf = self.repo / ".github/workflows/context-validate.yml"
+        cur_before = curate_wf.read_text(encoding="utf-8")
+        val_before = val_wf.read_text(encoding="utf-8")
+
+        # 1. Bare post-init without --install-source preserves existing private workflow cleanly
+        rc_bare, out_bare, err_bare = self.run_helper("post-init", "--repo-root", str(self.repo))
+        self.assertEqual(rc_bare, 0, err_bare)
+        self.assertIn("no changes needed", out_bare)
+        self.assertEqual(curate_wf.read_text(encoding="utf-8"), cur_before)
+        self.assertEqual(val_wf.read_text(encoding="utf-8"), val_before)
+
+        # 2. Updating --install-source without --private-source-secret updates AGENT_CONTEXT_REF & subdir
+        rc2, _, err2 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            f"git+https://github.com/customorg/agent-context.git@{sha2}#subdirectory=newsub",
+        )
+        self.assertEqual(rc2, 0, err2)
+        for wf in (curate_wf, val_wf):
+            txt = wf.read_text(encoding="utf-8")
+            self.assertIn(f'AGENT_CONTEXT_REF: "{sha2}"', txt)
+            self.assertNotIn("AGENT_CONTEXT_SOURCE", txt)
+            self.assertIn("token: ${{ secrets.CUSTOM_PAT }}", txt)
+            self.assertIn("pip install --quiet ./.agent-context-cli-src/newsub", txt)
+
+        # 3. Missing extractable secret on one private workflow fails atomically before any file write
+        cur_snap = curate_wf.read_text(encoding="utf-8")
+        val_broken = val_wf.read_text(encoding="utf-8").replace(
+            "          token: ${{ secrets.CUSTOM_PAT }}\n", ""
+        )
+        val_wf.write_text(val_broken, encoding="utf-8")
+        rc_fail, _, err_fail = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            f"git+https://github.com/customorg/agent-context.git@{sha3}",
+        )
+        self.assertEqual(rc_fail, 1)
+        self.assertIn("private-source-secret", err_fail)
+        self.assertEqual(curate_wf.read_text(encoding="utf-8"), cur_snap)
+        self.assertEqual(val_wf.read_text(encoding="utf-8"), val_broken)
+
+    def test_post_init_bare_check_hooks_adds_fork_skip_guard_only_when_install_ctx_present(self):
+        self._seed_legacy_files(branch_in_repo="main")
+        (self.repo / ".gitignore").write_text(".context/.session/\n", encoding="utf-8")
+        sha1 = "1" * 40
+        rc1, _, err1 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            f"git+https://github.com/techleek/agent-context.git@{sha1}",
+            "--private-source-secret",
+            "AGENT_CONTEXT_TOKEN",
+        )
+        self.assertEqual(rc1, 0, err1)
+
+        val_wf = self.repo / ".github/workflows/context-validate.yml"
+        # Simulate an extra unguarded `ctx validate` step (or older private template) before bare `post-init --check-hooks`
+        with_extra_step = val_wf.read_text(encoding="utf-8") + (
+            "      - name: Extra validate check\n"
+            "        run: ctx validate --check-anchors\n"
+        )
+        before_guards = with_extra_step.count("steps.install-ctx.outputs.installed == 'true'")
+        val_wf.write_text(with_extra_step, encoding="utf-8")
+
+        rc2, _, err2 = self.run_helper(
+            "post-init", "--repo-root", str(self.repo), "--check-hooks"
+        )
+        self.assertEqual(rc2, 0, err2)
+        updated = val_wf.read_text(encoding="utf-8")
+        self.assertEqual(
+            updated.count("steps.install-ctx.outputs.installed == 'true'"),
+            before_guards + 1,
+        )
+        self.assertIn("run: ctx validate --check-anchors --check-hooks", updated)
+
+        # If a workflow matches private checkout only via AGENT_CONTEXT_REF without `id: install-ctx`,
+        # bare post-init must NOT inject a broken `steps.install-ctx` reference.
+        no_id_wf = with_extra_step.replace("        id: install-ctx\n", "")
+        no_id_guards = no_id_wf.count("steps.install-ctx.outputs.installed == 'true'")
+        val_wf.write_text(no_id_wf, encoding="utf-8")
+        rc3, _, err3 = self.run_helper("post-init", "--repo-root", str(self.repo))
+        self.assertEqual(rc3, 0, err3)
+        self.assertEqual(
+            val_wf.read_text(encoding="utf-8").count("steps.install-ctx.outputs.installed == 'true'"),
+            no_id_guards,
+        )
+
+    def test_post_init_without_secret_validates_subdir_before_pin_handles_errors_and_public_non_github(
+        self,
+    ):
+        self._seed_legacy_files(branch_in_repo="main")
+        (self.repo / ".gitignore").write_text(".context/.session/\n", encoding="utf-8")
+
+        # Public workflows keep supporting non-GitHub --install-source without --private-source-secret (F5 trade-off)
+        rc_pub, _, err_pub = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            "git+https://gitlab.com/acme/agent-context.git@main",
+        )
+        self.assertEqual(rc_pub, 0, err_pub)
+        val_wf = self.repo / ".github/workflows/context-validate.yml"
+        self.assertIn("https://gitlab.com/acme/agent-context.git@main", val_wf.read_text(encoding="utf-8"))
+
+        # Now convert to private checkout workflows
+        sha1 = "1" * 40
+        sha2 = "2" * 40
+        rc1, _, err1 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            f"git+https://github.com/customorg/agent-context.git@{sha1}",
+            "--private-source-secret",
+            "CUSTOM_PAT",
+        )
+        self.assertEqual(rc1, 0, err1)
+        curate_wf = self.repo / ".github/workflows/context-curate.yml"
+        cur_snap = curate_wf.read_text(encoding="utf-8")
+        val_snap = val_wf.read_text(encoding="utf-8")
+
+        # F3: bad subdirectory rejected with rc=2 BEFORE calling git ls-remote (_resolve_pinned_github_source)
+        with mock.patch.object(
+            helper,
+            "_resolve_pinned_github_source",
+            side_effect=AssertionError("must not run ls-remote before validating subdirectory"),
+        ):
+            rc_bad_sub, _, err_bad_sub = self.run_helper(
+                "post-init",
+                "--repo-root",
+                str(self.repo),
+                "--pin",
+                "--install-source",
+                "git+https://github.com/customorg/agent-context.git@main#subdirectory=bad;dir",
+            )
+        self.assertEqual(rc_bad_sub, 2)
+        self.assertIn("invalid subdirectory", err_bad_sub)
+
+        # F4: non-GitHub source and bad Git ref rejected cleanly with rc=2 on private workflows
+        for bad_src in (
+            "git+https://gitlab.com/acme/agent-context.git@main",
+            "git+https://github.com/customorg/agent-context.git@-badref",
+        ):
+            rc_bad, _, _ = self.run_helper(
+                "post-init", "--repo-root", str(self.repo), "--install-source", bad_src
+            )
+            self.assertEqual(rc_bad, 2)
+
+        # F4: omitted-secret --pin updates AGENT_CONTEXT_REF in both workflows
+        pinned_sub = f"git+https://github.com/customorg/agent-context.git@{sha2}#subdirectory=pkg"
+        with mock.patch.object(
+            helper, "_resolve_pinned_github_source", return_value=(pinned_sub, None, 0)
+        ):
+            rc_pin, _, err_pin = self.run_helper(
+                "post-init",
+                "--repo-root",
+                str(self.repo),
+                "--pin",
+                "--install-source",
+                "git+https://github.com/customorg/agent-context.git@main#subdirectory=pkg",
+            )
+        self.assertEqual(rc_pin, 0, err_pin)
+        for wf in (curate_wf, val_wf):
+            txt = wf.read_text(encoding="utf-8")
+            self.assertIn(f'AGENT_CONTEXT_REF: "{sha2}"', txt)
+            self.assertIn("pip install --quiet ./.agent-context-cli-src/pkg", txt)
+
+        # F4: atomic rc=1 failure on non-empty flow `env: { FOO: bar }` or partial checkout block
+        cur_snap2 = curate_wf.read_text(encoding="utf-8")
+        val_flow = val_wf.read_text(encoding="utf-8").replace(
+            f'env:\n  AGENT_CONTEXT_REF: "{sha2}"\n',
+            'env: { FOO: bar }\n',
+        )
+        # Re-add Checkout step marker without AGENT_CONTEXT_REF so it stays detected as private checkout
+        self.assertIn("Checkout agent-context CLI", val_flow)
+        val_wf.write_text(val_flow, encoding="utf-8")
+        rc_flow, _, err_flow = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            f"git+https://github.com/customorg/agent-context.git@{sha1}",
+        )
+        self.assertEqual(rc_flow, 1)
+        self.assertIn("could not update", err_flow)
+        self.assertEqual(curate_wf.read_text(encoding="utf-8"), cur_snap2)
+        self.assertEqual(val_wf.read_text(encoding="utf-8"), val_flow)
+
+        # Restoring workflow with partial/split block also fails atomically with rc=1
+        val_wf.write_text(val_snap.replace("- name: Checkout agent-context CLI", "- name: Other step"), encoding="utf-8")
+        rc_part, _, err_part = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            f"git+https://github.com/customorg/agent-context.git@{sha1}",
+        )
+        self.assertEqual(rc_part, 1)
+        self.assertEqual(curate_wf.read_text(encoding="utf-8"), cur_snap2)
+        del cur_snap
+
+    def test_post_init_private_secret_rejects_partial_private_block_without_duplicating(self):
+        self._seed_legacy_files(branch_in_repo="main")
+        val_wf = self.repo / ".github/workflows/context-validate.yml"
+        partial = (
+            "name: Validate Agent Context\n\n"
+            "permissions:\n"
+            "  contents: read\n\n"
+            "env:\n"
+            '  AGENT_CONTEXT_REF: "main"\n\n'
+            "jobs:\n"
+            "  validate:\n"
+            "    steps:\n"
+            "      - name: Check agent-context CLI token\n"
+            "        run: echo ok\n"
+            "      - name: Custom step between checkout and install\n"
+            "        run: echo mid\n"
+            "      - name: Install agent-context CLI\n"
+            "        run: pip install --quiet ./.agent-context-cli-src\n"
+        )
+        val_wf.write_text(partial, encoding="utf-8")
+        rc, _, err = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            "git+https://github.com/techleek/agent-context.git@" + ("a" * 40),
+            "--private-source-secret",
+            "AGENT_CONTEXT_TOKEN",
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("could not find", err)
+        self.assertEqual(val_wf.read_text(encoding="utf-8").count("- name: Check agent-context CLI token"), 1)
+
+    def test_extract_workflow_install_source_and_private_post_init_crlf_and_subdir_idempotency(self):
+        sha = "e" * 40
+        crlf_wf = (
+            "name: Curate\r\n\r\n"
+            "env:\r\n"
+            f'  AGENT_CONTEXT_REF: "{sha}"\r\n\r\n'
+            "jobs:\r\n"
+            "  curate:\r\n"
+            "    steps:\r\n"
+            "      - name: Check agent-context CLI token\r\n"
+            "        run: echo ok\r\n"
+            "      - name: Checkout agent-context CLI\r\n"
+            f"        uses: {helper.CHECKOUT_ACTION}\r\n"
+            "        with:\r\n"
+            "          repository: custom/ctx\r\n"
+            "          ref: ${{ env.AGENT_CONTEXT_REF }}\r\n"
+            "          token: ${{ secrets.CUSTOM_PAT }}\r\n"
+            "          path: .agent-context-cli-src\r\n"
+            "          persist-credentials: false\r\n"
+            "      - name: Install agent-context CLI\r\n"
+            "        run: |\r\n"
+            "          pip install --quiet ./.agent-context-cli-src/subpkg\r\n"
+        )
+        self.assertEqual(
+            helper._extract_workflow_install_source(crlf_wf),
+            f"git+https://github.com/custom/ctx.git@{sha}#subdirectory=subpkg",
+        )
+
+        # Bare post-init --private-source-secret on CRLF custom-repo/#subdirectory= workflows stays idempotent
+        self._seed_legacy_files(branch_in_repo="main")
+        (self.repo / ".gitignore").write_text(".context/.session/\n", encoding="utf-8")
+        curate_wf = self.repo / ".github/workflows/context-curate.yml"
+        val_wf = self.repo / ".github/workflows/context-validate.yml"
+        curate_wf.write_bytes(curate_wf.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8"))
+        val_wf.write_bytes(val_wf.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8"))
+
+        rc1, _, err1 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            f"git+https://github.com/custom/ctx.git@{sha}#subdirectory=subpkg",
+            "--private-source-secret",
+            "CUSTOM_PAT",
+        )
+        self.assertEqual(rc1, 0, err1)
+        rc2, out2, err2 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--private-source-secret",
+            "CUSTOM_PAT",
+        )
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("no changes needed", out2)
+        self.assertIn(f'AGENT_CONTEXT_REF: "{sha}"', val_wf.read_text(encoding="utf-8"))
+        self.assertIn("repository: custom/ctx", val_wf.read_text(encoding="utf-8"))
+        self.assertIn("pip install --quiet ./.agent-context-cli-src/subpkg", val_wf.read_text(encoding="utf-8"))
 
 
 class MergeClaudeHooksTests(HelperTestBase):
@@ -2638,6 +3270,20 @@ class EnsureCtxTests(HelperTestBase):
         self.assertEqual(pip_saw_secret, "UNSET")
         self.assertEqual(pip_saw_git_cfg, "UNSET")
         self.assertTrue(out.strip().endswith("/bin/ctx"))
+
+    def test_ensure_ctx_rejects_unsafe_subdirectory_chars_when_token_set(self):
+        cache_dir = self.tmp / "cache_bad_subdir"
+        with mock.patch.dict(os.environ, {"AGENT_CONTEXT_TOKEN": "tok-secret"}, clear=False):
+            rc, _, err = self.run_helper(
+                "ensure-ctx",
+                "--source",
+                "git+https://github.com/techleek/agent-context.git@main#subdirectory=bad;dir",
+                "--cache-dir",
+                str(cache_dir),
+                "--no-link",
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid subdirectory", err)
 
 
 class SyncCiSecretTests(HelperTestBase):
@@ -3506,6 +4152,146 @@ class SyncLlmSecretTests(HelperTestBase):
         self.assertEqual(rc_fail, 1)
         self.assertNotIn(secret, err_fail)
         self.assertIn("***", err_fail)
+
+
+class HookValidationAndCacheDiscoveryTests(HelperTestBase):
+    def test_ensure_validate_check_hooks_idempotent_and_preserves_suffixes(self):
+        sample = (
+            "steps:\n"
+            "  - run: ctx validate --check-anchors\n"
+            "  - run: ctx validate --check-anchors # inline comment\n"
+            "  - run: |\n"
+            "      ctx validate --check-anchors && echo ok\n"
+            "      ctx validate --check-anchors --check-hooks\n"
+        )
+        once = helper._ensure_validate_check_hooks(sample)
+        expected = (
+            "steps:\n"
+            "  - run: ctx validate --check-anchors --check-hooks\n"
+            "  - run: ctx validate --check-anchors --check-hooks # inline comment\n"
+            "  - run: |\n"
+            "      ctx validate --check-anchors --check-hooks && echo ok\n"
+            "      ctx validate --check-anchors --check-hooks\n"
+        )
+        self.assertEqual(once, expected)
+        self.assertEqual(helper._ensure_validate_check_hooks(once), expected)
+
+    def test_find_existing_ctx_finds_current_venv(self):
+        cache_root = self.tmp / "cache" / "agent-context"
+        ctx_bin = cache_root / "current-venv" / "bin" / "ctx"
+        ctx_bin.parent.mkdir(parents=True)
+        ctx_bin.write_text("#!/bin/sh\necho 'agent-context 0.1.0'\n", encoding="utf-8")
+        ctx_bin.chmod(0o755)
+
+        fake_home = self.tmp / "isolated_home"
+        fake_home.mkdir()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"PATH": "/nonexistent-bin", "XDG_CACHE_HOME": str(self.tmp / "cache")},
+                clear=True,
+            ),
+            mock.patch.object(helper.Path, "home", return_value=fake_home),
+            mock.patch.object(helper.sys, "executable", str(fake_home / "bin" / "python3")),
+        ):
+            found = helper._find_existing_ctx()
+        self.assertEqual(found, ctx_bin.resolve())
+
+    def test_find_existing_ctx_respects_cache_dir_boundary_symlink_and_precedence(self):
+        # 1. Symlinked current-venv -> venvs/<hash> beats legacy venv/bin/ctx when using CTX_CACHE_DIR
+        ctx_cache = self.tmp / "explicit_cache"
+        target_ctx = ctx_cache / "venvs" / ("a" * 16) / "bin" / "ctx"
+        target_ctx.parent.mkdir(parents=True)
+        target_ctx.write_text("#!/bin/sh\necho 'agent-context 0.2.0'\n", encoding="utf-8")
+        target_ctx.chmod(0o755)
+        (ctx_cache / "current-venv").symlink_to("venvs/" + ("a" * 16))
+
+        legacy_ctx = ctx_cache / "bin" / "ctx"
+        legacy_ctx.parent.mkdir(parents=True)
+        legacy_ctx.write_text("#!/bin/sh\necho 'agent-context 0.1.0'\n", encoding="utf-8")
+        legacy_ctx.chmod(0o755)
+
+        # Unrelated sibling current-venv in ctx_cache.parent must be ignored when CTX_CACHE_DIR / --cache-dir is used.
+        parent_current = self.tmp / "current-venv" / "bin" / "ctx"
+        parent_current.parent.mkdir(parents=True)
+        parent_current.write_text("#!/bin/sh\necho 'agent-context 0.9.9'\n", encoding="utf-8")
+        parent_current.chmod(0o755)
+
+        fake_home = self.tmp / "isolated_home"
+        fake_home.mkdir(exist_ok=True)
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"PATH": "/nonexistent-bin", "CTX_CACHE_DIR": str(ctx_cache)},
+                clear=True,
+            ),
+            mock.patch.object(helper.Path, "home", return_value=fake_home),
+            mock.patch.object(helper.sys, "executable", str(fake_home / "bin" / "python3")),
+        ):
+            found = helper._find_existing_ctx()
+        self.assertEqual(found, ctx_cache.resolve() / "current-venv" / "bin" / "ctx")
+
+        # 2. Empty custom cache dir via CTX_CACHE_DIR or --cache-dir must ignore self.tmp/current-venv
+        empty_cache = self.tmp / "empty_custom_cache"
+        empty_cache.mkdir()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"PATH": "/nonexistent-bin", "CTX_CACHE_DIR": str(empty_cache)},
+                clear=True,
+            ),
+            mock.patch.object(helper.Path, "home", return_value=fake_home),
+            mock.patch.object(helper.sys, "executable", str(fake_home / "bin" / "python3")),
+        ):
+            self.assertIsNone(helper._find_existing_ctx())
+            rc, out, err = self.run_helper("ensure-ctx", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("would install", out)
+        self.assertNotIn("current-venv", out)
+
+        with (
+            mock.patch.dict(os.environ, {"PATH": "/nonexistent-bin"}, clear=True),
+            mock.patch.object(helper.Path, "home", return_value=fake_home),
+            mock.patch.object(helper.sys, "executable", str(fake_home / "bin" / "python3")),
+        ):
+            rc2, out2, err2 = self.run_helper(
+                "ensure-ctx", "--cache-dir", str(empty_cache), "--dry-run"
+            )
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("would install", out2)
+        self.assertNotIn("current-venv", out2)
+
+    def test_ensure_ctx_explicit_cache_at_default_xdg_path_ignores_parent_current_venv(self):
+        fake_home = self.tmp / "xdg_home"
+        xdg_cache = fake_home / "xdg_cache"
+        parent_current = xdg_cache / "agent-context" / "current-venv" / "bin" / "ctx"
+        parent_current.parent.mkdir(parents=True)
+        parent_current.write_text("#!/bin/sh\necho 'agent-context 0.2.0'\n", encoding="utf-8")
+        parent_current.chmod(0o755)
+        default_xdg_venv = xdg_cache / "agent-context" / "venv"
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"PATH": "/nonexistent-bin", "XDG_CACHE_HOME": str(xdg_cache)},
+                clear=True,
+            ),
+            mock.patch.object(helper.Path, "home", return_value=fake_home),
+            mock.patch.object(helper.sys, "executable", str(fake_home / "bin" / "python3")),
+        ):
+            # Implicit default cache path picks up sibling current-venv
+            self.assertEqual(
+                helper._find_existing_ctx(default_xdg_venv, explicit_cache=False),
+                parent_current.resolve().parents[1].parent / "current-venv" / "bin" / "ctx",
+            )
+            # Explicit --cache-dir pointing at the exact default XDG venv path must ignore parent current-venv
+            self.assertIsNone(helper._find_existing_ctx(default_xdg_venv, explicit_cache=True))
+            rc, out, err = self.run_helper(
+                "ensure-ctx", "--cache-dir", str(default_xdg_venv), "--dry-run"
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("would install", out)
+        self.assertNotIn("current-venv", out)
 
 
 if __name__ == "__main__":
