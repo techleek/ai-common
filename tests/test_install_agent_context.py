@@ -2342,6 +2342,168 @@ class PostInitTests(HelperTestBase):
         self.assertEqual(curate_wf.read_text(encoding="utf-8"), cur_snap)
         self.assertEqual(val_wf.read_text(encoding="utf-8"), val_broken)
 
+    def test_post_init_bare_check_hooks_adds_fork_skip_guard_only_when_install_ctx_present(self):
+        self._seed_legacy_files(branch_in_repo="main")
+        (self.repo / ".gitignore").write_text(".context/.session/\n", encoding="utf-8")
+        sha1 = "1" * 40
+        rc1, _, err1 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            f"git+https://github.com/techleek/agent-context.git@{sha1}",
+            "--private-source-secret",
+            "AGENT_CONTEXT_TOKEN",
+        )
+        self.assertEqual(rc1, 0, err1)
+
+        val_wf = self.repo / ".github/workflows/context-validate.yml"
+        # Simulate an extra unguarded `ctx validate` step (or older private template) before bare `post-init --check-hooks`
+        with_extra_step = val_wf.read_text(encoding="utf-8") + (
+            "      - name: Extra validate check\n"
+            "        run: ctx validate --check-anchors\n"
+        )
+        before_guards = with_extra_step.count("steps.install-ctx.outputs.installed == 'true'")
+        val_wf.write_text(with_extra_step, encoding="utf-8")
+
+        rc2, _, err2 = self.run_helper(
+            "post-init", "--repo-root", str(self.repo), "--check-hooks"
+        )
+        self.assertEqual(rc2, 0, err2)
+        updated = val_wf.read_text(encoding="utf-8")
+        self.assertEqual(
+            updated.count("steps.install-ctx.outputs.installed == 'true'"),
+            before_guards + 1,
+        )
+        self.assertIn("run: ctx validate --check-anchors --check-hooks", updated)
+
+        # If a workflow matches private checkout only via AGENT_CONTEXT_REF without `id: install-ctx`,
+        # bare post-init must NOT inject a broken `steps.install-ctx` reference.
+        no_id_wf = with_extra_step.replace("        id: install-ctx\n", "")
+        no_id_guards = no_id_wf.count("steps.install-ctx.outputs.installed == 'true'")
+        val_wf.write_text(no_id_wf, encoding="utf-8")
+        rc3, _, err3 = self.run_helper("post-init", "--repo-root", str(self.repo))
+        self.assertEqual(rc3, 0, err3)
+        self.assertEqual(
+            val_wf.read_text(encoding="utf-8").count("steps.install-ctx.outputs.installed == 'true'"),
+            no_id_guards,
+        )
+
+    def test_post_init_without_secret_validates_subdir_before_pin_handles_errors_and_public_non_github(
+        self,
+    ):
+        self._seed_legacy_files(branch_in_repo="main")
+        (self.repo / ".gitignore").write_text(".context/.session/\n", encoding="utf-8")
+
+        # Public workflows keep supporting non-GitHub --install-source without --private-source-secret (F5 trade-off)
+        rc_pub, _, err_pub = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            "git+https://gitlab.com/acme/agent-context.git@main",
+        )
+        self.assertEqual(rc_pub, 0, err_pub)
+        val_wf = self.repo / ".github/workflows/context-validate.yml"
+        self.assertIn("https://gitlab.com/acme/agent-context.git@main", val_wf.read_text(encoding="utf-8"))
+
+        # Now convert to private checkout workflows
+        sha1 = "1" * 40
+        sha2 = "2" * 40
+        rc1, _, err1 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            f"git+https://github.com/customorg/agent-context.git@{sha1}",
+            "--private-source-secret",
+            "CUSTOM_PAT",
+        )
+        self.assertEqual(rc1, 0, err1)
+        curate_wf = self.repo / ".github/workflows/context-curate.yml"
+        cur_snap = curate_wf.read_text(encoding="utf-8")
+        val_snap = val_wf.read_text(encoding="utf-8")
+
+        # F3: bad subdirectory rejected with rc=2 BEFORE calling git ls-remote (_resolve_pinned_github_source)
+        with mock.patch.object(
+            helper,
+            "_resolve_pinned_github_source",
+            side_effect=AssertionError("must not run ls-remote before validating subdirectory"),
+        ):
+            rc_bad_sub, _, err_bad_sub = self.run_helper(
+                "post-init",
+                "--repo-root",
+                str(self.repo),
+                "--pin",
+                "--install-source",
+                "git+https://github.com/customorg/agent-context.git@main#subdirectory=bad;dir",
+            )
+        self.assertEqual(rc_bad_sub, 2)
+        self.assertIn("invalid subdirectory", err_bad_sub)
+
+        # F4: non-GitHub source and bad Git ref rejected cleanly with rc=2 on private workflows
+        for bad_src in (
+            "git+https://gitlab.com/acme/agent-context.git@main",
+            "git+https://github.com/customorg/agent-context.git@-badref",
+        ):
+            rc_bad, _, _ = self.run_helper(
+                "post-init", "--repo-root", str(self.repo), "--install-source", bad_src
+            )
+            self.assertEqual(rc_bad, 2)
+
+        # F4: omitted-secret --pin updates AGENT_CONTEXT_REF in both workflows
+        pinned_sub = f"git+https://github.com/customorg/agent-context.git@{sha2}#subdirectory=pkg"
+        with mock.patch.object(
+            helper, "_resolve_pinned_github_source", return_value=(pinned_sub, None, 0)
+        ):
+            rc_pin, _, err_pin = self.run_helper(
+                "post-init",
+                "--repo-root",
+                str(self.repo),
+                "--pin",
+                "--install-source",
+                "git+https://github.com/customorg/agent-context.git@main#subdirectory=pkg",
+            )
+        self.assertEqual(rc_pin, 0, err_pin)
+        for wf in (curate_wf, val_wf):
+            txt = wf.read_text(encoding="utf-8")
+            self.assertIn(f'AGENT_CONTEXT_REF: "{sha2}"', txt)
+            self.assertIn("pip install --quiet ./.agent-context-cli-src/pkg", txt)
+
+        # F4: atomic rc=1 failure on non-empty flow `env: { FOO: bar }` or partial checkout block
+        cur_snap2 = curate_wf.read_text(encoding="utf-8")
+        val_flow = val_wf.read_text(encoding="utf-8").replace(
+            f'env:\n  AGENT_CONTEXT_REF: "{sha2}"\n',
+            'env: { FOO: bar }\n',
+        )
+        # Re-add Checkout step marker without AGENT_CONTEXT_REF so it stays detected as private checkout
+        self.assertIn("Checkout agent-context CLI", val_flow)
+        val_wf.write_text(val_flow, encoding="utf-8")
+        rc_flow, _, err_flow = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            f"git+https://github.com/customorg/agent-context.git@{sha1}",
+        )
+        self.assertEqual(rc_flow, 1)
+        self.assertIn("could not update", err_flow)
+        self.assertEqual(curate_wf.read_text(encoding="utf-8"), cur_snap2)
+        self.assertEqual(val_wf.read_text(encoding="utf-8"), val_flow)
+
+        # Restoring workflow with partial/split block also fails atomically with rc=1
+        val_wf.write_text(val_snap.replace("- name: Checkout agent-context CLI", "- name: Other step"), encoding="utf-8")
+        rc_part, _, err_part = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            f"git+https://github.com/customorg/agent-context.git@{sha1}",
+        )
+        self.assertEqual(rc_part, 1)
+        self.assertEqual(curate_wf.read_text(encoding="utf-8"), cur_snap2)
+        del cur_snap
+
     def test_post_init_private_secret_rejects_partial_private_block_without_duplicating(self):
         self._seed_legacy_files(branch_in_repo="main")
         val_wf = self.repo / ".github/workflows/context-validate.yml"
@@ -4067,7 +4229,7 @@ class HookValidationAndCacheDiscoveryTests(HelperTestBase):
             mock.patch.object(helper.sys, "executable", str(fake_home / "bin" / "python3")),
         ):
             found = helper._find_existing_ctx()
-        self.assertEqual(found, ctx_cache / "current-venv" / "bin" / "ctx")
+        self.assertEqual(found, ctx_cache.resolve() / "current-venv" / "bin" / "ctx")
 
         # 2. Empty custom cache dir via CTX_CACHE_DIR or --cache-dir must ignore self.tmp/current-venv
         empty_cache = self.tmp / "empty_custom_cache"
@@ -4098,6 +4260,38 @@ class HookValidationAndCacheDiscoveryTests(HelperTestBase):
         self.assertEqual(rc2, 0, err2)
         self.assertIn("would install", out2)
         self.assertNotIn("current-venv", out2)
+
+    def test_ensure_ctx_explicit_cache_at_default_xdg_path_ignores_parent_current_venv(self):
+        fake_home = self.tmp / "xdg_home"
+        xdg_cache = fake_home / "xdg_cache"
+        parent_current = xdg_cache / "agent-context" / "current-venv" / "bin" / "ctx"
+        parent_current.parent.mkdir(parents=True)
+        parent_current.write_text("#!/bin/sh\necho 'agent-context 0.2.0'\n", encoding="utf-8")
+        parent_current.chmod(0o755)
+        default_xdg_venv = xdg_cache / "agent-context" / "venv"
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"PATH": "/nonexistent-bin", "XDG_CACHE_HOME": str(xdg_cache)},
+                clear=True,
+            ),
+            mock.patch.object(helper.Path, "home", return_value=fake_home),
+            mock.patch.object(helper.sys, "executable", str(fake_home / "bin" / "python3")),
+        ):
+            # Implicit default cache path picks up sibling current-venv
+            self.assertEqual(
+                helper._find_existing_ctx(default_xdg_venv, explicit_cache=False),
+                parent_current.resolve().parents[1].parent / "current-venv" / "bin" / "ctx",
+            )
+            # Explicit --cache-dir pointing at the exact default XDG venv path must ignore parent current-venv
+            self.assertIsNone(helper._find_existing_ctx(default_xdg_venv, explicit_cache=True))
+            rc, out, err = self.run_helper(
+                "ensure-ctx", "--cache-dir", str(default_xdg_venv), "--dry-run"
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("would install", out)
+        self.assertNotIn("current-venv", out)
 
 
 if __name__ == "__main__":

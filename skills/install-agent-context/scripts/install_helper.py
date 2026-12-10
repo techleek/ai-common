@@ -1557,6 +1557,54 @@ def _rewrite_install_step_with_secret(
     return new_text, count > 0
 
 
+def _parse_github_private_source(
+    install_source: str,
+    *,
+    error_prefix: str,
+) -> tuple[str, str, str, str | None]:
+    """Parse `install_source` as a GitHub VCS URL and validate ref and `#subdirectory`."""
+    parsed = _parse_github_source(install_source)
+    if parsed is None:
+        m = PRIVATE_GITHUB_SOURCE_RE.match(install_source)
+        if m:
+            return "", "", "", f"error: invalid GitHub repository path '{m.group('repo_path')}'."
+        return (
+            "",
+            "",
+            "",
+            f"error: {error_prefix} requires a `git+https://github.com/<owner>/<repo>[.git][@ref]` "
+            f"install source (got '{install_source}').",
+        )
+    _https_url, repo_path, raw_ref, raw_fragment = parsed
+    ref, subdir, parse_err = _parse_github_ref_and_subdir(raw_ref, raw_fragment)
+    if parse_err:
+        return "", "", "", parse_err
+    return repo_path, ref, subdir, None
+
+
+def _rewrite_private_workflow(
+    wf_text: str,
+    *,
+    repo_path: str,
+    ref: str,
+    subdir: str,
+    secret_name: str,
+    is_validate: bool,
+) -> tuple[str, bool, bool]:
+    wf_work = _ensure_readonly_validate_permissions(wf_text) if is_validate else wf_text
+    wf_work, has_env = _ensure_workflow_ref_env(wf_work, ref)
+    wf_new, matched = _rewrite_install_step_with_secret(
+        wf_work,
+        repo_path,
+        secret_name,
+        subdir=subdir,
+        is_validate=is_validate,
+    )
+    if matched and is_validate:
+        wf_new = _guard_validate_step_for_fork_skip(wf_new)
+    return wf_new, matched, has_env
+
+
 def _guard_validate_step_for_fork_skip(workflow_text: str) -> str:
     def _repl(match: re.Match[str]) -> str:
         step = match.group(0)
@@ -1924,7 +1972,6 @@ def cmd_post_init(args: argparse.Namespace) -> int:
         return 2
 
     secret_name = (args.private_source_secret or "").strip()
-    https_url = ""
     repo_path = ""
     src_ref = ""
     src_subdir = ""
@@ -1936,23 +1983,9 @@ def cmd_post_init(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        parsed = _parse_github_source(install_source)
-        if parsed is None:
-            m = PRIVATE_GITHUB_SOURCE_RE.match(install_source)
-            if m:
-                print(
-                    f"error: invalid GitHub repository path '{m.group('repo_path')}'.",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    f"error: --private-source-secret requires a `git+https://github.com/<owner>/<repo>[.git][@ref]` "
-                    f"install source (got '{install_source}').",
-                    file=sys.stderr,
-                )
-            return 2
-        https_url, repo_path, raw_ref, raw_fragment = parsed
-        src_ref, src_subdir, parse_err = _parse_github_ref_and_subdir(raw_ref, raw_fragment)
+        repo_path, src_ref, src_subdir, parse_err = _parse_github_private_source(
+            install_source, error_prefix="--private-source-secret"
+        )
         if parse_err:
             print(parse_err, file=sys.stderr)
             return 2
@@ -1998,6 +2031,25 @@ def cmd_post_init(args: argparse.Namespace) -> int:
                 return 1
             lock_paths[rel] = lock_path
 
+    wf_rels = (".github/workflows/context-curate.yml", ".github/workflows/context-validate.yml")
+    wf_texts: dict[str, str] = {
+        rel: checked[rel].read_text(encoding="utf-8")
+        for rel in wf_rels
+        if checked[rel].is_file()
+    }
+    private_wfs = [rel for rel, txt in wf_texts.items() if _is_private_checkout_workflow(txt)]
+
+    # Gate GitHub-only validation on --private-source-secret or existing private checkout
+    # workflows so public-workflow repos keep supporting non-GitHub/PyPI --install-source.
+    if not secret_name and private_wfs and explicit_source:
+        repo_path, src_ref, src_subdir, parse_err = _parse_github_private_source(
+            install_source,
+            error_prefix=f"Workflow {private_wfs[0]} uses private checkout; updating it",
+        )
+        if parse_err:
+            print(parse_err, file=sys.stderr)
+            return 2
+
     if getattr(args, "pin", False):
         pinned, pin_err, pin_rc = _resolve_pinned_github_source(
             install_source, token_env, explicit_token_env=token_env_explicit
@@ -2007,17 +2059,15 @@ def cmd_post_init(args: argparse.Namespace) -> int:
             return pin_rc
         install_source = pinned
         explicit_source = True
-        if secret_name:
-            re_parsed = _parse_github_source(install_source)
-            if re_parsed is None:
-                print(
-                    f"error: --private-source-secret requires a `git+https://github.com/<owner>/<repo>[.git][@ref]` "
-                    f"install source (got '{install_source}').",
-                    file=sys.stderr,
-                )
-                return 2
-            https_url, repo_path, raw_ref, raw_fragment = re_parsed
-            src_ref, src_subdir, parse_err = _parse_github_ref_and_subdir(raw_ref, raw_fragment)
+        if secret_name or private_wfs:
+            err_prefix = (
+                "--private-source-secret"
+                if secret_name
+                else f"Workflow {private_wfs[0]} uses private checkout; updating it"
+            )
+            repo_path, src_ref, src_subdir, parse_err = _parse_github_private_source(
+                install_source, error_prefix=err_prefix
+            )
             if parse_err:
                 print(parse_err, file=sys.stderr)
                 return 2
@@ -2038,12 +2088,8 @@ def cmd_post_init(args: argparse.Namespace) -> int:
         matched_workflows = 0
         unmatched_workflows: list[str] = []
         env_failed_workflows: list[str] = []
-        for rel in (".github/workflows/context-curate.yml", ".github/workflows/context-validate.yml"):
-            wf_path = checked[rel]
-            if not wf_path.is_file():
-                continue
+        for rel, wf_text in wf_texts.items():
             is_validate = rel == ".github/workflows/context-validate.yml"
-            wf_text = wf_path.read_text(encoding="utf-8")
             wf_repo_path, wf_ref, wf_subdir = repo_path, src_ref, src_subdir
             if not explicit_source:
                 extracted = _extract_workflow_install_source(wf_text)
@@ -2054,29 +2100,23 @@ def cmd_post_init(args: argparse.Namespace) -> int:
                     and not UNSAFE_SOURCE_RE.search(extracted)
                     and not _is_local_path_source(extracted)
                 ):
-                    wf_parsed = _parse_github_source(extracted)
-                    if wf_parsed is not None:
-                        cand_ref, cand_subdir, cand_err = _parse_github_ref_and_subdir(
-                            wf_parsed[2], wf_parsed[3]
-                        )
-                        if cand_err is None:
-                            wf_repo_path = wf_parsed[1]
-                            wf_ref, wf_subdir = cand_ref, cand_subdir
+                    cand_repo, cand_ref, cand_subdir, cand_err = _parse_github_private_source(
+                        extracted, error_prefix=rel
+                    )
+                    if cand_err is None:
+                        wf_repo_path, wf_ref, wf_subdir = cand_repo, cand_ref, cand_subdir
 
-            wf_work = _ensure_readonly_validate_permissions(wf_text) if is_validate else wf_text
-            wf_work, has_env = _ensure_workflow_ref_env(wf_work, wf_ref)
-            wf_new, matched = _rewrite_install_step_with_secret(
-                wf_work,
-                wf_repo_path,
-                secret_name,
+            wf_new, matched, has_env = _rewrite_private_workflow(
+                wf_text,
+                repo_path=wf_repo_path,
+                ref=wf_ref,
                 subdir=wf_subdir,
+                secret_name=secret_name,
                 is_validate=is_validate,
             )
             if not matched:
                 unmatched_workflows.append(rel)
             else:
-                if is_validate:
-                    wf_new = _guard_validate_step_for_fork_skip(wf_new)
                 matched_workflows += 1
                 if not has_env:
                     env_failed_workflows.append(rel)
@@ -2102,32 +2142,17 @@ def cmd_post_init(args: argparse.Namespace) -> int:
                 )
             return 1
     else:
-        for rel in (".github/workflows/context-curate.yml", ".github/workflows/context-validate.yml"):
-            wf_path = checked[rel]
-            if not wf_path.is_file():
-                continue
+        for rel in private_wfs:
+            wf_text = wf_texts[rel]
             is_validate = rel == ".github/workflows/context-validate.yml"
-            wf_text = wf_path.read_text(encoding="utf-8")
-            if not _is_private_checkout_workflow(wf_text):
-                continue
             if not explicit_source:
-                wf_updates[rel] = (
-                    _ensure_readonly_validate_permissions(wf_text) if is_validate else wf_text
-                )
+                wf_work = _ensure_readonly_validate_permissions(wf_text) if is_validate else wf_text
+                if is_validate and re.search(
+                    r"^[ \t]+id:[ \t]*install-ctx\b", wf_work, flags=re.MULTILINE
+                ):
+                    wf_work = _guard_validate_step_for_fork_skip(wf_work)
+                wf_updates[rel] = wf_work
                 continue
-            re_parsed = _parse_github_source(install_source)
-            if re_parsed is None:
-                print(
-                    f"error: Workflow {rel} uses private checkout; updating it requires a "
-                    f"`git+https://github.com/<owner>/<repo>[.git][@ref]` install source (got '{install_source}').",
-                    file=sys.stderr,
-                )
-                return 2
-            _wf_https, wf_repo_path, raw_ref, raw_frag = re_parsed
-            wf_ref, wf_subdir, parse_err = _parse_github_ref_and_subdir(raw_ref, raw_frag)
-            if parse_err:
-                print(parse_err, file=sys.stderr)
-                return 2
             detected_secret = _extract_private_workflow_secret(wf_text)
             if not detected_secret:
                 print(
@@ -2136,13 +2161,12 @@ def cmd_post_init(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            wf_work = _ensure_readonly_validate_permissions(wf_text) if is_validate else wf_text
-            wf_work, has_env = _ensure_workflow_ref_env(wf_work, wf_ref)
-            wf_new, matched = _rewrite_install_step_with_secret(
-                wf_work,
-                wf_repo_path,
-                detected_secret,
-                subdir=wf_subdir,
+            wf_new, matched, has_env = _rewrite_private_workflow(
+                wf_text,
+                repo_path=repo_path,
+                ref=src_ref,
+                subdir=src_subdir,
+                secret_name=detected_secret,
                 is_validate=is_validate,
             )
             if not matched or not has_env:
@@ -2152,8 +2176,6 @@ def cmd_post_init(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            if is_validate:
-                wf_new = _guard_validate_step_for_fork_skip(wf_new)
             wf_updates[rel] = wf_new
 
     modified: list[str] = []
@@ -2186,7 +2208,7 @@ def cmd_post_init(args: argparse.Namespace) -> int:
 
     curate_rel = ".github/workflows/context-curate.yml"
     if curate_wf.is_file():
-        wf_orig = curate_wf.read_text(encoding="utf-8")
+        wf_orig = wf_texts[curate_rel]
         if curate_rel in wf_updates:
             wf_new = wf_updates[curate_rel]
         else:
@@ -2223,7 +2245,7 @@ def cmd_post_init(args: argparse.Namespace) -> int:
 
     validate_rel = ".github/workflows/context-validate.yml"
     if validate_wf.is_file():
-        wf_orig = validate_wf.read_text(encoding="utf-8")
+        wf_orig = wf_texts[validate_rel]
         if validate_rel in wf_updates:
             wf_new = wf_updates[validate_rel]
         else:
@@ -2267,6 +2289,8 @@ def cmd_post_init(args: argparse.Namespace) -> int:
                 f"CTX_INSTALL_SOURCE:-{install_source}",
             )
         if secret_name:
+            # Why: Omit ':' in `${CTX_TOKEN_ENV-SECRET}` so an explicit empty
+            # `CTX_TOKEN_ENV=""` opt-out stays empty while legacy `:-` defaults normalize.
             wrapper_new = re.sub(
                 r"\$\{CTX_TOKEN_ENV:?-[^}]*\}",
                 lambda _: f"${{CTX_TOKEN_ENV-{secret_name}}}",
