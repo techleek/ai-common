@@ -7,7 +7,7 @@ a `git pull` updates every tool at once.
 
     ~/.agents/ai-common/                         git checkout (AI_COMMON_HOME)
     ~/.agents/skills/<name>  -> ../ai-common/skills/<name>     hub (open Agent Skills path:
-                                                               Codex, Cursor, others)
+                                                               Codex, Cursor, OpenCode, others)
     ~/.claude/skills/<name>  -> ../../.agents/skills/<name>    Claude Code
     ~/.gemini/skills/<name>  -> ../../.agents/skills/<name>    Gemini CLI
     ~/.gemini/config/skills/<name>, ~/.gemini/antigravity-cli/skills/<name>   Antigravity
@@ -22,7 +22,7 @@ Commands:
     add -s NAME ...  /  remove -s NAME ...           change the selection
     update [--quiet] [--max-age SECONDS]             git pull + relink (offline-safe)
     status                                           show skills, targets, link health
-    autoupdate on|off                                Claude SessionStart hook + cron
+    autoupdate on|off                                Claude hook + OpenCode plugin + cron
     uninstall                                        remove all managed links and hooks
 
 Zero runtime dependencies (Python 3.11+ stdlib).
@@ -31,6 +31,7 @@ Zero runtime dependencies (Python 3.11+ stdlib).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -38,8 +39,14 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 # --------------------------------------------------------------------------- #
 # Paths & defaults
@@ -61,6 +68,10 @@ def hub_dir() -> Path:
 
 def state_path() -> Path:
     return agents_dir() / "ai-common.json"
+
+
+def lock_path() -> Path:
+    return agents_dir() / "ai-common.lock"
 
 
 def checkout() -> Path:
@@ -96,6 +107,7 @@ DEFAULT_TARGETS = ("claude", "gemini", "antigravity", "antigravity-cli")
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 HOOK_MARK = "ai-skills update"
+OPENCODE_PLUGIN_MARK = "// Managed by ai-skills (ai-skills update)"
 CRON_MARK = "# ai-skills autoupdate"
 
 
@@ -121,12 +133,35 @@ def load_state() -> dict:
     return {"skills": [], "targets": None, "last_update": 0}
 
 
+def atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+@contextlib.contextmanager
+def state_lock():
+    lp = lock_path()
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    with lp.open("a+", encoding="utf-8") as f:
+        if fcntl is not None:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
 def save_state(state: dict) -> None:
-    p = state_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(p)
+    atomic_write(state_path(), json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
 def active_targets(state: dict) -> dict[str, Path]:
@@ -314,7 +349,7 @@ def pull(quiet: bool) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# Auto-update: Claude Code SessionStart hook + cron
+# Auto-update: Claude Code SessionStart hook + OpenCode plugin + cron
 # --------------------------------------------------------------------------- #
 def self_cmd() -> str:
     return shlex.quote(str(checkout() / "bin" / "ai-skills"))
@@ -350,6 +385,104 @@ def set_claude_hook(enable: bool) -> None:
     log(f"{'enabled' if enable else 'disabled':9} Claude Code SessionStart hook in {p}")
 
 
+def opencode_config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "")
+    base = Path(xdg) if xdg and os.path.isabs(xdg) else home() / ".config"
+    return base / "opencode"
+
+
+def opencode_plugin() -> Path:
+    return opencode_config_dir() / "plugins" / "ai-skills-autoupdate.js"
+
+
+def opencode_installed() -> bool:
+    return opencode_config_dir().is_dir() or (home() / ".opencode").is_dir()
+
+
+def _is_owned_opencode_plugin(p: Path) -> bool:
+    if p.is_symlink() or not p.is_file():
+        return False
+    try:
+        return OPENCODE_PLUGIN_MARK in p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+
+def opencode_plugin_source() -> str:
+    bin_path = json.dumps(str(checkout() / "bin" / "ai-skills"))
+    return f"""{OPENCODE_PLUGIN_MARK}. Do not edit manually.
+import {{ Plugin }} from "@opencode/plugin"
+import {{ spawn }} from "node:child_process"
+
+const BIN = {bin_path}
+let running = false
+
+function runUpdate() {{
+  if (running) return
+  running = true
+  try {{
+    const child = spawn(BIN, ["update", "--quiet", "--max-age", "3600"], {{
+      stdio: "ignore",
+      detached: true,
+    }})
+    child.on("error", () => {{ running = false }})
+    child.on("exit", () => {{ running = false }})
+    child.unref()
+  }} catch {{
+    running = false
+  }}
+}}
+
+export default Plugin.define({{
+  id: "ai-skills-autoupdate",
+  setup(ctx) {{
+    const controller = new AbortController()
+    runUpdate()
+    void (async () => {{
+      try {{
+        for await (const event of ctx.event.subscribe({{
+          types: ["session.created"],
+          signal: controller.signal,
+        }})) {{
+          if (event?.type !== "session.created") continue
+          runUpdate()
+        }}
+      }} catch (err) {{
+        if (!controller.signal.aborted) {{
+          console.error("[ai-skills-autoupdate] event subscription error:", err)
+        }}
+      }}
+    }})()
+
+    return () => controller.abort()
+  }},
+}})
+"""
+
+
+def set_opencode_plugin(enable: bool) -> None:
+    p = opencode_plugin()
+    installed = opencode_installed()
+    if not installed and (enable or (not p.exists() and not p.is_symlink())):
+        log(f"skip      OpenCode plugin ({opencode_config_dir()} or ~/.opencode not found)")
+        return
+    for ancestor in (opencode_config_dir(), p.parent):
+        if (ancestor.exists() or ancestor.is_symlink()) and not ancestor.is_dir():
+            warn(f"{ancestor} is not a directory; leaving OpenCode plugin alone")
+            return
+    with state_lock():
+        exists = p.exists() or p.is_symlink()
+        if exists and not _is_owned_opencode_plugin(p):
+            warn(f"{p} is not managed by ai-skills; leaving it alone")
+            return
+        if enable:
+            atomic_write(p, opencode_plugin_source())
+            log(f"enabled   OpenCode auto-update plugin in {p}")
+            return
+        p.unlink(missing_ok=True)
+        log(f"disabled  OpenCode auto-update plugin in {p}")
+
+
 def set_cron(enable: bool) -> None:
     if not shutil.which("crontab"):
         log("skip      cron (crontab not available)")
@@ -366,52 +499,62 @@ def set_cron(enable: bool) -> None:
 # Commands
 # --------------------------------------------------------------------------- #
 def cmd_install(args, state) -> int:
-    if args.all:
-        state["skills"] = "*"
-    elif args.skills:
+    with state_lock():
+        state = load_state()
+        if args.all:
+            state["skills"] = "*"
+        elif args.skills:
+            unknown = [s for s in args.skills if s not in available()]
+            if unknown:
+                print(f"error: unknown skill(s): {', '.join(unknown)}", file=sys.stderr)
+                return 2
+            state["skills"] = sorted(set(args.skills))
+        elif not state.get("skills"):
+            state["skills"] = "*"
+        if args.target:
+            state["targets"] = args.target
+        save_state(state)
+        rc = reconcile(state)
+        log(f"ok: {len(selected(state))} skill(s) linked; targets: hub, "
+            + ", ".join(active_targets(state)))
+        return rc
+
+
+def cmd_add(args, state) -> int:
+    with state_lock():
+        state = load_state()
+        if state.get("skills") == "*":
+            log("all skills are already selected")
+            return reconcile(state)
         unknown = [s for s in args.skills if s not in available()]
         if unknown:
             print(f"error: unknown skill(s): {', '.join(unknown)}", file=sys.stderr)
             return 2
-        state["skills"] = sorted(set(args.skills))
-    elif not state.get("skills"):
-        state["skills"] = "*"
-    if args.target:
-        state["targets"] = args.target
-    save_state(state)
-    rc = reconcile(state)
-    log(f"ok: {len(selected(state))} skill(s) linked; targets: hub, "
-        + ", ".join(active_targets(state)))
-    return rc
-
-
-def cmd_add(args, state) -> int:
-    if state.get("skills") == "*":
-        log("all skills are already selected")
+        state["skills"] = sorted(set(state.get("skills", [])) | set(args.skills))
+        save_state(state)
         return reconcile(state)
-    unknown = [s for s in args.skills if s not in available()]
-    if unknown:
-        print(f"error: unknown skill(s): {', '.join(unknown)}", file=sys.stderr)
-        return 2
-    state["skills"] = sorted(set(state.get("skills", [])) | set(args.skills))
-    save_state(state)
-    return reconcile(state)
 
 
 def cmd_remove(args, state) -> int:
-    cur = list(available()) if state.get("skills") == "*" else state.get("skills", [])
-    state["skills"] = sorted(set(cur) - set(args.skills))
-    save_state(state)
-    return reconcile(state)
+    with state_lock():
+        state = load_state()
+        cur = list(available()) if state.get("skills") == "*" else state.get("skills", [])
+        state["skills"] = sorted(set(cur) - set(args.skills))
+        save_state(state)
+        return reconcile(state)
 
 
 def cmd_update(args, state) -> int:
     if args.max_age and time.time() - state.get("last_update", 0) < args.max_age:
         return 0
-    pull(args.quiet)
-    state["last_update"] = int(time.time())
-    save_state(state)
-    return reconcile(state, quiet=args.quiet)
+    with state_lock():
+        state = load_state()
+        if args.max_age and time.time() - state.get("last_update", 0) < args.max_age:
+            return 0
+        pull(args.quiet)
+        state["last_update"] = int(time.time())
+        save_state(state)
+        return reconcile(state, quiet=args.quiet)
 
 
 def cmd_status(args, state) -> int:
@@ -442,17 +585,21 @@ def cmd_status(args, state) -> int:
 def cmd_autoupdate(args, state) -> int:
     on = args.mode == "on"
     set_claude_hook(on)
+    set_opencode_plugin(on)
     set_cron(on)
     return 0
 
 
 def cmd_uninstall(args, state) -> int:
-    state["skills"] = []
-    reconcile(state)
+    with state_lock():
+        state = load_state()
+        state["skills"] = []
+        reconcile(state)
+        if state_path().exists():
+            state_path().unlink()
     set_claude_hook(False)
+    set_opencode_plugin(False)
     set_cron(False)
-    if state_path().exists():
-        state_path().unlink()
     log("ai-skills links and hooks removed (checkout left in place)")
     return 0
 

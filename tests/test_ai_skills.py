@@ -3,11 +3,14 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("ai_skills", ROOT / "scripts" / "ai_skills.py")
@@ -37,8 +40,9 @@ class Base(unittest.TestCase):
         make_skill(self.src, "alpha")
         make_skill(self.src, "beta")
         self.env = {"AI_SKILLS_HOME_DIR": str(self.home), "AI_COMMON_HOME": str(self.src)}
-        old = {k: os.environ.get(k) for k in self.env}
+        old = {k: os.environ.get(k) for k in (*self.env, "XDG_CONFIG_HOME")}
         os.environ.update(self.env)
+        os.environ.pop("XDG_CONFIG_HOME", None)
         self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
                                  for k, v in old.items()])
 
@@ -167,6 +171,116 @@ class HookTests(Base):
         ai.set_claude_hook(False)
         self.assertEqual(json.loads(settings.read_text()), existing)
 
+    def test_opencode_plugin_skips_when_not_installed(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            ai.set_opencode_plugin(True)
+        self.assertIn("skip", out.getvalue())
+        self.assertFalse((self.home / ".config/opencode").exists())
+
+    def test_opencode_plugin_writes_and_removes_cleanly(self):
+        (self.home / ".config/opencode").mkdir(parents=True)
+        plugin = self.home / ".config/opencode/plugins/ai-skills-autoupdate.js"
+        ai.set_opencode_plugin(True)
+        ai.set_opencode_plugin(True)  # idempotent
+        self.assertTrue(plugin.is_file())
+        text = plugin.read_text(encoding="utf-8")
+        self.assertIn(ai.OPENCODE_PLUGIN_MARK, text)
+        self.assertIn(str(self.src / "bin" / "ai-skills"), text)
+        self.assertIn('event?.type !== "session.created"', text)
+        self.assertIn("!controller.signal.aborted", text)
+        self.assertLess(text.index("let running = false"), text.index("export default Plugin.define"))
+        ai.set_opencode_plugin(False)
+        self.assertFalse(plugin.exists())
+
+    def test_opencode_plugin_detected_via_dot_opencode_dir(self):
+        (self.home / ".opencode").mkdir(parents=True)
+        plugin = self.home / ".config/opencode/plugins/ai-skills-autoupdate.js"
+        ai.set_opencode_plugin(True)
+        self.assertTrue(plugin.is_file())
+        ai.set_opencode_plugin(False)
+        self.assertFalse(plugin.exists())
+
+    def test_opencode_plugin_respects_xdg_config_home(self):
+        xdg = self.tmp / "xdg-cfg"
+        (xdg / "opencode").mkdir(parents=True)
+        os.environ["XDG_CONFIG_HOME"] = str(xdg)
+        plugin = xdg / "opencode/plugins/ai-skills-autoupdate.js"
+        ai.set_opencode_plugin(True)
+        self.assertTrue(plugin.is_file())
+        self.assertFalse((self.home / ".config/opencode").exists())
+        ai.set_opencode_plugin(False)
+        self.assertFalse(plugin.exists())
+        # relative XDG_CONFIG_HOME is ignored per XDG spec
+        os.environ["XDG_CONFIG_HOME"] = "relative/cfg"
+        (self.home / ".config/opencode").mkdir(parents=True)
+        ai.set_opencode_plugin(True)
+        self.assertTrue((self.home / ".config/opencode/plugins/ai-skills-autoupdate.js").is_file())
+
+    def test_opencode_plugin_escapes_special_chars_in_path(self):
+        (self.home / ".config/opencode").mkdir(parents=True)
+        tricky = self.tmp / 'dir with "quotes" \\ and spaces'
+        tricky.mkdir()
+        os.environ["AI_COMMON_HOME"] = str(tricky)
+        ai.set_opencode_plugin(True)
+        text = (self.home / ".config/opencode/plugins/ai-skills-autoupdate.js").read_text(encoding="utf-8")
+        m = re.search(r"^const BIN = (.+)$", text, re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(json.loads(m.group(1)), str(tricky / "bin" / "ai-skills"))
+
+    def test_opencode_plugin_leaves_foreign_entries_untouched(self):
+        plugins_dir = self.home / ".config/opencode/plugins"
+        plugins_dir.mkdir(parents=True)
+        plugin = plugins_dir / "ai-skills-autoupdate.js"
+        cases = [
+            ("foreign file", lambda: plugin.write_text("// user custom plugin\n", encoding="utf-8"),
+             lambda: self.assertEqual(plugin.read_text(encoding="utf-8"), "// user custom plugin\n")),
+            ("valid symlink", lambda: plugin.symlink_to(self.tmp),
+             lambda: self.assertTrue(plugin.is_symlink())),
+            ("dangling symlink", lambda: plugin.symlink_to(self.tmp / "missing-target"),
+             lambda: self.assertTrue(plugin.is_symlink() and not plugin.exists())),
+            ("directory", lambda: plugin.mkdir(),
+             lambda: self.assertTrue(plugin.is_dir() and not plugin.is_symlink())),
+        ]
+        for label, create, verify in cases:
+            with self.subTest(label=label):
+                create()
+                for enable in (True, False):
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        ai.set_opencode_plugin(enable)
+                    self.assertIn("leaving it alone", err.getvalue())
+                    verify()
+                shutil.rmtree(plugin) if plugin.is_dir() and not plugin.is_symlink() else plugin.unlink()
+
+    def test_opencode_plugin_non_dir_parent_warns_cleanly(self):
+        (self.home / ".config/opencode").mkdir(parents=True)
+        plugins_path = self.home / ".config/opencode/plugins"
+        plugins_path.write_text("not a dir\n", encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ai.set_opencode_plugin(True)
+        self.assertIn("is not a directory", err.getvalue())
+        self.assertTrue(plugins_path.is_file())
+
+    def test_autoupdate_and_uninstall_manage_opencode_plugin(self):
+        (self.home / ".config/opencode").mkdir(parents=True)
+        plugin = self.home / ".config/opencode/plugins/ai-skills-autoupdate.js"
+        with mock.patch.object(ai, "set_cron") as mock_cron:
+            rc, _ = self.run_cli("autoupdate", "on")
+            self.assertEqual(rc, 0)
+            self.assertTrue(plugin.is_file())
+            rc, _ = self.run_cli("autoupdate", "off")
+            self.assertEqual(rc, 0)
+            self.assertFalse(plugin.exists())
+            rc, _ = self.run_cli("autoupdate", "on")
+            self.assertEqual(rc, 0)
+            self.assertTrue(plugin.is_file())
+            rc, _ = self.run_cli("uninstall")
+            self.assertEqual(rc, 0)
+            self.assertFalse(plugin.exists())
+            self.assertEqual(mock_cron.call_count, 4)
+
 
 class UpdateTests(Base):
     def setUp(self):
@@ -205,6 +319,47 @@ class UpdateTests(Base):
         rc, out = self.run_cli("update")
         self.assertIn("git pull failed", out)
         self.assertTrue((self.claude("alpha") / "SKILL.md").is_file())
+
+    def test_concurrent_save_state_does_not_collide(self):
+        errors = []
+        barrier = threading.Barrier(6)
+
+        def worker(i):
+            try:
+                barrier.wait(timeout=5)
+                ai.save_state({"skills": ["alpha"], "targets": None, "last_update": i})
+            except BaseException as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(ai.load_state()["skills"], ["alpha"])
+
+    def test_update_serializes_with_concurrent_add_and_max_age(self):
+        self.run_cli("install", "-s", "alpha")
+        make_skill(self.origin, "gamma")
+        git(self.origin, "add", "-A")
+        git(self.origin, "commit", "-qm", "gamma")
+        env = dict(os.environ, AI_SKILLS_HOME_DIR=str(self.home), AI_COMMON_HOME=str(self.clone))
+        env.pop("XDG_CONFIG_HOME", None)
+        bin_path = str(ROOT / "bin" / "ai-skills")
+        procs = [
+            subprocess.Popen([bin_path, "update", "--max-age", "3600"],
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for _ in range(4)
+        ]
+        add_proc = subprocess.Popen([bin_path, "add", "-s", "beta"],
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for p in [*procs, add_proc]:
+            out, err = p.communicate(timeout=30)
+            self.assertEqual(p.returncode, 0, out + err)
+            self.assertNotIn("git pull failed", err)
+        self.assertEqual(ai.load_state()["skills"], ["alpha", "beta"])
+        self.assertTrue((self.claude("beta") / "SKILL.md").is_file())
 
 
 class BootstrapTests(Base):

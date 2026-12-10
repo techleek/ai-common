@@ -8,7 +8,7 @@ date automatically. Nothing gets copied into project repos.
 ```
 ~/.agents/ai-common/                       one git checkout (the source of truth)
 ~/.agents/skills/<name>  -> ../ai-common/skills/<name>    hub: the open Agent Skills path
-                                                          (Codex, Cursor and others read it)
+                                                          (Codex, Cursor, OpenCode and others read it)
 ~/.claude/skills/<name>  -> ../../.agents/skills/<name>   Claude Code
 ~/.gemini/skills/<name>  -> ../../.agents/skills/<name>   Gemini CLI (if ~/.gemini/settings.json exists)
 ~/.gemini/config/skills/<name>          -> hub             Antigravity IDE (if ~/.gemini/config exists)
@@ -28,7 +28,7 @@ date automatically. Nothing gets copied into project repos.
   everywhere on the next update. Skills removed from ai-common are unlinked.
 - Each tool target is linked only if that tool's folder already exists. Run
   `ai-skills install --all` again after installing a new tool, or force one with `--target`.
-- Codex and Cursor already read `~/.agents/skills`, so they aren't linked by default.
+- Codex, Cursor, and OpenCode already read `~/.agents/skills`, so they aren't linked by default.
   Linking them as well would make each skill appear twice. Use `--target codex` /
   `--target cursor` only if your version doesn't read the hub.
 
@@ -45,6 +45,8 @@ sh ~/.agents/ai-common/install.sh            # all skills + auto-update
 - **Claude Code SessionStart hook** (`~/.claude/settings.json`): runs `ai-skills update`
   in the background, at most once an hour. It never slows down or blocks a session, and
   if you're offline it keeps the current skills.
+- **OpenCode global plugin** (`~/.config/opencode/plugins/ai-skills-autoupdate.js`):
+  runs `ai-skills update` in the background on startup and new sessions, at most once an hour.
 - **Hourly cron job** (where `crontab` exists) for the other tools.
 
 ```bash
@@ -54,7 +56,7 @@ ai-skills add -s NAME / remove -s NAME
 ai-skills install --all --target claude --target gemini
 ai-skills update                  # pull now
 ai-skills autoupdate on|off
-ai-skills uninstall               # remove all links, hook and cron entry
+ai-skills uninstall               # remove all links, hooks, plugin and cron entry
 ```
 
 ## Cloud instances (Claude Code on the web)
