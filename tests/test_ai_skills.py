@@ -171,6 +171,35 @@ class HookTests(Base):
         ai.set_claude_hook(False)
         self.assertEqual(json.loads(settings.read_text()), existing)
 
+    def test_claude_hook_preserves_symlink_and_guards_corrupt_or_dangling(self):
+        target = self.tmp / "dotfiles-settings.json"
+        target.write_text('{"model": "y"}\n', encoding="utf-8")
+        settings = self.home / ".claude/settings.json"
+        settings.symlink_to(target)
+        ai.set_claude_hook(True)
+        self.assertTrue(settings.is_symlink())
+        self.assertIn("SessionStart", json.loads(target.read_text(encoding="utf-8")).get("hooks", {}))
+        settings.unlink()
+        settings.symlink_to(self.tmp / "missing-settings.json")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ai.set_claude_hook(True)
+        self.assertIn("leaving it alone", err.getvalue())
+        self.assertTrue(settings.is_symlink())
+
+    def test_status_reports_autoupdate_state(self):
+        (self.home / ".config/opencode").mkdir(parents=True)
+        with mock.patch.object(ai.shutil, "which", return_value=None):
+            ai.set_claude_hook(True)
+            ai.set_opencode_plugin(True)
+            rc, out = self.run_cli("status")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("autoupdate: claude=on, opencode=on, cron=n/a", out)
+            ai.set_opencode_plugin(False)
+            rc, out = self.run_cli("status")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("autoupdate: claude=on, opencode=off, cron=n/a", out)
+
     def test_opencode_plugin_skips_when_not_installed(self):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

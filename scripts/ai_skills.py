@@ -369,20 +369,32 @@ def set_claude_hook(enable: bool) -> None:
     if not p.parent.is_dir():
         log("skip      Claude hook (~/.claude not found)")
         return
-    data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
-    groups = data.setdefault("hooks", {}).setdefault("SessionStart", [])
-    # drop any previous ai-skills hook
-    for g in groups:
-        g["hooks"] = [h for h in g.get("hooks", []) if HOOK_MARK not in h.get("command", "")]
-    groups[:] = [g for g in groups if g.get("hooks")]
-    if enable:
-        groups.append({"hooks": [{"type": "command", "command": hook_command()}]})
-    if not groups:
-        data["hooks"].pop("SessionStart")
-    if not data["hooks"]:
-        data.pop("hooks")
-    p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    log(f"{'enabled' if enable else 'disabled':9} Claude Code SessionStart hook in {p}")
+    with state_lock():
+        if p.is_symlink() and not p.exists():
+            warn(f"{p} is a dangling symlink; leaving it alone")
+            return
+        target = p.resolve() if p.is_symlink() else p
+        if target.exists() and not target.is_file():
+            warn(f"{p} is not a file; leaving it alone")
+            return
+        try:
+            data = json.loads(target.read_text(encoding="utf-8")) if target.is_file() else {}
+        except json.JSONDecodeError:
+            warn(f"{p} is not valid JSON; leaving it alone")
+            return
+        groups = data.setdefault("hooks", {}).setdefault("SessionStart", [])
+        # drop any previous ai-skills hook
+        for g in groups:
+            g["hooks"] = [h for h in g.get("hooks", []) if HOOK_MARK not in h.get("command", "")]
+        groups[:] = [g for g in groups if g.get("hooks")]
+        if enable:
+            groups.append({"hooks": [{"type": "command", "command": hook_command()}]})
+        if not groups:
+            data["hooks"].pop("SessionStart")
+        if not data["hooks"]:
+            data.pop("hooks")
+        atomic_write(target, json.dumps(data, indent=2) + "\n")
+        log(f"{'enabled' if enable else 'disabled':9} Claude Code SessionStart hook in {p}")
 
 
 def opencode_config_dir() -> Path:
@@ -557,6 +569,44 @@ def cmd_update(args, state) -> int:
         return reconcile(state, quiet=args.quiet)
 
 
+def autoupdate_status() -> dict[str, str]:
+    # Claude Code
+    cp = claude_settings()
+    if not cp.parent.is_dir():
+        claude_st = "n/a"
+    elif cp.is_file():
+        try:
+            data = json.loads(cp.read_text(encoding="utf-8"))
+            groups = data.get("hooks", {}).get("SessionStart", [])
+            has_hook = any(HOOK_MARK in h.get("command", "")
+                           for g in groups for h in g.get("hooks", []))
+            claude_st = "on" if has_hook else "off"
+        except json.JSONDecodeError:
+            claude_st = "invalid"
+    else:
+        claude_st = "off"
+
+    # OpenCode
+    op = opencode_plugin()
+    if not opencode_installed() and not (op.exists() or op.is_symlink()):
+        opencode_st = "n/a"
+    elif _is_owned_opencode_plugin(op):
+        opencode_st = "on"
+    elif op.exists() or op.is_symlink():
+        opencode_st = "foreign"
+    else:
+        opencode_st = "off"
+
+    # Cron
+    if not shutil.which("crontab"):
+        cron_st = "n/a"
+    else:
+        cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+        cron_st = "on" if cur.returncode == 0 and any(CRON_MARK in l for l in cur.stdout.splitlines()) else "off"
+
+    return {"claude": claude_st, "opencode": opencode_st, "cron": cron_st}
+
+
 def cmd_status(args, state) -> int:
     avail = available()
     sel = set(selected(state))
@@ -567,6 +617,7 @@ def cmd_status(args, state) -> int:
     print(f"selection: {'all' if state.get('skills') == '*' else ', '.join(state.get('skills', [])) or '(none)'}")
     targets = {"hub": hub_dir(), **active_targets(state)}
     print("targets  : " + ", ".join(f"{k}={v}" for k, v in targets.items()))
+    print("autoupdate: " + ", ".join(f"{k}={v}" for k, v in autoupdate_status().items()))
     bad = 0
     for name, path in avail.items():
         errs = validate_skill(path)
