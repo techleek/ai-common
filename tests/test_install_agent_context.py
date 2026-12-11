@@ -2751,7 +2751,10 @@ class PostInitTests(HelperTestBase):
                 {
                     "agent-context": {
                         "SessionStart": [
-                            {"type": "command", "command": "if then .context/hooks/ctx-hook.sh"}
+                            {
+                                "type": "command",
+                                "command": 'if then "$(git rev-parse --show-toplevel)/.context/hooks/ctx-hook.sh"',
+                            }
                         ]
                     }
                 }
@@ -2764,6 +2767,94 @@ class PostInitTests(HelperTestBase):
         self.assertNotEqual(res_bad_cmd.returncode, 0)
         self.assertIn("sh -n failed", res_bad_cmd.stderr)
         (self.repo / ".agents/hooks.json").write_text(valid_hooks_json, encoding="utf-8")
+
+        # v6 F1: Custom [sync] paths in .context/config.toml are honored
+        orig_cfg = (self.repo / ".context/config.toml").read_text(encoding="utf-8")
+        (self.repo / ".context/config.toml").write_text(
+            orig_cfg + '\n[sync]\nclaude_file = "docs/CLAUDE_CUSTOM.md"\n',
+            encoding="utf-8",
+        )
+        (self.repo / "docs").mkdir(parents=True, exist_ok=True)
+        (self.repo / "docs/CLAUDE_CUSTOM.md").symlink_to("/etc/passwd")
+        res_custom_bad = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(res_custom_bad.returncode, 0)
+        self.assertIn("docs/CLAUDE_CUSTOM.md: resolves outside repo root", res_custom_bad.stderr)
+        (self.repo / "docs/CLAUDE_CUSTOM.md").unlink()
+        (self.repo / "docs/CLAUDE_CUSTOM.md").symlink_to("../AGENTS.md")
+        res_custom_ok = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertEqual(res_custom_ok.returncode, 0, res_custom_ok.stderr)
+        _shutil.rmtree(self.repo / "docs")
+        (self.repo / ".context/config.toml").write_text(orig_cfg, encoding="utf-8")
+
+        # v6 F1: Nested `hooks` group inside .agents/hooks.json SessionStart fails
+        (self.repo / ".agents/hooks.json").write_text(
+            json.dumps(
+                {
+                    "agent-context": {
+                        "SessionStart": [
+                            {
+                                "hooks": [
+                                    {
+                                        "type": "command",
+                                        "command": '"$(git rev-parse --show-toplevel)/.context/hooks/ctx-hook.sh"',
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_nested_ag = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(res_nested_ag.returncode, 0)
+        self.assertIn("must use flat command schema", res_nested_ag.stderr)
+
+        # v6 F1: Bare relative hook command fails
+        (self.repo / ".agents/hooks.json").write_text(
+            json.dumps(
+                {
+                    "agent-context": {
+                        "SessionStart": [
+                            {"type": "command", "command": ".context/hooks/ctx-hook.sh"}
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_rel_cmd = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(res_rel_cmd.returncode, 0)
+        self.assertIn("bare relative path", res_rel_cmd.stderr)
+        (self.repo / ".agents/hooks.json").write_text(valid_hooks_json, encoding="utf-8")
+
+        # v6 F1: .cursor/hooks.json missing integer `version` fails
+        (self.repo / ".cursor/hooks.json").write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "sessionStart": [
+                            {"command": '"$(git rev-parse --show-toplevel)/.context/hooks/ctx-hook.sh"'}
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_cur_ver = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(res_cur_ver.returncode, 0)
+        self.assertIn("integer version field is required", res_cur_ver.stderr)
+        (self.repo / ".cursor/hooks.json").unlink()
 
         # Missing bash/sh on PATH fails explicitly (F11)
         py_code = fork_script.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
