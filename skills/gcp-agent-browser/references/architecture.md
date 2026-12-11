@@ -58,7 +58,7 @@ If you created the VM with `--gui crd` (or switched using `sudo /usr/local/bin/a
 
 1. Connect to the VM via IAP SSH (`connect-info` prints `interactive_ssh_cmd`).
 2. In your local browser, visit `https://remotedesktop.google.com/headless`, click **Begin** → **Next** → **Authorize**, and copy the **Debian Linux** setup command.
-3. On the VM, switch to the browser user (`sudo su - agentbrowser`) and paste the copied command, choosing a 6+ digit PIN when prompted.
+3. On the VM (from your SSH login shell, which has `sudo`), prefix the copied command with `sudo` and add `--user-name=agentbrowser` (for example: `sudo DISPLAY= /opt/google/chrome-remote-desktop/start-host --user-name=agentbrowser --code="..." --redirect-url="..." --name=$(hostname)`), then choose a 6+ digit PIN when prompted.
 4. Connect anytime from `https://remotedesktop.google.com/access` (desktop or mobile) to sign in, approve 2FA prompts, or solve CAPTCHAs.
 
 `/etc/chrome-remote-desktop-session` runs `/usr/local/bin/agent-crd-session`, which starts `openbox` and supervises `/usr/local/bin/agent-chrome-launch` on CRD's virtual display so Chrome restarts cleanly on `agent-chrome-ctl cdp-on|cdp-off|restart`.
