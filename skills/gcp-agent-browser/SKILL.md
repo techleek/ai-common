@@ -5,7 +5,7 @@ description: Provision and manage an always-on GCP micro VM running signed-in Go
 
 # GCP Agent Browser (`gcp-agent-browser`)
 
-Provision and manage a hardened, always-on Google Cloud `e2-micro` VM (Ubuntu 24.04 LTS) running official Google Chrome with a persistent profile, Google Password Manager sync, the **Claude in Chrome** extension (`fcoeoabgfenejglbffodgkkbkcdhcgfn`), and optional localhost-tunneled `chrome-devtools-mcp` and/or on-VM Claude Code CLI (`claude remote-control`).
+Provision and manage a hardened, always-on Google Cloud `e2-micro` VM (Debian 13) running official Google Chrome with a persistent profile, Google Password Manager sync, the **Claude in Chrome** extension (`fcoeoabgfenejglbffodgkkbkcdhcgfn`), and optional localhost-tunneled `chrome-devtools-mcp` and/or on-VM Claude Code CLI (`claude remote-control`).
 
 `SKILL_DIR` below means the directory containing this `SKILL.md` (for example `~/.agents/skills/gcp-agent-browser`, `~/.claude/skills/gcp-agent-browser`, or `~/.gemini/skills/gcp-agent-browser`). Run all helper commands as:
 
@@ -27,8 +27,8 @@ Review the JSON output before proceeding:
 
 - **Authentication (`auth_mode`)**: Uses an active `gcloud` login (`gcloud-active`) or isolated temporary config via `$GCP_SA_KEY_JSON` (`sa-env`, configurable with `--sa-key-env`). If `none`, ask the user to run `gcloud auth login` or configure `$GCP_SA_KEY_JSON`.
 - **Always Free tier caveats**:
-  - One non-preemptible `e2-micro` + up to `30 GB` `pd-standard` disk in `us-west1`, `us-central1`, or `us-east1` is covered per billing account.
-  - Check `free_tier_e2_micro_instances` and `cost_assessment.warnings`: if another `e2-micro` already runs in an Always Free region, a second `e2-micro` incurs standard compute charges (~$6–7/month).
+  - Covers combined `e2-micro` compute hours equal to one month (across `us-west1`, `us-central1`, and `us-east1`), `30 GB-months` of `pd-standard` disk, and `1 GB` outbound egress per billing account.
+  - Check `free_tier_e2_micro_instances` and `cost_assessment.warnings`: multiple `e2-micro` VMs share that monthly instance-hour pool (if they aren't all running 24/7, remaining hours are free), while combined `pd-standard` disk space over 30 GB accrues continuously even when stopped.
   - Running VMs with an external IPv4 address incur **~$0.005/hr (~$3.65/month)**. Stopping the VM halts compute and external IP charges while keeping the signed-in Chrome profile on disk.
 
 ## Step 1 — Confirm configuration
@@ -51,7 +51,7 @@ Propose sensible defaults from `inspect` and confirm only choices that differ or
 python3 SKILL_DIR/scripts/vm_helper.py ensure-network --project "<PROJECT_ID>"
 ```
 
-2. Create the VM (`--no-service-account --no-scopes`, Ubuntu 24.04 LTS, `pd-standard` 30 GB, 4 GB swapfile, official `google-chrome-stable`, managed policy for Chrome Sync / Google Password Manager / Claude extension):
+2. Create the VM (`--no-service-account --no-scopes`, Debian 13, `pd-standard` 30 GB, 4 GB swapfile, official `google-chrome-stable`, managed policy for Chrome Sync / Google Password Manager / Claude extension):
 
 ```bash
 python3 SKILL_DIR/scripts/vm_helper.py create \
@@ -64,14 +64,14 @@ python3 SKILL_DIR/scripts/vm_helper.py create \
   [--install-claude-code]
 ```
 
-3. Wait for bootstrap completion over IAP SSH (typically 4–10 minutes on `e2-micro` due to shared CPU burst limits):
+3. Wait for bootstrap completion over IAP SSH (typically 7–12 minutes on `e2-micro` due to shared CPU burst limits, or 2–4 minutes on `e2-small`):
 
 ```bash
 python3 SKILL_DIR/scripts/vm_helper.py wait-ready \
   --project "<PROJECT_ID>" \
   --zone us-west1-b \
   --name agent-browser-vm \
-  --timeout 900
+  --timeout 1500
 ```
 
 4. Confirm `bootstrap_complete: true`, `chrome_running: true`, `policy_installed: true`, and `claude_extension_installed: true` (wait ~30–60s and re-run `status` if Chrome is still finishing initial extension download under `normal_installed`).

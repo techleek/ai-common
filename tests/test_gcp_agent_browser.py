@@ -113,14 +113,24 @@ class StartupScriptTests(unittest.TestCase):
             proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
             self.assertEqual(proc.returncode, 0, f"bash -n failed for {opts}: {proc.stderr}")
 
-            # Swap configured before apt/Chrome
+            # Swap + zram configured before reboot guard, and reboot guard before apt/config
             self.assertLess(script.index("mkswap /swapfile"), script.index("google-chrome-stable"))
             # Best-effort zram guard
             self.assertIn("if modprobe zram 2>/dev/null; then", script)
+            guard = "if [ -f /var/lib/agent-browser/bootstrap-complete ]; then"
+            self.assertIn(guard, script)
+            self.assertLess(script.index("sysctl --system"), script.index(guard))
+            self.assertLess(script.index(guard), script.index("apt_get update"))
+            self.assertLess(script.index(guard), script.index("/etc/agent-browser/config.env"))
+            # PATH includes sbin dirs for Debian non-login shells
+            self.assertIn("export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH\"", script)
             # Official Google Chrome repo (not chromium) and minimal apt installs
             self.assertIn("https://dl.google.com/linux/chrome/deb/", script)
             self.assertIn("apt_get install -y --no-install-recommends google-chrome-stable", script)
             self.assertIn("--no-install-recommends", script)
+            self.assertIn("iproute2 procps", script)
+            if opts["gui"] == "novnc":
+                self.assertIn("tigervnc-standalone-server tigervnc-tools xfonts-base", script)
             # Security invariants
             self.assertNotIn("--remote-allow-origins=*", script)
             self.assertNotIn("--no-sandbox", script)
@@ -141,15 +151,32 @@ class StartupScriptTests(unittest.TestCase):
             self.assertFalse(policy["SyncDisabled"])
             self.assertTrue(policy["HighEfficiencyModeEnabled"])
 
-            # Inner Python CLI compiles cleanly
+            # Inner Python CLI compiles cleanly and enforces atomic switch-gui / noVNC deps
             ctl_src = self._extract_heredoc(script, "/usr/local/bin/agent-chrome-ctl")
             with tempfile.NamedTemporaryFile("w", suffix=".py", delete=True, encoding="utf-8") as tf:
                 tf.write(ctl_src + "\n")
                 tf.flush()
                 py_compile.compile(tf.name, doraise=True)
 
+            novnc_pkgs_section = ctl_src.split("NOVNC_PACKAGES =", 1)[1].split(")", 1)[0]
+            for pkg in ("tigervnc-tools", "xfonts-base", "x11-xserver-utils", "xauth"):
+                self.assertIn(pkg, novnc_pkgs_section)
+            ensure_section = ctl_src.split("def ensure_novnc_packages(", 1)[1].split("\ndef ", 1)[0]
+            self.assertIn("*NOVNC_PACKAGES", ensure_section)
+
+            switch_section = ctl_src.split('if cmd == "switch-gui":', 1)[1]
+            novnc_branch, crd_branch = switch_section.split("else:", 1)
+            self.assertNotIn("write_config(cfg)", switch_section.split('if target == "novnc":', 1)[0])
+            self.assertLess(novnc_branch.index("ensure_novnc_packages(chrome_user)"), novnc_branch.index("write_config(cfg)"))
+            self.assertLess(crd_branch.index("chrome-remote-desktop_current_amd64.deb"), crd_branch.index("write_config(cfg)"))
+            self.assertIn("finally:", crd_branch)
+            self.assertIn("unlink(missing_ok=True)", crd_branch)
+            self.assertIn('"getent", "group", "chrome-remote-desktop"', crd_branch)
+            self.assertLess(crd_branch.index('"getent", "group", "chrome-remote-desktop"'), crd_branch.index("usermod"))
+
             if opts["gui"] == "crd":
                 self.assertIn("chrome-remote-desktop_current_amd64.deb", script)
+                self.assertIn("if getent group chrome-remote-desktop >/dev/null 2>&1; then", script)
                 self.assertIn("/etc/chrome-remote-desktop-session", script)
             if opts["install_devtools_mcp"]:
                 self.assertIn("npm install -g chrome-devtools-mcp", script)
@@ -274,7 +301,8 @@ class GcloudIntegrationTests(unittest.TestCase):
                 self.assertIn("--no-scopes", cmd)
                 self.assertIn("--boot-disk-type=pd-standard", cmd)
                 self.assertIn("--boot-disk-size=30GB", cmd)
-                self.assertIn("--image-family=ubuntu-2404-lts-amd64", cmd)
+                self.assertIn("--image-family=debian-13", cmd)
+                self.assertIn("--image-project=debian-cloud", cmd)
                 self.assertIn("--tags=agent-browser-vm", cmd)
 
                 rc2, out2, err2 = self._run_main(
@@ -289,7 +317,7 @@ class GcloudIntegrationTests(unittest.TestCase):
                 self.assertEqual(conn["claude_extension_id"], vh.CLAUDE_EXTENSION_ID)
 
     def test_create_reports_existing_free_tier_slot_and_wait_ready_default_timeout(self):
-        self.assertEqual(vh.build_parser().parse_args(["wait-ready"]).timeout, 900)
+        self.assertEqual(vh.build_parser().parse_args(["wait-ready"]).timeout, 1500)
 
         def fake_run(cmd, env=None, capture_output=True, text=True, check=False):
             if cmd[:3] == ["gcloud", "auth", "list"]:

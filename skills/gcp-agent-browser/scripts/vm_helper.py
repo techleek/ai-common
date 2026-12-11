@@ -2,14 +2,14 @@
 """Deterministic helper for the `gcp-agent-browser` skill.
 
 Provisions and manages a hardened, always-on GCP micro VM (default `e2-micro`,
-Ubuntu 24.04 LTS) running official Google Chrome with persistent profile &
+Debian 13) running official Google Chrome with persistent profile &
 Google Password Manager sync, the Claude in Chrome extension pre-configured,
 and either noVNC over IAP SSH tunnel or Chrome Remote Desktop, plus optional
 `chrome-devtools-mcp` and Claude Code CLI (`remote-control`).
 
 Subcommands:
     inspect         Inspect gcloud auth, APIs, existing VMs, firewalls, and free-tier cost.
-    render-startup  Render the idempotent Ubuntu 24.04 VM bootstrap script.
+    render-startup  Render the idempotent Debian 13 VM bootstrap script.
     ensure-network  Enable Compute/IAP APIs and create IAP-only + public-deny firewall rules.
     create          Provision the VM with `--no-service-account --no-scopes` and startup script.
     wait-ready      Wait over SSH until VM bootstrap completes and Chrome status responds.
@@ -57,8 +57,8 @@ DEFAULT_NOVNC_PORT = 6080
 DEFAULT_VNC_PORT = 5901
 DEFAULT_SA_KEY_ENV = "GCP_SA_KEY_JSON"
 
-IMAGE_FAMILY = "ubuntu-2404-lts-amd64"
-IMAGE_PROJECT = "ubuntu-os-cloud"
+IMAGE_FAMILY = "debian-13"
+IMAGE_PROJECT = "debian-cloud"
 IAP_SOURCE_RANGE = "35.235.240.0/20"
 IAP_ALLOW_RULE = "agent-browser-allow-iap-ssh"
 PUBLIC_DENY_RULE = "agent-browser-deny-public-ingress"
@@ -217,7 +217,7 @@ def assess_cost(
         )
     if is_free_machine and not free_slot_available:
         warnings.append(
-            f"Project already has {other_micro_count} other e2-micro instance(s) in Always Free regions; GCP allows 1 free e2-micro per billing account/month (~$6-7/mo for an additional e2-micro)."
+            f"Project already has {other_micro_count} other e2-micro instance(s) in Always Free regions; Free Tier e2-micro hours are pooled by combined monthly runtime across us-west1/us-central1/us-east1 (running multiple e2-micro VMs simultaneously exceeds monthly free hours, and combined pd-standard disks above 30 GB-months accrue continuously even while stopped)."
         )
 
     compute_and_disk_always_free = (
@@ -409,6 +409,7 @@ def build_startup_script(
 
     return f"""#!/usr/bin/env bash
 set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 mkdir -p /var/log /var/lib/agent-browser /etc/agent-browser
 exec > >(tee -a /var/log/agent-browser-bootstrap.log) 2>&1
@@ -470,6 +471,11 @@ vm.vfs_cache_pressure=50
 EOF
 sysctl --system >/dev/null 2>&1 || true
 
+if [ -f /var/lib/agent-browser/bootstrap-complete ]; then
+  echo "[$(date -Is)] Already bootstrapped; preserving /etc/agent-browser/config.env and skipping one-time setup"
+  exit 0
+fi
+
 # 2. Dedicated non-root browser user (no sudo privileges)
 if ! id -u "$CHROME_USER" >/dev/null 2>&1; then
   useradd -m -s /bin/bash "$CHROME_USER"
@@ -480,7 +486,7 @@ apt_get update
 apt_get install -y --no-install-recommends \\
   ca-certificates curl gnupg wget jq dbus-x11 openbox xterm \\
   fonts-liberation fonts-noto-core fonts-noto-color-emoji \\
-  xdg-utils python3 x11-utils openssl
+  xdg-utils python3 x11-utils openssl iproute2 procps
 
 install -d -m 0755 /etc/apt/keyrings
 if [ ! -f /etc/apt/keyrings/google-chrome.gpg ]; then
@@ -494,15 +500,21 @@ apt_get update
 apt_get install -y --no-install-recommends google-chrome-stable
 
 if [ "$GUI_MODE" = "novnc" ]; then
-  apt_get install -y --no-install-recommends tigervnc-standalone-server novnc websockify
+  apt_get install -y --no-install-recommends tigervnc-standalone-server tigervnc-tools xfonts-base x11-xserver-utils xauth novnc websockify
 else
   apt_get install -y --no-install-recommends xvfb xbase-clients
   if ! dpkg -s chrome-remote-desktop >/dev/null 2>&1; then
     curl -fsSL https://dl.google.com/linux/direct/chrome-remote-desktop_current_amd64.deb -o /tmp/chrome-remote-desktop.deb
-    apt_get install -y --no-install-recommends /tmp/chrome-remote-desktop.deb
+    rc=0
+    apt_get install -y --no-install-recommends /tmp/chrome-remote-desktop.deb || rc=$?
     rm -f /tmp/chrome-remote-desktop.deb
+    if [ "$rc" -ne 0 ]; then
+      exit "$rc"
+    fi
   fi
-  usermod -aG chrome-remote-desktop "$CHROME_USER" || true
+  if getent group chrome-remote-desktop >/dev/null 2>&1; then
+    usermod -aG chrome-remote-desktop "$CHROME_USER"
+  fi
 fi
 
 if [ "$INSTALL_DEVTOOLS_MCP" = "1" ]; then
@@ -547,6 +559,10 @@ if [ ! -f /etc/agent-browser/vnc-password ]; then
   chmod 0600 /etc/agent-browser/vnc-password
 fi
 
+if [ "$GUI_MODE" = "novnc" ] && ! command -v tigervncpasswd >/dev/null 2>&1; then
+  echo "tigervncpasswd is missing (required for GUI_MODE=novnc)" >&2
+  exit 1
+fi
 if command -v tigervncpasswd >/dev/null 2>&1; then
   install -d -m 0700 -o "$CHROME_USER" -g "$CHROME_USER" "/home/${{CHROME_USER}}/.vnc"
   tigervncpasswd -f < /etc/agent-browser/vnc-password > "/home/${{CHROME_USER}}/.vnc/passwd"
@@ -639,6 +655,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+_DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+_cur_path = os.environ.get("PATH", "")
+os.environ["PATH"] = _DEFAULT_PATH + (":" + _cur_path if _cur_path else "")
+
 CONFIG_PATH = Path("/etc/agent-browser/config.env")
 VNC_PASSWORD_PATH = Path("/etc/agent-browser/vnc-password")
 POLICY_PATH = Path("/etc/opt/chrome/policies/managed/agent-browser.json")
@@ -646,6 +666,15 @@ BOOTSTRAP_MARKER = Path("/var/lib/agent-browser/bootstrap-complete")
 CRD_SESSION_PATH = Path("/etc/chrome-remote-desktop-session")
 CLAUDE_EXTENSION_ID = "fcoeoabgfenejglbffodgkkbkcdhcgfn"
 NOVNC_UNITS = ("agent-vnc.service", "agent-openbox.service", "agent-novnc.service", "agent-chrome.service")
+NOVNC_PACKAGES = (
+    "tigervnc-standalone-server",
+    "tigervnc-tools",
+    "xfonts-base",
+    "x11-xserver-utils",
+    "xauth",
+    "novnc",
+    "websockify",
+)
 
 
 def read_config() -> dict[str, str]:
@@ -781,7 +810,7 @@ def restart_chrome(cfg: dict[str, str]) -> None:
 
 
 def ensure_novnc_packages(chrome_user: str) -> None:
-    check = run(["dpkg", "-s", "tigervnc-standalone-server", "novnc", "websockify"])
+    check = run(["dpkg", "-s", *NOVNC_PACKAGES])
     if check.returncode != 0:
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         subprocess.run(["apt-get", "-o", "DPkg::Lock::Timeout=180", "update"], env=env, check=True)
@@ -793,15 +822,15 @@ def ensure_novnc_packages(chrome_user: str) -> None:
                 "install",
                 "-y",
                 "--no-install-recommends",
-                "tigervnc-standalone-server",
-                "novnc",
-                "websockify",
+                *NOVNC_PACKAGES,
             ],
             env=env,
             check=True,
         )
     passwd_file = Path(f"/home/{{chrome_user}}/.vnc/passwd")
-    if not passwd_file.exists() and VNC_PASSWORD_PATH.is_file():
+    if not passwd_file.exists() or passwd_file.stat().st_size == 0:
+        if not VNC_PASSWORD_PATH.is_file():
+            raise RuntimeError(f"Missing VNC password file: {{VNC_PASSWORD_PATH}}")
         passwd_file.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(passwd_file.parent, 0o700)
         pw = VNC_PASSWORD_PATH.read_text(encoding="utf-8").strip()
@@ -809,6 +838,8 @@ def ensure_novnc_packages(chrome_user: str) -> None:
         passwd_file.write_bytes(proc.stdout)
         os.chmod(passwd_file, 0o600)
         run(["chown", "-R", f"{{chrome_user}}:{{chrome_user}}", str(passwd_file.parent)])
+        if not passwd_file.is_file() or passwd_file.stat().st_size == 0:
+            raise RuntimeError(f"Failed to create VNC password file: {{passwd_file}}")
 
 
 def main(argv: list[str]) -> int:
@@ -844,10 +875,10 @@ def main(argv: list[str]) -> int:
         target = argv[2]
         cfg = read_config()
         chrome_user = cfg.get("CHROME_USER", "agentbrowser")
-        cfg["GUI_MODE"] = target
-        write_config(cfg)
         if target == "novnc":
             ensure_novnc_packages(chrome_user)
+            cfg["GUI_MODE"] = target
+            write_config(cfg)
             run(["systemctl", "disable", "--now", f"chrome-remote-desktop@{{chrome_user}}.service"])
             run(["systemctl", "enable", *NOVNC_UNITS])
             for unit in NOVNC_UNITS:
@@ -855,14 +886,20 @@ def main(argv: list[str]) -> int:
         else:
             if run(["dpkg", "-s", "chrome-remote-desktop"]).returncode != 0:
                 env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+                deb_path = Path("/tmp/chrome-remote-desktop.deb")
                 subprocess.run(["apt-get", "-o", "DPkg::Lock::Timeout=180", "update"], env=env, check=True)
                 subprocess.run(["apt-get", "-o", "DPkg::Lock::Timeout=180", "install", "-y", "--no-install-recommends", "xvfb", "xbase-clients"], env=env, check=True)
-                subprocess.run(["curl", "-fsSL", "https://dl.google.com/linux/direct/chrome-remote-desktop_current_amd64.deb", "-o", "/tmp/chrome-remote-desktop.deb"], check=True)
-                subprocess.run(["apt-get", "-o", "DPkg::Lock::Timeout=180", "install", "-y", "--no-install-recommends", "/tmp/chrome-remote-desktop.deb"], env=env, check=True)
-                Path("/tmp/chrome-remote-desktop.deb").unlink(missing_ok=True)
-                run(["usermod", "-aG", "chrome-remote-desktop", chrome_user])
+                try:
+                    subprocess.run(["curl", "-fsSL", "https://dl.google.com/linux/direct/chrome-remote-desktop_current_amd64.deb", "-o", str(deb_path)], check=True)
+                    subprocess.run(["apt-get", "-o", "DPkg::Lock::Timeout=180", "install", "-y", "--no-install-recommends", str(deb_path)], env=env, check=True)
+                finally:
+                    deb_path.unlink(missing_ok=True)
+                if run(["getent", "group", "chrome-remote-desktop"]).returncode == 0:
+                    subprocess.run(["usermod", "-aG", "chrome-remote-desktop", chrome_user], check=True)
             CRD_SESSION_PATH.write_text("#!/usr/bin/env bash\\nexec /usr/local/bin/agent-crd-session\\n", encoding="utf-8")
             os.chmod(CRD_SESSION_PATH, 0o755)
+            cfg["GUI_MODE"] = target
+            write_config(cfg)
             run(["systemctl", "disable", "--now", *NOVNC_UNITS])
         print(json.dumps({{"gui_mode": target}}))
         return 0
@@ -1786,7 +1823,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.add_argument("--disk-size-gb", type=int, default=DEFAULT_DISK_SIZE_GB)
     p_inspect.add_argument("--tag", default=DEFAULT_TAG)
 
-    p_render = sub.add_parser("render-startup", help="Render the Ubuntu 24.04 VM bootstrap script.")
+    p_render = sub.add_parser("render-startup", help="Render the Debian 13 VM bootstrap script.")
     _add_startup_args(p_render)
     p_render.add_argument("--output", help="Write rendered startup script to path instead of stdout.")
 
@@ -1811,7 +1848,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_wait = sub.add_parser("wait-ready", help="Wait for VM bootstrap completion over SSH.")
     _add_common_vm_args(p_wait)
-    p_wait.add_argument("--timeout", type=int, default=900)
+    p_wait.add_argument("--timeout", type=int, default=1500)
     p_wait.add_argument("--poll-interval", type=int, default=15)
     p_wait.add_argument("--ssh-mode", choices=("iap", "direct"), default="iap")
 

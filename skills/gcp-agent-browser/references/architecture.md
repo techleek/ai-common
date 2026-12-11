@@ -12,7 +12,7 @@ Local Laptop / Agent Host
   │
   └─ chrome-devtools-mcp (--browser-url=http://127.0.0.1:9222)
 
-GCP VM (Ubuntu 24.04 LTS, e2-micro, --no-service-account --no-scopes)
+GCP VM (Debian 13, e2-micro, --no-service-account --no-scopes)
   ├─ Memory: 4 GB /swapfile (+ best-effort 512 MB zram) & --no-install-recommends packages
   ├─ Chrome Managed Policy: /etc/opt/chrome/policies/managed/agent-browser.json
   │    ├─ Claude in Chrome extension (fcoeoabgfenejglbffodgkkbkcdhcgfn, normal_installed + force_pinned)
@@ -35,8 +35,8 @@ Google Cloud Always Free includes (per billing account, per month):
 
 Important caveats:
 1. **External IPv4 address**: Running standard VMs with an external IPv4 address incur roughly **\$0.005/hr (~\$3.65/month)** while running.
-2. **Single-VM quota across regions**: If another `e2-micro` already exists in any Always Free region on the same billing account, launching a second `e2-micro` bills at standard on-demand rates (~\$6–7/month plus disk over 30 GB).
-3. **Stopping the VM**: `vm_helper.py stop` halts compute and ephemeral external IPv4 charges while preserving `/home/<user>/.agent-chrome-profile` on disk (only disk storage applies, covered up to 30 GB total `pd-standard`).
+2. **Pooled instance-hours across regions**: GCP meters Always Free `e2-micro` usage by combined runtime hours across `us-west1`, `us-central1`, and `us-east1` (equal to total hours in the month). Part-time `e2-micro` VMs share that free pool, while running multiple `e2-micro` VMs simultaneously exceeds it (billed around ~\$0.0084/hr for overage).
+3. **Stopping the VM & disk GB-months**: `vm_helper.py stop` halts compute and ephemeral external IPv4 charges while preserving `/home/<user>/.agent-chrome-profile` on disk. Note that `pd-standard` disk storage accrues continuously even while stopped, so keep combined `pd-standard` disks across Always Free VMs at or below 30 GB total (e.g., `--disk-size-gb 15` if sharing with another 15 GB VM) to stay within the `30 GB-months` free allowance.
 4. **Memory sizing (`e2-micro` vs `e2-small`)**: `e2-micro` has 1 GB RAM + 2 shared vCPUs. Bootstrap configures a 4 GB `/swapfile` (`vm.swappiness=40`) before installing packages and enables Chrome Memory Saver. For heavy multi-tab workflows or concurrent on-VM Node/Claude Code usage, choose `--machine-type e2-small` (2 GB RAM, paid).
 
 ## Security Model & Tradeoffs
