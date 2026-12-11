@@ -149,6 +149,9 @@ class StartupScriptTests(unittest.TestCase):
             self.assertEqual(ext["toolbar_pin"], "force_pinned")
             self.assertTrue(policy["PasswordManagerEnabled"])
             self.assertFalse(policy["SyncDisabled"])
+            for synced_type in ("extensions", "apps", "themes", "tabs", "readingList", "savedTabGroups"):
+                self.assertIn(synced_type, policy["SyncTypesListDisabled"])
+            self.assertNotIn("passwords", policy["SyncTypesListDisabled"])
             self.assertTrue(policy["HighEfficiencyModeEnabled"])
 
             # Inner Python CLI compiles cleanly and enforces atomic switch-gui / noVNC deps

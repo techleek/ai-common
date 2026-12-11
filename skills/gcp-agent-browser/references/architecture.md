@@ -16,7 +16,7 @@ GCP VM (Debian 13, e2-micro, --no-service-account --no-scopes)
   ├─ Memory: 4 GB /swapfile (+ best-effort 512 MB zram) & --no-install-recommends packages
   ├─ Chrome Managed Policy: /etc/opt/chrome/policies/managed/agent-browser.json
   │    ├─ Claude in Chrome extension (fcoeoabgfenejglbffodgkkbkcdhcgfn, normal_installed + force_pinned)
-  │    ├─ Google Password Manager + Chrome Sync enabled
+  │    ├─ Google Password Manager + Chrome Sync enabled (excludes extensions/apps/themes/tabs via SyncTypesListDisabled for e2-micro RAM)
   │    └─ Memory Saver (HighEfficiencyModeEnabled: true)
   └─ Claude extension ──wss://bridge.claudeusercontent.com──▶ Claude Duet / Claude Code
 ```
