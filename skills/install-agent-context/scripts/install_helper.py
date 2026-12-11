@@ -429,6 +429,216 @@ def _detect_current_branch(repo_root: Path) -> str:
 # --------------------------------------------------------------------------- #
 # inspect
 # --------------------------------------------------------------------------- #
+def _redact_url_userinfo(value: str) -> str:
+    return re.sub(r"(https?://)[^@\s/]+@", r"\1***@", value)
+
+
+def _extract_pin_sha(source: str) -> str:
+    if not source:
+        return ""
+    parsed = _parse_github_source(source)
+    if parsed is not None:
+        ref = parsed[2]
+        return ref.lower() if ref and FULL_SHA_RE.match(ref.lower()) else ""
+    m = re.search(r"@([0-9a-fA-F]{40})(?:#|$)", source)
+    return m.group(1).lower() if m else ""
+
+
+def _derive_upgrade_source(source: str) -> str:
+    if not source:
+        return ""
+    parsed = _parse_github_source(source)
+    if parsed is None:
+        cleaned = re.sub(r"@[0-9a-fA-F]{40}(?=(#|$))", "", source)
+        return "" if cleaned == DEFAULT_INSTALL_SOURCE else cleaned
+    https_url, repo_path, ref, fragment = parsed
+    slug = repo_path.removesuffix(".git")
+    is_sha = bool(ref and FULL_SHA_RE.match(ref.lower()))
+    if slug in (CANONICAL_REPO_SLUG, LEGACY_REPO_SLUG) and (not ref or is_sha) and not fragment:
+        return ""
+    rebuilt = f"git+{https_url}"
+    if ref and not is_sha:
+        rebuilt += f"@{ref}"
+    if fragment:
+        rebuilt += f"#{fragment}"
+    return rebuilt
+
+
+def _json_has_hook_markers(obj: Any, markers: tuple[str, ...]) -> bool:
+    if isinstance(obj, dict):
+        cmd = obj.get("command")
+        if isinstance(cmd, str) and any(marker in cmd for marker in markers):
+            return True
+        return any(_json_has_hook_markers(v, markers) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_json_has_hook_markers(item, markers) for item in obj)
+    return False
+
+
+def _json_has_stop_hook(data: dict[str, Any], harness: str) -> bool:
+    root_key = "agent-context" if harness == "antigravity" else "hooks"
+    event_key = "stop" if harness == "cursor" else "Stop"
+    container = data.get(root_key)
+    if not isinstance(container, dict):
+        return False
+    stop_entries = container.get(event_key)
+    if stop_entries is None:
+        return False
+    return _json_has_hook_markers(stop_entries, (".context/hooks/ctx-hook.sh", STOP_GATE_CMD))
+
+
+def _inspect_installation(repo_root: Path, existing_files: dict[str, bool]) -> dict[str, Any]:
+    llm_provider = ""
+    installed_harnesses: list[str] | None = None
+    skill_path_rel = ".agents/skills/agent-context/SKILL.md"
+
+    cfg_path, cfg_err = _check_contained_path(repo_root, ".context/config.toml")
+    if cfg_err is None and cfg_path is not None and cfg_path.is_file():
+        raw_cfg: Any = None
+        try:
+            raw_cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            raw_cfg = None
+        if isinstance(raw_cfg, dict):
+            llm_raw = raw_cfg.get("llm")
+            if isinstance(llm_raw, dict) and isinstance(llm_raw.get("provider"), str):
+                llm_provider = llm_raw["provider"].strip()
+            sync_raw = raw_cfg.get("sync")
+            if isinstance(sync_raw, dict):
+                harnesses: list[str] = []
+                if sync_raw.get("claude_md"):
+                    harnesses.append("claude")
+                if sync_raw.get("cursor_rules"):
+                    harnesses.append("cursor")
+                if sync_raw.get("skill_bundle"):
+                    harnesses.append("skill")
+                installed_harnesses = harnesses
+                if isinstance(sync_raw.get("skill_path"), str) and sync_raw["skill_path"].strip():
+                    skill_path_rel = sync_raw["skill_path"].strip()
+
+    if installed_harnesses is None:
+        inferred: list[str] = []
+        if existing_files.get("CLAUDE.md"):
+            inferred.append("claude")
+        if existing_files.get(".cursor/rules"):
+            inferred.append("cursor")
+        if existing_files.get(".agents/skills/agent-context/SKILL.md"):
+            inferred.append("skill")
+        installed_harnesses = inferred
+
+    installed_hook_harnesses: list[str] = []
+    hooks_include_stop = False
+    hook_specs = (
+        ("claude", ".claude/settings.json", (".context/hooks/ctx-hook.sh", SESSION_START_CMD, STOP_GATE_CMD)),
+        ("antigravity", ".agents/hooks.json", (".context/hooks/ctx-hook.sh",)),
+        ("cursor", ".cursor/hooks.json", (".context/hooks/ctx-hook.sh",)),
+        ("codex", ".codex/hooks.json", (".context/hooks/ctx-hook.sh",)),
+    )
+    for harness, rel, markers in hook_specs:
+        hpath, herr = _check_contained_path(repo_root, rel)
+        if herr is not None or hpath is None or not hpath.is_file():
+            continue
+        try:
+            hdata = json.loads(hpath.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(hdata, dict):
+            continue
+        if _json_has_hook_markers(hdata, markers):
+            installed_hook_harnesses.append(harness)
+            if _json_has_stop_hook(hdata, harness):
+                hooks_include_stop = True
+
+    has_git_pre_push = False
+    pre_push = repo_root / ".git" / "hooks" / "pre-push"
+    try:
+        if pre_push.is_file() and not pre_push.is_symlink():
+            has_git_pre_push = "# ctx-session-gate" in pre_push.read_text(
+                encoding="utf-8", errors="replace"
+            )
+    except OSError:
+        has_git_pre_push = False
+
+    wf_texts: dict[str, str] = {}
+    for wf_rel in (
+        ".github/workflows/context-curate.yml",
+        ".github/workflows/context-validate.yml",
+    ):
+        wpath, werr = _check_contained_path(repo_root, wf_rel)
+        if werr is not None or wpath is None or not wpath.is_file():
+            continue
+        try:
+            wf_texts[wf_rel] = wpath.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+
+    has_workflows = bool(wf_texts)
+    private_source_secret = ""
+    for wf_txt in wf_texts.values():
+        if _is_private_checkout_workflow(wf_txt):
+            cand_secret = _extract_private_workflow_secret(wf_txt)
+            if cand_secret:
+                private_source_secret = cand_secret
+                break
+
+    workflows_check_hooks = any("--check-hooks" in wf_txt for wf_txt in wf_texts.values())
+    workflow_sources: list[str] = []
+    for wf_txt in wf_texts.values():
+        wf_src = _extract_workflow_install_source(wf_txt)
+        if wf_src:
+            workflow_sources.append(wf_src)
+
+    wrapper_source = ""
+    skill_p = Path(skill_path_rel)
+    if not skill_p.is_absolute():
+        wrapper_rel = (skill_p.parent / "scripts" / "ctx").as_posix()
+        wrapper_path, wrapper_err = _check_contained_path(repo_root, wrapper_rel)
+        if wrapper_err is None and wrapper_path is not None and wrapper_path.is_file():
+            try:
+                wrapper_txt = wrapper_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                wrapper_txt = ""
+            src_m = re.search(r"\$\{CTX_INSTALL_SOURCE:-([^}]+)\}", wrapper_txt)
+            if src_m:
+                wrapper_source = src_m.group(1).strip()
+
+    wrapper_pin = _extract_pin_sha(wrapper_source)
+    workflow_pins = [p for src in workflow_sources if (p := _extract_pin_sha(src))]
+    all_pins = {p for p in (wrapper_pin, *workflow_pins) if p}
+    pin_mismatch = len(all_pins) > 1
+
+    pinned_wf_source = next((src for src in workflow_sources if _extract_pin_sha(src)), "")
+    if wrapper_pin:
+        chosen_source = wrapper_source
+    elif pinned_wf_source:
+        chosen_source = pinned_wf_source
+    elif wrapper_source:
+        chosen_source = wrapper_source
+    elif workflow_sources:
+        chosen_source = workflow_sources[0]
+    else:
+        chosen_source = ""
+
+    current_install_source = _redact_url_userinfo(chosen_source)
+    current_pin = _extract_pin_sha(current_install_source)
+    upgrade_source = _derive_upgrade_source(current_install_source)
+
+    return {
+        "llm_provider": llm_provider,
+        "installed_harnesses": installed_harnesses,
+        "installed_hook_harnesses": installed_hook_harnesses,
+        "hooks_include_stop": hooks_include_stop,
+        "has_git_pre_push": has_git_pre_push,
+        "has_workflows": has_workflows,
+        "private_source_secret": private_source_secret,
+        "workflows_check_hooks": workflows_check_hooks,
+        "current_install_source": current_install_source,
+        "current_pin": current_pin,
+        "pin_mismatch": pin_mismatch,
+        "upgrade_source": upgrade_source,
+    }
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     resolved = _resolve_repo_root(args.repo_root)
     if resolved is None:
@@ -468,6 +678,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "current_branch": _detect_current_branch(repo_root) if is_git else "",
         "dirty": _is_dirty(repo_root) if is_git else False,
         "already_initialized": (repo_root / ".context" / "config.toml").exists(),
+        **_inspect_installation(repo_root, existing_files),
         "existing_files": existing_files,
         "claude_md_is_symlink": (repo_root / "CLAUDE.md").is_symlink(),
         "agents_md_chars": agents_chars,
@@ -593,7 +804,7 @@ def cmd_ensure_ctx(args: argparse.Namespace) -> int:
 
     cache_venv = _default_cache_venv(args.cache_dir)
 
-    if not args.source:
+    if not args.source and not args.upgrade:
         existing = _find_existing_ctx(
             cache_venv,
             explicit_cache=bool(args.cache_dir or os.environ.get("CTX_CACHE_DIR")),
@@ -635,10 +846,11 @@ def cmd_ensure_ctx(args: argparse.Namespace) -> int:
     venv_ctx = cache_venv / "bin" / "ctx"
 
     if args.dry_run:
+        verb = "upgrade" if args.upgrade else "install"
         if secret_token:
-            print(f"would install {source} into {cache_venv} (using ${token_env})")
+            print(f"would {verb} {source} into {cache_venv} (using ${token_env})")
         else:
-            print(f"would install {source} into {cache_venv}")
+            print(f"would {verb} {source} into {cache_venv}")
         return 0
 
     venv_python = cache_venv / "bin" / "python"
@@ -678,7 +890,7 @@ def cmd_ensure_ctx(args: argparse.Namespace) -> int:
             return 1
 
     pip_base_cmd = [str(venv_pip), "install", "--quiet"]
-    if args.source:
+    if args.source or args.upgrade:
         pip_base_cmd.extend(["--upgrade", "--force-reinstall"])
 
     private_hint = (
@@ -3358,6 +3570,11 @@ def build_parser() -> argparse.ArgumentParser:
             f"Environment variable holding a GitHub PAT for private git+https installs "
             f"(default: {DEFAULT_TOKEN_ENV}; pass '' to disable)."
         ),
+    )
+    p_ensure.add_argument(
+        "--upgrade",
+        action="store_true",
+        help="Force reinstalling/upgrading `agent-context` in the cache venv instead of reusing an existing `ctx` binary.",
     )
     p_ensure.add_argument(
         "--no-link", action="store_true", help="Do not symlink ~/.local/bin/ctx."
