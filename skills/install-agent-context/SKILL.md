@@ -1,11 +1,11 @@
 ---
 name: install-agent-context
-description: Install and configure the agent-context (ctx) knowledge framework in a new or existing repository. Use when the user asks to install, set up, bootstrap, or add agent-context, ctx, AGENTS.md context protocol, .context/, harness projections (CLAUDE.md, Cursor rules, per-repo SKILL.md), or context curation/validation workflows in the current repository.
+description: Install, configure, or update the agent-context (ctx) knowledge framework in a new or existing repository. Use when the user asks to install, set up, bootstrap, add, update, upgrade, or refresh agent-context, ctx, bump the pinned agent-context commit/version, update AGENTS.md context protocol, .context/, harness projections (CLAUDE.md, Cursor rules, per-repo SKILL.md), session hooks, or curation/validation workflows in the current repository (including /install-agent-context --update).
 ---
 
-# Install `agent-context` (`ctx`) in the Current Repository
+# Install or Update `agent-context` (`ctx`) in the Current Repository
 
-Bootstrap the discussion-driven `agent-context` knowledge framework (`AGENTS.md`, `.context/`, optional GitHub Actions curation/validation workflows, harness projections, and session completion gate hooks) in a new or existing repository without polluting project dependencies.
+Bootstrap or safely update the discussion-driven `agent-context` knowledge framework (`AGENTS.md`, `.context/`, optional GitHub Actions curation/validation workflows, harness projections, and session completion gate hooks) in a repository without polluting project dependencies.
 
 `SKILL_DIR` below means the directory containing this `SKILL.md` (for example `~/.agents/skills/install-agent-context`, `~/.claude/skills/install-agent-context`, or `~/.gemini/skills/install-agent-context`). Run the helper as:
 
@@ -25,15 +25,70 @@ If you invoked `inspect` from a subdirectory, `cd` to the reported `repo_root` (
 
 Review the JSON output before making changes:
 
-- **Existing installation (`already_initialized: true`)**: Do **not** run `ctx init --force` without explicit user approval (it overwrites `.context/config.toml`, `.context/state.json`, and—unless `--no-workflows` is passed—`.github/workflows/context-*.yml`). Use `ctx sync` for missing harnesses and `post-init` for safe updates.
+- **Existing installation (`already_initialized: true`)**: Do **not** run `ctx init --force` without explicit user approval (it overwrites `.context/config.toml`, `.context/state.json`, and—unless `--no-workflows` is passed—`.github/workflows/context-*.yml`). Follow **Update mode** below unless the user specifically asked for a destructive re-initialization.
+- **Existing setup metadata (`already_initialized: true`)**: Review `installed_harnesses`, `installed_hook_harnesses`, `hooks_include_stop`, `has_git_pre_push`, `has_workflows`, `private_source_secret`, `workflows_check_hooks`, `current_install_source`, `current_pin`, `pin_mismatch`, and `upgrade_source` so Update mode preserves existing choices without re-asking.
 - **Dirty working tree (`dirty: true`)**: Note uncommitted changes so you don't overwrite or commit unrelated work.
-- **GitHub remote, default branch & current branch**: Check `github_repo` (`owner/repo`), `default_branch` (`main`, `master`, etc.), and `current_branch` (empty string if detached HEAD or non-git) so you know whether to create a dedicated branch for the installation PR.
+- **GitHub remote, default branch & current branch**: Check `github_repo` (`owner/repo`), `default_branch` (`main`, `master`, etc.), and `current_branch` (empty string if detached HEAD or non-git) so you know whether to create a dedicated branch for the installation or update PR.
 - **Existing `AGENTS.md` (`agents_md_chars`)**: Default budget is `8000` chars (`budgets.top_level_chars`). If existing `AGENTS.md` is close to or above `8000` chars, plan to raise `top_level_chars` in `.context/config.toml` or move long prose into linked docs before validating.
 - **Existing `CLAUDE.md` & harness hooks**: If `CLAUDE.md` is already a real non-managed file, `ctx sync` preserves it and appends a managed `@AGENTS.md` block rather than replacing it with a symlink. With `agent-context >= 0.2.0` (`ctx hook --help` succeeds), `ctx hooks --harnesses ...` merges JSON non-destructively across `.claude/settings.json`, `.agents/hooks.json`, `.cursor/hooks.json`, and `.codex/hooks.json` (while removing legacy `session-start.sh`/`stop-gate.sh` entries). Preserve `install_helper.py merge-claude-hooks` only when running pre-0.2 `ctx`.
 - **Python, `ctx`, & token availability**: Verify `python_ok` (`Python 3.11+`), check whether `ctx_path` is already present, and check the `env` booleans: `env.AGENT_CONTEXT_TOKEN` (`true` means `ensure-ctx` and `sync-ci-secret` can authenticate against private `techleek/agent-context` without extra setup) plus LLM API key availability (`env.ANTHROPIC_API_KEY`, `env.OPENAI_API_KEY`, `env.GEMINI_API_KEY`, `env.GOOGLE_API_KEY`).
 - **Existing `agent-context` issues (if `github_repo` is set)**: Run `gh issue list --label agent-context --state open` (when `gh` is available) so you know if proposal threads already exist before seeding new ones.
 
-## Step 1 — Confirm configuration (ask only when needed)
+## Update mode (`--update` or `already_initialized: true`)
+
+Use this workflow whenever the user asks to update, upgrade, refresh, or bump the pinned version of `agent-context` (including `/install-agent-context --update`), or automatically when `inspect` reports `already_initialized: true` (unless the user asked to add or change initial setup options interactively).
+
+**Guardrail:** If the user explicitly asked for `--update` (or to update/upgrade) on a repository where `already_initialized: false`, **stop and ask** whether they want to run a fresh installation instead.
+
+1. **Step U1 — Capture existing setup & create branch**:
+   - Record `current_pin`, `upgrade_source`, `installed_harnesses`, `installed_hook_harnesses`, `hooks_include_stop`, `has_git_pre_push`, `has_workflows`, `private_source_secret`, `workflows_check_hooks`, and `default_branch` from `inspect` *before* touching any files.
+   - Do **not** run `ctx init --force`, and skip the fresh-install questionnaire unless the user asked to modify settings. Preserve `.context/config.toml` user settings, `.context/state.json`, and curated domain facts.
+   - If `is_git_repo` is true, `github_repo` is set, and `current_branch` equals `default_branch` (or is detached HEAD), create a dedicated update branch:
+     ```bash
+     git -C "$REPO_ROOT" checkout -b chore/update-agent-context
+     ```
+2. **Step U2 — Upgrade the cached `ctx` binary first**:
+   ```bash
+   CTX="$(python3 SKILL_DIR/scripts/install_helper.py ensure-ctx --upgrade [--source <user-ref-or-upgrade_source>] [--token-env <TOKEN_ENV>])"
+   ```
+   Always pass `--upgrade` here instead of reusing a stale cached `ctx` binary—otherwise `post-init --pin` would pin CI/scripts to a new commit SHA while regenerating templates from an outdated `ctx` build. Pass `--source <user-ref>` if the user requested a specific ref/fork, or `--source <upgrade_source>` when `inspect.upgrade_source` is non-empty (omit `--source` when `upgrade_source` is empty so it upgrades from canonical `main`).
+3. **Step U3 — Refresh managed templates and hooks in place**:
+   - Refresh harnesses, the managed `AGENTS.md` instructions section, and (when `has_workflows` is `true`) `.github/workflows/context-*.yml`:
+     ```bash
+     HAS_WORKFLOWS="<has_workflows>"  # from inspect
+     SYNC_ARGS=()
+     if "$CTX" sync --help 2>/dev/null | grep -q -- '--instructions'; then
+       SYNC_ARGS+=(--instructions)
+     fi
+     if [ "$HAS_WORKFLOWS" = "true" ] && "$CTX" sync --help 2>/dev/null | grep -q -- '--workflows'; then
+       SYNC_ARGS+=(--workflows)
+     fi
+     "$CTX" sync "${SYNC_ARGS[@]}"
+     ```
+     Pass `--harnesses <comma-joined installed_harnesses> --save` only if `installed_harnesses` is non-empty and `[sync]` was not yet saved in `.context/config.toml` (or the user asked to change harnesses).
+   - If `installed_hook_harnesses` is non-empty **or** `has_git_pre_push` is `true`, and `"$CTX" hook --help >/dev/null 2>&1` succeeds, refresh `.context/hooks/ctx-hook.sh`, existing hook JSON files, and/or `.git/hooks/pre-push` in place:
+     ```bash
+     "$CTX" hooks [--harnesses <comma-joined installed_hook_harnesses>] [--with-stop] [--git-pre-push]
+     ```
+     Pass `--harnesses <comma-joined installed_hook_harnesses>` only when `installed_hook_harnesses` is non-empty, `--with-stop` when `hooks_include_stop` is `true`, and `--git-pre-push` when `has_git_pre_push` is `true`.
+4. **Step U4 — Re-pin & restore private CI auth**:
+   ```bash
+   python3 SKILL_DIR/scripts/install_helper.py post-init \
+     --pin \
+     [--install-source <user-ref-or-upgrade_source>] \
+     [--default-branch <default_branch>] \
+     [--private-source-secret <private_source_secret>] \
+     [--token-env <TOKEN_ENV>] \
+     [--check-hooks]
+   ```
+   **Important:** Always pass `--private-source-secret <private_source_secret>` whenever `inspect` reported one—`ctx sync --workflows` re-renders public workflow templates first, so `post-init` must restore private checkout steps, `AGENT_CONTEXT_REF`, and `Static unprivileged PR checks`. Pass `--check-hooks` whenever `workflows_check_hooks` is `true` or `installed_hook_harnesses` is non-empty.
+5. **Step U5 — Skip redundant GitHub settings**: Skip `sync-ci-secret`, `enable-actions-pr`, and `sync-llm-secret` unless the user explicitly requested them, is newly switching to private CI, or is newly adding workflows.
+6. **Step U6 — Validate, handle no-op, commit & open PR**:
+   - Run the Step 6 validation and smoke checks (`--check-anchors --check-hooks --exec-hook-smoke` + `.agents/skills/agent-context/scripts/ctx --version`).
+   - If `git -C "$REPO_ROOT" status --porcelain` is empty, report that the repository is already up to date at `<short-sha>` (and switch back / remove the empty `chore/update-agent-context` branch if you created one).
+   - Otherwise stage only the updated `agent-context` files, commit (`chore: update agent-context to <new-short-sha>`), push (`git -C "$REPO_ROOT" push -u origin HEAD`), and open a PR against `default_branch` summarizing `<old-short-sha> -> <new-short-sha>` and which templates, hooks, and workflows changed.
+
+## Step 1 — Confirm configuration (fresh install; ask only when needed)
 
 Propose sensible defaults from `inspect` and ask the user only for choices that are ambiguous or invasive:
 
@@ -48,17 +103,17 @@ Propose sensible defaults from `inspect` and ask the user only for choices that 
 
 ## Step 2 — Ensure the `ctx` CLI is available
 
-Locate an existing `agent-context` CLI or install it into an isolated cache venv (`~/.cache/agent-context/venv` by default):
+Locate an existing `agent-context` CLI or install it into an isolated cache venv (`~/.cache/agent-context/venv` by default; pass `--upgrade` when updating an existing installation per **Update mode**):
 
 ```bash
-CTX="$(python3 SKILL_DIR/scripts/install_helper.py ensure-ctx)"
+CTX="$(python3 SKILL_DIR/scripts/install_helper.py ensure-ctx [--upgrade])"
 ```
 
 - Pass `--source <git-url-or-local-checkout>` if installing from a local checkout or custom fork.
 - For private `git+https://github.com/...` sources, `ensure-ctx` automatically reads `$AGENT_CONTEXT_TOKEN` (override with `--token-env <VAR>`, or pass `--token-env ""` to disable) and clones into a temporary directory via `http.<url>.extraHeader` with `GIT_TERMINAL_PROMPT=0` before running `pip install` locally with secret and `GIT_CONFIG_*` environment variables unset (without touching `~/.gitconfig`).
 - **Never** add `agent-context` to the target repository's `pyproject.toml`, `requirements.txt`, or project virtualenv.
 
-## Step 3 — Initialize or update the repository
+## Step 3 — Initialize the repository (fresh install; use Update mode for existing repos)
 
 If `is_git_repo` is true, `github_repo` is set, and `current_branch` equals `default_branch` (or is empty / detached HEAD), create and switch to a dedicated branch before writing files (unless the user asked to work directly on the current branch):
 
@@ -76,11 +131,7 @@ For a **fresh repository** (`already_initialized: false`):
 "$CTX" init --medium <medium> --harnesses <harnesses> [--repo "<owner/repo>"] [--no-workflows]
 ```
 
-For an **already-initialized repository** (`already_initialized: true`):
-
-```bash
-"$CTX" sync --harnesses <harnesses> --save
-```
+If updating an **already-initialized repository** (`already_initialized: true`), follow **Update mode** above (`ensure-ctx --upgrade` → `ctx sync` with `--instructions`/`--workflows` → `ctx hooks` → `post-init --pin`).
 
 Then run `post-init` (pass `--pin` when CI workflows are enabled) to resolve and pin the 40-char commit SHA (stored in `AGENT_CONTEXT_SOURCE` for public repos, or `AGENT_CONTEXT_REF` + pinned `actions/checkout` when `--private-source-secret` is set), rewrite legacy `ericlee88/agent-context` URLs to `techleek/agent-context`, align `default_branch` in `.context/config.toml`, `context-curate.yml` (`ref:` if present), and single-branch `context-validate.yml` (`on.push.branches`), harden `context-curate.yml` (`concurrency` group + step `env:` for `INPUT_PROVIDER` / `INPUT_DRY_RUN`), optionally add `--check-hooks` alongside `--check-anchors` in CI validation (`--check-hooks`, only when targeting `agent-context` builds that support it), add `permissions: contents: read` and checkout `persist-credentials: false` to `context-validate.yml`, clean up any stray `*.json.lock` hook lockfiles, add `.context/.session/` to `.gitignore`, sync `CTX_TOKEN_ENV` in `.agents/skills/agent-context/scripts/ctx`, and optionally wire fork-safe, fail-fast private CI auth:
 
