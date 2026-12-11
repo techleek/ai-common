@@ -491,7 +491,7 @@ class PostInitTests(HelperTestBase):
             encoding="utf-8"
         )
         self.assertIn("id: install-ctx", validate_text)
-        self.assertIn("IS_FORK_PR:", validate_text)
+        self.assertIn("IS_UNPRIVILEGED_PR:", validate_text)
         self.assertIn("if: steps.install-ctx.outputs.installed == 'true'", validate_text)
         # Both repo checkout and `Checkout agent-context CLI` set `persist-credentials: false`.
         self.assertEqual(validate_text.count("persist-credentials: false"), 2)
@@ -1293,6 +1293,7 @@ class PostInitTests(HelperTestBase):
         self.assertNotIn("AGENT_CONTEXT_SOURCE", curate_text)
         self.assertNotIn('pip install "https', curate_text)
         self.assertIn('echo "::error::Missing Actions secret AGENT_CONTEXT_TOKEN', curate_text)
+        self.assertNotIn("IS_UNPRIVILEGED_PR", curate_text)
         self.assertNotIn("IS_FORK_PR", curate_text)
         self.assertEqual(curate_text.count("pip install --quiet ./.agent-context-cli-src"), 1)
         self.assertNotIn("insteadOf", curate_text)
@@ -1304,12 +1305,12 @@ class PostInitTests(HelperTestBase):
         self.assertNotIn("AGENT_CONTEXT_SOURCE", val_text)
         self.assertIn("id: install-ctx", val_text)
         self.assertIn(
-            "IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}",
+            "IS_UNPRIVILEGED_PR: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]') }}",
             val_text,
         )
         self.assertIn('echo "installed=true" >> "$GITHUB_OUTPUT"', val_text)
-        self.assertIn('elif [ "${IS_FORK_PR:-false}" = "true" ]; then', val_text)
-        self.assertIn("::notice::Skipping agent-context validation on fork PR", val_text)
+        self.assertIn('elif [ "${IS_UNPRIVILEGED_PR:-false}" = "true" ]; then', val_text)
+        self.assertIn("::notice::Skipping full agent-context validation on unprivileged PR", val_text)
         self.assertIn('echo "installed=false" >> "$GITHUB_OUTPUT"', val_text)
         self.assertIn('echo "::error::Missing Actions secret AGENT_CONTEXT_TOKEN', val_text)
         self.assertEqual(val_text.count("if: steps.install-ctx.outputs.installed == 'true'"), 3)
@@ -1985,13 +1986,13 @@ class PostInitTests(HelperTestBase):
         )
         self.assertEqual(res_cur_ok.returncode, 0, res_cur_ok.stderr)
 
-        # 1b. Execute validate Check agent-context CLI token branches (missing non-fork, fork skip, present)
+        # 1b. Execute validate Check agent-context CLI token branches (missing non-fork, unprivileged skip, present)
         gh_out = self.tmp / "github_output"
         gh_out.write_text("", encoding="utf-8")
         res_missing = subprocess.run(
             ["bash", "-e"],
             input=check_script,
-            env={"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": str(gh_out), "IS_FORK_PR": "false"},
+            env={"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": str(gh_out), "IS_UNPRIVILEGED_PR": "false"},
             capture_output=True,
             text=True,
             check=False,
@@ -2003,13 +2004,13 @@ class PostInitTests(HelperTestBase):
         res_fork = subprocess.run(
             ["bash", "-e"],
             input=check_script,
-            env={"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": str(gh_out), "IS_FORK_PR": "true"},
+            env={"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": str(gh_out), "IS_UNPRIVILEGED_PR": "true"},
             capture_output=True,
             text=True,
             check=False,
         )
         self.assertEqual(res_fork.returncode, 0, res_fork.stderr)
-        self.assertIn("::notice::Skipping agent-context validation on fork PR", res_fork.stdout)
+        self.assertIn("::notice::Skipping full agent-context validation on unprivileged PR", res_fork.stdout)
         self.assertEqual(gh_out.read_text(encoding="utf-8").strip(), "installed=false")
 
         gh_out.write_text("", encoding="utf-8")
@@ -2019,7 +2020,7 @@ class PostInitTests(HelperTestBase):
             env={
                 "PATH": "/usr/bin:/bin",
                 "GITHUB_OUTPUT": str(gh_out),
-                "IS_FORK_PR": "false",
+                "IS_UNPRIVILEGED_PR": "false",
                 "CUSTOM_TOKEN": "ghp_secret_123",
             },
             capture_output=True,
@@ -2615,11 +2616,12 @@ class PostInitTests(HelperTestBase):
 
         curate_text = (self.repo / ".github/workflows/context-curate.yml").read_text(encoding="utf-8")
         validate_text = (self.repo / ".github/workflows/context-validate.yml").read_text(encoding="utf-8")
+        self.assertNotIn("Static unprivileged PR checks", curate_text)
         self.assertNotIn("Static fork PR checks (unprivileged)", curate_text)
-        self.assertIn("Static fork PR checks (unprivileged)", validate_text)
+        self.assertIn("Static unprivileged PR checks", validate_text)
         self.assertIn("if: steps.install-ctx.outputs.installed != 'true'", validate_text)
 
-        blk = validate_text.split("- name: Static fork PR checks (unprivileged)", 1)[1].split(
+        blk = validate_text.split("- name: Static unprivileged PR checks", 1)[1].split(
             "run: |\n", 1
         )[1]
         script_lines = []
@@ -2631,7 +2633,8 @@ class PostInitTests(HelperTestBase):
         syn = subprocess.run(["bash", "-n"], input=fork_script, capture_output=True, text=True, check=False)
         self.assertEqual(syn.returncode, 0, syn.stderr)
 
-        # Valid repo passes (scripts, symlinks, hook JSON commands)
+        # Valid repo passes (executable scripts, symlinks, hook JSON commands)
+        (self.repo / ".agents/skills/agent-context/scripts/ctx").chmod(0o755)
         hook_sh = self.repo / ".context/hooks/ctx-hook.sh"
         hook_sh.parent.mkdir(parents=True, exist_ok=True)
         hook_sh.write_text("#!/usr/bin/env bash\nprintf '{}'\n", encoding="utf-8")
@@ -2645,21 +2648,19 @@ class PostInitTests(HelperTestBase):
         (self.repo / "CLAUDE.md").symlink_to("AGENTS.md")
         (self.repo / ".cursor/rules").mkdir(parents=True, exist_ok=True)
         (self.repo / ".cursor/rules/ctx-shortlist.md").symlink_to("../../AGENTS.md")
-        (self.repo / ".agents/hooks.json").write_text(
-            json.dumps(
-                {
-                    "agent-context": {
-                        "SessionStart": [
-                            {
-                                "type": "command",
-                                "command": '"$(git rev-parse --show-toplevel)/.context/hooks/ctx-hook.sh"',
-                            }
-                        ]
-                    }
+        valid_hooks_json = json.dumps(
+            {
+                "agent-context": {
+                    "SessionStart": [
+                        {
+                            "type": "command",
+                            "command": '"$(git rev-parse --show-toplevel)/.context/hooks/ctx-hook.sh"',
+                        }
+                    ]
                 }
-            ),
-            encoding="utf-8",
+            }
         )
+        (self.repo / ".agents/hooks.json").write_text(valid_hooks_json, encoding="utf-8")
 
         res_ok = subprocess.run(
             ["bash", "-e"],
@@ -2681,6 +2682,15 @@ class PostInitTests(HelperTestBase):
         self.assertIn("bash -n failed", res_bad_sh.stderr)
         hook_sh.write_text(orig_hook, encoding="utf-8")
 
+        # Non-executable ctx-hook.sh fails (F5)
+        hook_sh.chmod(0o644)
+        res_noexec = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(res_noexec.returncode, 0)
+        self.assertIn("not executable", res_noexec.stderr)
+        hook_sh.chmod(0o755)
+
         # Escaping symlink fails
         (self.repo / "CLAUDE.md").unlink()
         (self.repo / "CLAUDE.md").symlink_to("/etc/passwd")
@@ -2691,6 +2701,49 @@ class PostInitTests(HelperTestBase):
         self.assertIn("resolves outside repo root", res_bad_sym.stderr)
         (self.repo / "CLAUDE.md").unlink()
         (self.repo / "CLAUDE.md").symlink_to("AGENTS.md")
+
+        # .cursor/rules as regular file fails (F5)
+        import shutil as _shutil
+
+        _shutil.rmtree(self.repo / ".cursor/rules")
+        (self.repo / ".cursor/rules").write_text("not a dir\n", encoding="utf-8")
+        res_bad_cr = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(res_bad_cr.returncode, 0)
+        self.assertIn(".cursor/rules: not a directory", res_bad_cr.stderr)
+        (self.repo / ".cursor/rules").unlink()
+        (self.repo / ".cursor/rules").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".cursor/rules/ctx-shortlist.md").symlink_to("../../AGENTS.md")
+
+        # Real .claude/skills/agent-context missing SKILL.md reports missing SKILL.md, not broken symlink (F5/F11)
+        (self.repo / ".claude/skills/agent-context").unlink()
+        (self.repo / ".claude/skills/agent-context").mkdir(parents=True)
+        res_missing_md = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(res_missing_md.returncode, 0)
+        self.assertIn("missing SKILL.md", res_missing_md.stderr)
+        self.assertNotIn("broken symlink", res_missing_md.stderr)
+
+        # .claude/skills/agent-context/SKILL.md as directory fails (F5)
+        (self.repo / ".claude/skills/agent-context/SKILL.md").mkdir()
+        res_dir_md = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(res_dir_md.returncode, 0)
+        self.assertIn("not a regular file", res_dir_md.stderr)
+        _shutil.rmtree(self.repo / ".claude/skills/agent-context")
+        (self.repo / ".claude/skills/agent-context").symlink_to("../../.agents/skills/agent-context")
+
+        # Non-dict JSON in .claude/settings.json fails (F5)
+        (self.repo / ".claude/settings.json").write_text("[]\n", encoding="utf-8")
+        res_bad_dict = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(res_bad_dict.returncode, 0)
+        self.assertIn("top-level JSON value must be an object", res_bad_dict.stderr)
+        (self.repo / ".claude/settings.json").unlink()
 
         # Broken hook JSON sh -n syntax fails
         (self.repo / ".agents/hooks.json").write_text(
@@ -2710,11 +2763,26 @@ class PostInitTests(HelperTestBase):
         )
         self.assertNotEqual(res_bad_cmd.returncode, 0)
         self.assertIn("sh -n failed", res_bad_cmd.stderr)
+        (self.repo / ".agents/hooks.json").write_text(valid_hooks_json, encoding="utf-8")
 
-        # Legacy 3-step workflow (without step4) upgrades cleanly when re-running post-init, and re-run is idempotent
+        # Missing bash/sh on PATH fails explicitly (F11)
+        py_code = fork_script.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        res_noshells = subprocess.run(
+            [sys.executable, "-c", py_code],
+            cwd=self.repo,
+            env={"PATH": ""},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_noshells.returncode, 0)
+        self.assertIn("bash not found on PATH", res_noshells.stderr)
+        self.assertIn("sh not found on PATH", res_noshells.stderr)
+
+        # Legacy 3-step workflow (without step4) and v5 named workflow both upgrade cleanly and idempotently
         validate_wf = self.repo / ".github/workflows/context-validate.yml"
         legacy_3step = (
-            validate_text.split("\n      - name: Static fork PR checks (unprivileged)")[0]
+            validate_text.split("\n      - name: Static unprivileged PR checks")[0]
             + "\n\n      - name: Validate"
             + validate_text.split("\n      - name: Validate")[1]
         )
@@ -2729,8 +2797,24 @@ class PostInitTests(HelperTestBase):
         self.assertEqual(rc2, 0, err2)
         self.assertIn(".github/workflows/context-validate.yml", out2)
         upgraded = validate_wf.read_text(encoding="utf-8")
-        self.assertEqual(upgraded.count("Static fork PR checks (unprivileged)"), 1)
+        self.assertEqual(upgraded.count("Static unprivileged PR checks"), 1)
+        self.assertNotIn("Static fork PR checks (unprivileged)", upgraded)
         self.assertIn(f'AGENT_CONTEXT_REF: "{sha2}"', upgraded)
+
+        v5_named = upgraded.replace("Static unprivileged PR checks", "Static fork PR checks (unprivileged)")
+        validate_wf.write_text(v5_named, encoding="utf-8")
+        rc_v5, out_v5, err_v5 = self.run_helper(
+            "post-init",
+            "--repo-root",
+            str(self.repo),
+            "--install-source",
+            f"git+https://github.com/techleek/agent-context.git@{sha2}",
+        )
+        self.assertEqual(rc_v5, 0, err_v5)
+        self.assertIn(".github/workflows/context-validate.yml", out_v5)
+        upgraded_v5 = validate_wf.read_text(encoding="utf-8")
+        self.assertEqual(upgraded_v5.count("Static unprivileged PR checks"), 1)
+        self.assertNotIn("Static fork PR checks (unprivileged)", upgraded_v5)
 
         rc3, out3, err3 = self.run_helper(
             "post-init",
