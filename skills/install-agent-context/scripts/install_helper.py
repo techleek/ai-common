@@ -82,6 +82,19 @@ LLM_PROVIDER_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
 EXIT_NO_LLM_KEY = 3
 SESSION_START_CMD = ".context/hooks/session-start.sh"
 STOP_GATE_CMD = ".context/hooks/stop-gate.sh"
+CTX_HOOK_CMD = ".context/hooks/ctx-hook.sh"
+DEFAULT_SKILL_PATH = ".agents/skills/agent-context/SKILL.md"
+WORKFLOW_RELS: tuple[str, str] = (
+    ".github/workflows/context-curate.yml",
+    ".github/workflows/context-validate.yml",
+)
+HOOK_HARNESS_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("claude", ".claude/settings.json", (CTX_HOOK_CMD, SESSION_START_CMD, STOP_GATE_CMD)),
+    ("antigravity", ".agents/hooks.json", (CTX_HOOK_CMD,)),
+    ("cursor", ".cursor/hooks.json", (CTX_HOOK_CMD,)),
+    ("codex", ".codex/hooks.json", (CTX_HOOK_CMD,)),
+)
+WRAPPER_INSTALL_SOURCE_RE = re.compile(r"\$\{CTX_INSTALL_SOURCE:-([^}]+)\}")
 URL_PREFIXES = ("git+", "http://", "https://", "ssh://", "file://")
 SECRET_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 GITHUB_SLUG_RE = re.compile(r"^(?P<owner>[A-Za-z0-9._-]+)/(?P<repo>[A-Za-z0-9._-]+)$")
@@ -430,7 +443,7 @@ def _detect_current_branch(repo_root: Path) -> str:
 # inspect
 # --------------------------------------------------------------------------- #
 def _redact_url_userinfo(value: str) -> str:
-    return re.sub(r"(https?://)[^@\s/]+@", r"\1***@", value)
+    return re.sub(r"(https?://)[^\s/]+@", r"\1***@", value)
 
 
 def _extract_pin_sha(source: str) -> str:
@@ -484,13 +497,15 @@ def _json_has_stop_hook(data: dict[str, Any], harness: str) -> bool:
     stop_entries = container.get(event_key)
     if stop_entries is None:
         return False
-    return _json_has_hook_markers(stop_entries, (".context/hooks/ctx-hook.sh", STOP_GATE_CMD))
+    return _json_has_hook_markers(stop_entries, (CTX_HOOK_CMD, STOP_GATE_CMD))
 
 
-def _inspect_installation(repo_root: Path, existing_files: dict[str, bool]) -> dict[str, Any]:
+def _inspect_config_and_harnesses(
+    repo_root: Path, existing_files: dict[str, bool]
+) -> tuple[str, list[str], str]:
     llm_provider = ""
     installed_harnesses: list[str] | None = None
-    skill_path_rel = ".agents/skills/agent-context/SKILL.md"
+    skill_path_rel = DEFAULT_SKILL_PATH
 
     cfg_path, cfg_err = _check_contained_path(repo_root, ".context/config.toml")
     if cfg_err is None and cfg_path is not None and cfg_path.is_file():
@@ -522,19 +537,34 @@ def _inspect_installation(repo_root: Path, existing_files: dict[str, bool]) -> d
             inferred.append("claude")
         if existing_files.get(".cursor/rules"):
             inferred.append("cursor")
-        if existing_files.get(".agents/skills/agent-context/SKILL.md"):
+        if existing_files.get(DEFAULT_SKILL_PATH):
             inferred.append("skill")
         installed_harnesses = inferred
 
+    return llm_provider, installed_harnesses, skill_path_rel
+
+
+def _resolve_git_pre_push_path(repo_root: Path, *, is_git: bool) -> Path:
+    if is_git:
+        try:
+            proc = _run(
+                ["git", "-C", str(repo_root), "rev-parse", "--git-path", "hooks/pre-push"],
+                timeout=10,
+            )
+            if proc.returncode == 0:
+                raw_path = proc.stdout.strip()
+                if raw_path:
+                    cand = Path(raw_path)
+                    return cand if cand.is_absolute() else (repo_root / cand)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return repo_root / ".git" / "hooks" / "pre-push"
+
+
+def _inspect_hooks(repo_root: Path, *, is_git: bool) -> tuple[list[str], bool, bool]:
     installed_hook_harnesses: list[str] = []
     hooks_include_stop = False
-    hook_specs = (
-        ("claude", ".claude/settings.json", (".context/hooks/ctx-hook.sh", SESSION_START_CMD, STOP_GATE_CMD)),
-        ("antigravity", ".agents/hooks.json", (".context/hooks/ctx-hook.sh",)),
-        ("cursor", ".cursor/hooks.json", (".context/hooks/ctx-hook.sh",)),
-        ("codex", ".codex/hooks.json", (".context/hooks/ctx-hook.sh",)),
-    )
-    for harness, rel, markers in hook_specs:
+    for harness, rel, markers in HOOK_HARNESS_SPECS:
         hpath, herr = _check_contained_path(repo_root, rel)
         if herr is not None or hpath is None or not hpath.is_file():
             continue
@@ -550,7 +580,7 @@ def _inspect_installation(repo_root: Path, existing_files: dict[str, bool]) -> d
                 hooks_include_stop = True
 
     has_git_pre_push = False
-    pre_push = repo_root / ".git" / "hooks" / "pre-push"
+    pre_push = _resolve_git_pre_push_path(repo_root, is_git=is_git)
     try:
         if pre_push.is_file() and not pre_push.is_symlink():
             has_git_pre_push = "# ctx-session-gate" in pre_push.read_text(
@@ -559,11 +589,12 @@ def _inspect_installation(repo_root: Path, existing_files: dict[str, bool]) -> d
     except OSError:
         has_git_pre_push = False
 
+    return installed_hook_harnesses, hooks_include_stop, has_git_pre_push
+
+
+def _inspect_workflows_and_pin(repo_root: Path, skill_path_rel: str) -> dict[str, Any]:
     wf_texts: dict[str, str] = {}
-    for wf_rel in (
-        ".github/workflows/context-curate.yml",
-        ".github/workflows/context-validate.yml",
-    ):
+    for wf_rel in WORKFLOW_RELS:
         wpath, werr = _check_contained_path(repo_root, wf_rel)
         if werr is not None or wpath is None or not wpath.is_file():
             continue
@@ -598,15 +629,17 @@ def _inspect_installation(repo_root: Path, existing_files: dict[str, bool]) -> d
                 wrapper_txt = wrapper_path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 wrapper_txt = ""
-            src_m = re.search(r"\$\{CTX_INSTALL_SOURCE:-([^}]+)\}", wrapper_txt)
+            src_m = WRAPPER_INSTALL_SOURCE_RE.search(wrapper_txt)
             if src_m:
                 wrapper_source = src_m.group(1).strip()
 
-    wrapper_pin = _extract_pin_sha(wrapper_source)
-    workflow_pins = [p for src in workflow_sources if (p := _extract_pin_sha(src))]
-    all_pins = {p for p in (wrapper_pin, *workflow_pins) if p}
-    pin_mismatch = len(all_pins) > 1
+    present_sources = [src for src in (wrapper_source, *workflow_sources) if src]
+    present_pins = [_extract_pin_sha(src) for src in present_sources]
+    non_empty_pins = {p for p in present_pins if p}
+    has_unpinned = any(not p for p in present_pins)
+    pin_mismatch = len(non_empty_pins) > 1 or (bool(non_empty_pins) and has_unpinned)
 
+    wrapper_pin = _extract_pin_sha(wrapper_source)
     pinned_wf_source = next((src for src in workflow_sources if _extract_pin_sha(src)), "")
     if wrapper_pin:
         chosen_source = wrapper_source
@@ -624,11 +657,6 @@ def _inspect_installation(repo_root: Path, existing_files: dict[str, bool]) -> d
     upgrade_source = _derive_upgrade_source(current_install_source)
 
     return {
-        "llm_provider": llm_provider,
-        "installed_harnesses": installed_harnesses,
-        "installed_hook_harnesses": installed_hook_harnesses,
-        "hooks_include_stop": hooks_include_stop,
-        "has_git_pre_push": has_git_pre_push,
         "has_workflows": has_workflows,
         "private_source_secret": private_source_secret,
         "workflows_check_hooks": workflows_check_hooks,
@@ -636,6 +664,29 @@ def _inspect_installation(repo_root: Path, existing_files: dict[str, bool]) -> d
         "current_pin": current_pin,
         "pin_mismatch": pin_mismatch,
         "upgrade_source": upgrade_source,
+    }
+
+
+def _inspect_installation(
+    repo_root: Path,
+    existing_files: dict[str, bool],
+    *,
+    is_git: bool = False,
+) -> dict[str, Any]:
+    llm_provider, installed_harnesses, skill_path_rel = _inspect_config_and_harnesses(
+        repo_root, existing_files
+    )
+    installed_hook_harnesses, hooks_include_stop, has_git_pre_push = _inspect_hooks(
+        repo_root, is_git=is_git
+    )
+    wf_info = _inspect_workflows_and_pin(repo_root, skill_path_rel)
+    return {
+        "llm_provider": llm_provider,
+        "installed_harnesses": installed_harnesses,
+        "installed_hook_harnesses": installed_hook_harnesses,
+        "hooks_include_stop": hooks_include_stop,
+        "has_git_pre_push": has_git_pre_push,
+        **wf_info,
     }
 
 
@@ -654,9 +705,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         ".codex/hooks.json",
         ".gitignore",
         ".cursor/rules",
-        ".agents/skills/agent-context/SKILL.md",
-        ".github/workflows/context-curate.yml",
-        ".github/workflows/context-validate.yml",
+        DEFAULT_SKILL_PATH,
+        *WORKFLOW_RELS,
     ]
     existing_files: dict[str, bool] = {}
     for rel in tracked_paths:
@@ -678,7 +728,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "current_branch": _detect_current_branch(repo_root) if is_git else "",
         "dirty": _is_dirty(repo_root) if is_git else False,
         "already_initialized": (repo_root / ".context" / "config.toml").exists(),
-        **_inspect_installation(repo_root, existing_files),
+        **_inspect_installation(repo_root, existing_files, is_git=is_git),
         "existing_files": existing_files,
         "claude_md_is_symlink": (repo_root / "CLAUDE.md").is_symlink(),
         "agents_md_chars": agents_chars,

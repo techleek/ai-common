@@ -4697,14 +4697,15 @@ class UpdateModeTests(HelperTestBase):
             self.assertIn("--force-reinstall", pip_priv[0][0])
             self.assertIn("AGENT_CONTEXT_TOKEN", pip_priv[0][2] or set())
 
-    def test_inspect_reports_installation_metadata_pins_hooks_and_secrets(self):
-        sha1 = "1" * 40
-        sha2 = "2" * 40
+    def _init_git_repo(self, target: Path) -> None:
+        git(target, "init", "-q", "-b", "main")
+        (target / "README.md").write_text("hello\n", encoding="utf-8")
+        git(target, "add", "README.md")
+        git(target, "commit", "-qm", "init")
 
-        git(self.repo, "init", "-q", "-b", "main")
-        (self.repo / "README.md").write_text("hello\n", encoding="utf-8")
-        git(self.repo, "add", "README.md")
-        git(self.repo, "commit", "-qm", "init")
+    def test_inspect_reports_config_hooks_private_workflows_and_pins(self):
+        sha1 = "1" * 40
+        self._init_git_repo(self.repo)
 
         (self.repo / ".context").mkdir()
         (self.repo / ".context/config.toml").write_text(
@@ -4723,31 +4724,28 @@ class UpdateModeTests(HelperTestBase):
         wrapper_dir = self.repo / ".agents/skills/agent-context/scripts"
         wrapper_dir.mkdir(parents=True)
         (self.repo / ".agents/skills/agent-context/SKILL.md").write_text("# Skill\n", encoding="utf-8")
-        wrapper_path = wrapper_dir / "ctx"
         pinned_src1 = f"git+https://github.com/techleek/agent-context.git@{sha1}"
-        wrapper_path.write_text(
+        (wrapper_dir / "ctx").write_text(
             f'#!/usr/bin/env bash\nINSTALL_SOURCE="${{CTX_INSTALL_SOURCE:-{pinned_src1}}}"\nTOKEN_ENV="${{CTX_TOKEN_ENV-AGENT_CONTEXT_TOKEN}}"\n',
             encoding="utf-8",
         )
 
         wf_dir = self.repo / ".github/workflows"
         wf_dir.mkdir(parents=True)
-        private_wf_tpl = (
+        (wf_dir / "context-validate.yml").write_text(
             "name: Validate\n"
             "env:\n"
-            '  AGENT_CONTEXT_REF: "{sha}"\n'
+            f'  AGENT_CONTEXT_REF: "{sha1}"\n'
             "jobs:\n"
             "  validate:\n"
             "    steps:\n"
             "      - name: Checkout agent-context CLI\n"
             "        with:\n"
             '          repository: "techleek/agent-context"\n'
-            '          token: "${{{{ secrets.AGENT_CONTEXT_TOKEN }}}}"\n'
+            '          token: "${{ secrets.AGENT_CONTEXT_TOKEN }}"\n'
             "      - name: Validate\n"
-            "        run: ctx validate --check-anchors --check-hooks\n"
-        )
-        (wf_dir / "context-validate.yml").write_text(
-            private_wf_tpl.format(sha=sha1), encoding="utf-8"
+            "        run: ctx validate --check-anchors --check-hooks\n",
+            encoding="utf-8",
         )
         (wf_dir / "context-curate.yml").write_text(
             "name: Curate\n"
@@ -4819,48 +4817,94 @@ class UpdateModeTests(HelperTestBase):
         self.assertFalse(data["pin_mismatch"])
         self.assertEqual(data["upgrade_source"], "")
 
-        # Mismatched workflow pin -> pin_mismatch True
-        (wf_dir / "context-validate.yml").write_text(
-            private_wf_tpl.format(sha=sha2), encoding="utf-8"
-        )
-        rc_mm, out_mm, err_mm = self.run_helper("inspect", "--repo-root", str(self.repo))
-        self.assertEqual(rc_mm, 0, err_mm)
-        self.assertTrue(json.loads(out_mm)["pin_mismatch"])
+    def test_inspect_pin_mismatch_for_different_and_partially_pinned_sources(self):
+        sha1 = "1" * 40
+        sha2 = "2" * 40
+        wrapper_dir = self.repo / ".agents/skills/agent-context/scripts"
+        wrapper_dir.mkdir(parents=True)
+        wrapper_path = wrapper_dir / "ctx"
+        wf_dir = self.repo / ".github/workflows"
+        wf_dir.mkdir(parents=True)
+        val_wf = wf_dir / "context-validate.yml"
 
-        # Custom fork with pinned SHA + subdirectory strips SHA cleanly into upgrade_source
-        fork_pinned = f"git+https://github.com/myfork/agent-context.git@{sha1}#subdirectory=pkg"
+        # 1. Two distinct pinned SHAs
         wrapper_path.write_text(
-            f'INSTALL_SOURCE="${{CTX_INSTALL_SOURCE:-{fork_pinned}}}"\n', encoding="utf-8"
+            f'INSTALL_SOURCE="${{CTX_INSTALL_SOURCE:-git+https://github.com/techleek/agent-context.git@{sha1}}}"\n',
+            encoding="utf-8",
         )
-        rc_fk, out_fk, _ = self.run_helper("inspect", "--repo-root", str(self.repo))
-        data_fk = json.loads(out_fk)
-        self.assertEqual(data_fk["current_pin"], sha1)
-        self.assertEqual(
-            data_fk["upgrade_source"],
-            "git+https://github.com/myfork/agent-context.git#subdirectory=pkg",
+        val_wf.write_text(
+            f'env:\n  AGENT_CONTEXT_SOURCE: "git+https://github.com/techleek/agent-context.git@{sha2}"\n',
+            encoding="utf-8",
         )
+        rc, out, err = self.run_helper("inspect", "--repo-root", str(self.repo))
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out)["pin_mismatch"])
 
-        # Non-SHA tag ref preserves @v0.2.0 and leaves current_pin empty
-        (wf_dir / "context-validate.yml").write_text("name: V\n", encoding="utf-8")
-        (wf_dir / "context-curate.yml").write_text("name: C\n", encoding="utf-8")
-        tag_src = "git+https://github.com/myfork/agent-context.git@v0.2.0"
+        # 2. Pinned wrapper + unpinned workflow -> pin_mismatch True
+        val_wf.write_text(
+            'env:\n  AGENT_CONTEXT_SOURCE: "git+https://github.com/techleek/agent-context.git"\n',
+            encoding="utf-8",
+        )
+        rc2, out2, err2 = self.run_helper("inspect", "--repo-root", str(self.repo))
+        self.assertEqual(rc2, 0, err2)
+        self.assertTrue(json.loads(out2)["pin_mismatch"])
+
+        # 3. Unpinned wrapper + pinned workflow -> pin_mismatch True and current_pin falls back to workflow
         wrapper_path.write_text(
-            f'INSTALL_SOURCE="${{CTX_INSTALL_SOURCE:-{tag_src}}}"\n', encoding="utf-8"
+            'INSTALL_SOURCE="${CTX_INSTALL_SOURCE:-git+https://github.com/techleek/agent-context.git}"\n',
+            encoding="utf-8",
         )
-        rc_tag, out_tag, _ = self.run_helper("inspect", "--repo-root", str(self.repo))
-        data_tag = json.loads(out_tag)
-        self.assertEqual(data_tag["current_pin"], "")
-        self.assertEqual(data_tag["upgrade_source"], tag_src)
-
-        # Legacy repo pinned to SHA normalizes upgrade_source to ""
-        legacy_pinned = f"git+https://github.com/ericlee88/agent-context.git@{sha1}"
-        wrapper_path.write_text(
-            f'INSTALL_SOURCE="${{CTX_INSTALL_SOURCE:-{legacy_pinned}}}"\n', encoding="utf-8"
+        val_wf.write_text(
+            f'env:\n  AGENT_CONTEXT_SOURCE: "git+https://github.com/techleek/agent-context.git@{sha2}"\n',
+            encoding="utf-8",
         )
-        rc_leg, out_leg, _ = self.run_helper("inspect", "--repo-root", str(self.repo))
-        self.assertEqual(json.loads(out_leg)["upgrade_source"], "")
+        rc3, out3, err3 = self.run_helper("inspect", "--repo-root", str(self.repo))
+        self.assertEqual(rc3, 0, err3)
+        data3 = json.loads(out3)
+        self.assertTrue(data3["pin_mismatch"])
+        self.assertEqual(data3["current_pin"], sha2)
 
-        # Public workflows + scripts/ctx CTX_TOKEN_ENV must NOT report private_source_secret
+    def test_inspect_upgrade_source_for_custom_fork_tags_and_legacy_slug(self):
+        sha1 = "1" * 40
+        wrapper_dir = self.repo / ".agents/skills/agent-context/scripts"
+        wrapper_dir.mkdir(parents=True)
+        wrapper_path = wrapper_dir / "ctx"
+
+        cases = [
+            (
+                f"git+https://github.com/myfork/agent-context.git@{sha1}#subdirectory=pkg",
+                sha1,
+                "git+https://github.com/myfork/agent-context.git#subdirectory=pkg",
+            ),
+            (
+                "git+https://github.com/myfork/agent-context.git@v0.2.0",
+                "",
+                "git+https://github.com/myfork/agent-context.git@v0.2.0",
+            ),
+            (
+                f"git+https://github.com/ericlee88/agent-context.git@{sha1}",
+                sha1,
+                "",
+            ),
+        ]
+        for raw_source, expected_pin, expected_upgrade in cases:
+            with self.subTest(raw_source=raw_source):
+                wrapper_path.write_text(
+                    f'INSTALL_SOURCE="${{CTX_INSTALL_SOURCE:-{raw_source}}}"\n', encoding="utf-8"
+                )
+                rc, out, err = self.run_helper("inspect", "--repo-root", str(self.repo))
+                self.assertEqual(rc, 0, err)
+                data = json.loads(out)
+                self.assertEqual(data["current_pin"], expected_pin)
+                self.assertEqual(data["upgrade_source"], expected_upgrade)
+
+    def test_inspect_public_workflows_ignore_wrapper_token_env(self):
+        sha1 = "1" * 40
+        wrapper_dir = self.repo / ".agents/skills/agent-context/scripts"
+        wrapper_dir.mkdir(parents=True)
+        wf_dir = self.repo / ".github/workflows"
+        wf_dir.mkdir(parents=True)
+
         (wf_dir / "context-validate.yml").write_text(
             f'env:\n  AGENT_CONTEXT_SOURCE: "git+https://github.com/techleek/agent-context.git@{sha1}"\n',
             encoding="utf-8",
@@ -4869,33 +4913,174 @@ class UpdateModeTests(HelperTestBase):
             f'env:\n  AGENT_CONTEXT_SOURCE: "git+https://github.com/techleek/agent-context.git@{sha1}"\n',
             encoding="utf-8",
         )
-        wrapper_path.write_text(
+        (wrapper_dir / "ctx").write_text(
             f'INSTALL_SOURCE="${{CTX_INSTALL_SOURCE:-git+https://github.com/techleek/agent-context.git@{sha1}}}"\n'
             'TOKEN_ENV="${CTX_TOKEN_ENV-AGENT_CONTEXT_TOKEN}"\n',
             encoding="utf-8",
         )
-        rc_pub, out_pub, _ = self.run_helper("inspect", "--repo-root", str(self.repo))
-        self.assertEqual(json.loads(out_pub)["private_source_secret"], "")
+        rc, out, err = self.run_helper("inspect", "--repo-root", str(self.repo))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["private_source_secret"], "")
 
-        # Redacts embedded credentials, tolerates malformed config/JSON, and ignores symlinks
-        cred_src = f"https://user:supersecret@example.com/agent-context.git@{sha1}"
-        wrapper_path.write_text(
+    def test_inspect_redacts_credentials_including_at_in_password_and_tolerates_bad_files(self):
+        sha1 = "1" * 40
+        (self.repo / ".context").mkdir()
+        (self.repo / ".context/config.toml").write_text("=broken toml[", encoding="utf-8")
+        (self.repo / ".claude").mkdir()
+        (self.repo / ".claude/settings.json").write_text("{bad json", encoding="utf-8")
+        (self.repo / ".agents").mkdir()
+        (self.repo / ".agents/hooks.json").write_text(
+            json.dumps(
+                {
+                    "agent-context": {
+                        "SessionStart": [
+                            {"type": "command", "command": ".context/hooks/ctx-hook.sh"}
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        wrapper_dir = self.repo / ".agents/skills/agent-context/scripts"
+        wrapper_dir.mkdir(parents=True)
+        cred_src = f"https://user:p@ssword!secret@example.com/agent-context.git@{sha1}"
+        (wrapper_dir / "ctx").write_text(
             f'INSTALL_SOURCE="${{CTX_INSTALL_SOURCE:-{cred_src}}}"\n', encoding="utf-8"
         )
-        (self.repo / ".context/config.toml").write_text("=broken toml[", encoding="utf-8")
-        (self.repo / ".claude/settings.json").write_text("{bad json", encoding="utf-8")
+
         outside_wf = self.tmp / "outside.yml"
         outside_wf.write_text("token: ${{ secrets.LEAKED_OUTSIDE }}\n", encoding="utf-8")
-        (wf_dir / "context-validate.yml").unlink()
+        wf_dir = self.repo / ".github/workflows"
+        wf_dir.mkdir(parents=True)
         (wf_dir / "context-validate.yml").symlink_to(outside_wf)
-        rc_bad, out_bad, err_bad = self.run_helper("inspect", "--repo-root", str(self.repo))
-        self.assertEqual(rc_bad, 0, err_bad)
-        self.assertNotIn("supersecret", out_bad)
-        self.assertNotIn("LEAKED_OUTSIDE", out_bad)
-        data_bad = json.loads(out_bad)
-        self.assertIn("https://***@example.com/agent-context.git", data_bad["current_install_source"])
-        self.assertEqual(data_bad["private_source_secret"], "")
-        self.assertEqual(data_bad["installed_hook_harnesses"], ["antigravity"])
+
+        rc, out, err = self.run_helper("inspect", "--repo-root", str(self.repo))
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("p@ssword", out)
+        self.assertNotIn("secret@", out)
+        self.assertNotIn("LEAKED_OUTSIDE", out)
+        data = json.loads(out)
+        self.assertEqual(
+            data["current_install_source"],
+            f"https://***@example.com/agent-context.git@{sha1}",
+        )
+        self.assertEqual(data["private_source_secret"], "")
+        self.assertEqual(data["installed_hook_harnesses"], ["antigravity"])
+
+    def test_inspect_infers_harnesses_without_sync_section_and_uses_custom_skill_path(self):
+        sha1 = "1" * 40
+        (self.repo / ".context").mkdir()
+        (self.repo / ".context/config.toml").write_text('[medium]\ntype = "local"\n', encoding="utf-8")
+        (self.repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+        (self.repo / "CLAUDE.md").symlink_to("AGENTS.md")
+        (self.repo / ".cursor/rules").mkdir(parents=True)
+        (self.repo / ".agents/skills/agent-context").mkdir(parents=True)
+        (self.repo / ".agents/skills/agent-context/SKILL.md").write_text("# Skill\n", encoding="utf-8")
+
+        rc, out, err = self.run_helper("inspect", "--repo-root", str(self.repo))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["installed_harnesses"], ["claude", "cursor", "skill"])
+
+        # Custom sync.skill_path resolves pin from custom location
+        custom_scripts = self.repo / "custom/skill/scripts"
+        custom_scripts.mkdir(parents=True)
+        (custom_scripts / "ctx").write_text(
+            f'INSTALL_SOURCE="${{CTX_INSTALL_SOURCE:-git+https://github.com/techleek/agent-context.git@{sha1}}}"\n',
+            encoding="utf-8",
+        )
+        (self.repo / ".context/config.toml").write_text(
+            "[sync]\n"
+            "skill_bundle = true\n"
+            'skill_path = "custom/skill/SKILL.md"\n',
+            encoding="utf-8",
+        )
+        rc2, out2, err2 = self.run_helper("inspect", "--repo-root", str(self.repo))
+        self.assertEqual(rc2, 0, err2)
+        data2 = json.loads(out2)
+        self.assertEqual(data2["installed_harnesses"], ["skill"])
+        self.assertEqual(data2["current_pin"], sha1)
+
+    def test_inspect_detects_cursor_codex_legacy_claude_hooks_and_worktree_pre_push(self):
+        # 1. Cursor lower-case "stop" + Codex "Stop" + Legacy Claude command markers
+        (self.repo / ".cursor").mkdir()
+        (self.repo / ".cursor/hooks.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "hooks": {
+                        "beforeShellExecution": [{"command": ".context/hooks/ctx-hook.sh"}],
+                        "stop": [{"command": ".context/hooks/ctx-hook.sh"}],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_cur, out_cur, err_cur = self.run_helper("inspect", "--repo-root", str(self.repo))
+        self.assertEqual(rc_cur, 0, err_cur)
+        data_cur = json.loads(out_cur)
+        self.assertEqual(data_cur["installed_hook_harnesses"], ["cursor"])
+        self.assertTrue(data_cur["hooks_include_stop"])
+
+        (self.repo / ".cursor/hooks.json").unlink()
+        (self.repo / ".codex").mkdir()
+        (self.repo / ".codex/hooks.json").write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "SessionStart": [{"hooks": [{"command": ".context/hooks/ctx-hook.sh"}]}],
+                        "Stop": [{"hooks": [{"command": ".context/hooks/ctx-hook.sh"}]}],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_codex, out_codex, err_codex = self.run_helper("inspect", "--repo-root", str(self.repo))
+        self.assertEqual(rc_codex, 0, err_codex)
+        data_codex = json.loads(out_codex)
+        self.assertEqual(data_codex["installed_hook_harnesses"], ["codex"])
+        self.assertTrue(data_codex["hooks_include_stop"])
+
+        (self.repo / ".codex/hooks.json").unlink()
+        (self.repo / ".claude").mkdir()
+        (self.repo / ".claude/settings.json").write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "SessionStart": [{"hooks": [{"command": ".context/hooks/session-start.sh"}]}],
+                        "Stop": [{"hooks": [{"command": ".context/hooks/stop-gate.sh"}]}],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_leg, out_leg, err_leg = self.run_helper("inspect", "--repo-root", str(self.repo))
+        self.assertEqual(rc_leg, 0, err_leg)
+        data_leg = json.loads(out_leg)
+        self.assertEqual(data_leg["installed_hook_harnesses"], ["claude"])
+        self.assertTrue(data_leg["hooks_include_stop"])
+
+        # 2. Git worktree pre-push detection where .git is a gitfile pointing to common hooks dir
+        main_repo = self.tmp / "wt_main"
+        main_repo.mkdir()
+        self._init_git_repo(main_repo)
+        wt_dir = self.tmp / "wt_work"
+        git(main_repo, "worktree", "add", "-q", "-b", "wt-branch", str(wt_dir))
+        self.assertTrue((wt_dir / ".git").is_file())
+
+        wt_pre_push_rel = subprocess.check_output(
+            ["git", "-C", str(wt_dir), "rev-parse", "--git-path", "hooks/pre-push"],
+            text=True,
+        ).strip()
+        wt_pre_push = Path(wt_pre_push_rel)
+        if not wt_pre_push.is_absolute():
+            wt_pre_push = wt_dir / wt_pre_push
+        wt_pre_push.parent.mkdir(parents=True, exist_ok=True)
+        wt_pre_push.write_text("#!/bin/sh\n# ctx-session-gate\n", encoding="utf-8")
+
+        rc_wt, out_wt, err_wt = self.run_helper("inspect", "--repo-root", str(wt_dir))
+        self.assertEqual(rc_wt, 0, err_wt)
+        self.assertTrue(json.loads(out_wt)["has_git_pre_push"])
 
     def test_skill_md_frontmatter_and_update_mode_documentation(self):
         skill_md = ROOT / "skills/install-agent-context/SKILL.md"
@@ -4920,6 +5105,8 @@ class UpdateModeTests(HelperTestBase):
         self.assertIn("ensure-ctx --upgrade", text)
         self.assertIn("--instructions", text)
         self.assertIn("--workflows", text)
+        self.assertIn('HAS_WORKFLOWS="<has_workflows>"', text)
+        self.assertIn("`has_git_pre_push` is `true`", text)
 
 
 if __name__ == "__main__":

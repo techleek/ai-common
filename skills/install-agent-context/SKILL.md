@@ -55,6 +55,7 @@ Use this workflow whenever the user asks to update, upgrade, refresh, or bump th
 3. **Step U3 — Refresh managed templates and hooks in place**:
    - Refresh harnesses, the managed `AGENTS.md` instructions section, and (when `has_workflows` is `true`) `.github/workflows/context-*.yml`:
      ```bash
+     HAS_WORKFLOWS="<has_workflows>"  # from inspect
      SYNC_ARGS=()
      if "$CTX" sync --help 2>/dev/null | grep -q -- '--instructions'; then
        SYNC_ARGS+=(--instructions)
@@ -65,11 +66,11 @@ Use this workflow whenever the user asks to update, upgrade, refresh, or bump th
      "$CTX" sync "${SYNC_ARGS[@]}"
      ```
      Pass `--harnesses <comma-joined installed_harnesses> --save` only if `installed_harnesses` is non-empty and `[sync]` was not yet saved in `.context/config.toml` (or the user asked to change harnesses).
-   - If `installed_hook_harnesses` is non-empty and `"$CTX" hook --help >/dev/null 2>&1` succeeds, refresh `.context/hooks/ctx-hook.sh` and the existing hook JSON files in place:
+   - If `installed_hook_harnesses` is non-empty **or** `has_git_pre_push` is `true`, and `"$CTX" hook --help >/dev/null 2>&1` succeeds, refresh `.context/hooks/ctx-hook.sh`, existing hook JSON files, and/or `.git/hooks/pre-push` in place:
      ```bash
-     "$CTX" hooks --harnesses <comma-joined installed_hook_harnesses> [--with-stop] [--git-pre-push]
+     "$CTX" hooks [--harnesses <comma-joined installed_hook_harnesses>] [--with-stop] [--git-pre-push]
      ```
-     Pass `--with-stop` when `hooks_include_stop` is `true` and `--git-pre-push` when `has_git_pre_push` is `true`.
+     Pass `--harnesses <comma-joined installed_hook_harnesses>` only when `installed_hook_harnesses` is non-empty, `--with-stop` when `hooks_include_stop` is `true`, and `--git-pre-push` when `has_git_pre_push` is `true`.
 4. **Step U4 — Re-pin & restore private CI auth**:
    ```bash
    python3 SKILL_DIR/scripts/install_helper.py post-init \
