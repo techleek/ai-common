@@ -61,18 +61,18 @@ ai-skills uninstall               # remove all links, hooks, plugin and cron ent
 
 ## Codex Cloud
 
-Attach `techleek/ai-common` and set the environment's **setup script** to:
+Paste the contents of [setup.sh](setup.sh) into the environment setup field.
+No workspace checkout is required. The script clones into `~/.agents/ai-common`
+on first use and reuses that checkout on subsequent runs. It needs Git,
+Python 3.11+, a writable home and initial repository access. For private
+repositories, configure Git credentials or set `AI_COMMON_REPO` to an
+accessible mirror. Avoid embedding tokens in the URL.
 
-```sh
-sh /workspace/ai-common/setup.sh
-```
-
-Adjust the path if the checkout lives elsewhere. Run as the session user after
-checkout and before skill discovery. Attaching the repo alone does not run setup.
-The script uses its own checkout from any working directory, selects all skills
-and the Codex target, and skips auto-update hooks and cron. It replaces any
-saved target selection, so use it in a dedicated cloud home. Let errors reach
-the setup log. Verify with `~/.local/bin/ai-skills status`.
+If the repository is already attached, run `sh /path/to/ai-common/setup.sh`
+instead to use that checkout offline. Run as the session user before skill
+discovery. Both modes select all skills and replace the saved target list
+with Codex in a dedicated cloud home. Auto-update is disabled and errors
+propagate. Verify with `~/.local/bin/ai-skills status`.
 
 ## Cloud instances (Claude Code on the web)
 
