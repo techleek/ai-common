@@ -59,6 +59,21 @@ ai-skills autoupdate on|off
 ai-skills uninstall               # remove all links, hooks, plugin and cron entry
 ```
 
+## Codex Cloud
+
+Paste the contents of [setup.sh](setup.sh) into the environment setup field.
+No workspace checkout is required. The script clones into `~/.agents/ai-common`
+on first use and reuses that checkout on subsequent runs. It needs Git,
+Python 3.11+, a writable home and initial repository access. For private
+repositories, configure Git credentials or set `AI_COMMON_REPO` to an
+accessible mirror. Avoid embedding tokens in the URL.
+
+If the repository is already attached, run `sh /path/to/ai-common/setup.sh`
+instead to use that checkout offline. Run as the session user before skill
+discovery. Both modes select all skills and replace the saved target list
+with Codex in a dedicated cloud home. Auto-update is disabled and errors
+propagate. Verify with `~/.local/bin/ai-skills status`.
+
 ## Cloud instances (Claude Code on the web)
 
 Cloud containers start fresh each time, and their home directory isn't kept.
