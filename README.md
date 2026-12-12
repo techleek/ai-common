@@ -59,6 +59,21 @@ ai-skills autoupdate on|off
 ai-skills uninstall               # remove all links, hooks, plugin and cron entry
 ```
 
+## Codex Cloud
+
+Attach `techleek/ai-common` and set the environment's **setup script** to:
+
+```sh
+sh /workspace/ai-common/setup.sh
+```
+
+Adjust the path if the checkout lives elsewhere. Run as the session user after
+checkout and before skill discovery. Attaching the repo alone does not run setup.
+The script uses its own checkout from any working directory, selects all skills
+and the Codex target, and skips auto-update hooks and cron. It replaces any
+saved target selection, so use it in a dedicated cloud home. Let errors reach
+the setup log. Verify with `~/.local/bin/ai-skills status`.
+
 ## Cloud instances (Claude Code on the web)
 
 Cloud containers start fresh each time, and their home directory isn't kept.

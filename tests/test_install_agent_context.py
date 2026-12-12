@@ -2920,8 +2920,8 @@ class PostInitTests(HelperTestBase):
 
 class MergeClaudeHooksTests(HelperTestBase):
     def test_creates_settings_with_umask_mode_and_warns_until_scripts_exist(self):
-        umask = os.umask(0)
-        os.umask(umask)
+        umask = 0o022
+        self.addCleanup(os.umask, os.umask(umask))
         expected_mode = 0o644 & ~umask
 
         rc, _, err = self.run_helper("merge-claude-hooks", "--repo-root", str(self.repo))

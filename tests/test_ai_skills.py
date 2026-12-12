@@ -363,6 +363,18 @@ class UpdateTests(Base):
 
 
 class BootstrapTests(Base):
+    def test_cloud_setup_from_unrelated_directory(self):
+        env = dict(os.environ, HOME=str(self.home), AI_COMMON_REPO="/invalid")
+        for key in ("AI_SKILLS_HOME_DIR", "AI_COMMON_HOME", "AI_SKILLS_NO_AUTOUPDATE"):
+            env.pop(key, None)
+        for _ in range(2):
+            result = subprocess.run(["sh", str(ROOT / "setup.sh")], cwd=self.home,
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for skill in (ROOT / "skills").glob("*/SKILL.md"):
+                link = self.home / ".codex/skills" / skill.parent.name / "SKILL.md"
+                self.assertTrue(link.samefile(skill))
+
     def test_install_sh_with_source(self):
         env = dict(os.environ, HOME=str(self.home), AI_SKILLS_NO_AUTOUPDATE="1")
         env.pop("AI_SKILLS_HOME_DIR")
