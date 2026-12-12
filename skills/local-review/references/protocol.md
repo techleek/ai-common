@@ -59,6 +59,34 @@ finding ID or the concern the suggested fix collides with.
 `decision` is `uphold` | `amend` | `retract` | `unsure`. `amended` holds the changed
 fields (`severity`, `scenario`, `suggested_fix`, `title`, `line`).
 
+### Optional `guide` field (finders, refuters, owners)
+
+Any finder finding, non-abstain refuter entry, or owner decision may include `"guide"` (one
+object or a list; **omit by default**, **at most 3 per worker**) when the issue reveals a
+reusable rule or an update to an existing rule or `agent-context` fact:
+
+```json
+{"action": "propose|corroborate|clarify|dispute|supersede",
+ "scope": "repo|shared",
+ "target": "style|python|house.md#HOUSE-1|python.md#PY-3|F-006",
+ "title": "Short rule title (optional for corroborate)",
+ "rule": "Concise, actionable rule or clarification (no repo paths if scope=shared)",
+ "why": "One-line rationale"}
+```
+
+- **Caps & scope:** Only propose rules a linter/formatter cannot enforce. Use `scope: "shared"`
+  only for universal language/engineering practices with zero repo-specific paths, symbols, or
+  `F-NNN` IDs; default to `"repo"`.
+- **Adversarial survival gating (`ledger.py`):**
+  - Finder `guide` signals survive only when the finding is `confirmed`.
+  - Refuter `clarify`/`dispute`/`supersede` signals survive only when the refutation stood
+    (finding `rejected`, or owner `amend`) or a `conflict` stayed live (`confirmed`/`disputed`);
+    they are dropped if an owner upheld unmodified.
+  - Owner `clarify`/`dispute`/`supersede` signals survive on `retract`/`amend`/`uphold` when
+    resolved (`confirmed`/`rejected`).
+  - Confirmed findings citing `[F-NNN]` in `evidence` auto-generate a `repo` `corroborate`
+    proposal unless an explicit surviving signal already targets that `F-NNN`.
+
 ## Probes
 
 Grep shows where code *is called*; it can't show what the code *does*. When a claim about

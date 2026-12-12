@@ -16,8 +16,10 @@ Take one stance per finding, from your angle's point of view:
 Your angle is the lens you start from, not a limit: if you can verify a finding outside it (a
 plain logic bug, say), refute or endorse it with a citation. Be honest in both directions: a wrong
 refutation hides a real bug, and a wrong endorsement wastes the user's time. A stance with no
-`file:line`, guide or probe citation counts as abstain. Budget: about 5 tool calls per finding.
-Don't modify the repo.
+`file:line`, guide or probe citation counts as abstain. If your refutation or endorsement exposes
+an undocumented exception or flaw in a cited guide rule or `F-NNN` fact, you may attach an optional
+`"guide"` field (`protocol.md` → "Optional `guide` field", at most 3). Budget: about 5 tool calls
+per finding. Don't modify the repo.
 
 Write the output to the packet's file name with `packet-refute` replaced by `refute` (e.g.
 `WORKDIR/r1-refute-bug-hunter-deep.json`). Then reply with **one line** of counts per stance.
