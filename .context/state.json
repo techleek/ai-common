@@ -1,11 +1,12 @@
 {
-  "next_fact_number": 9,
-  "last_curated_at": "2026-12-08T05:51:51.646310+00:00",
-  "last_thread_updated_at": "2026-12-08T05:51:42+00:00",
+  "next_fact_number": 10,
+  "last_curated_at": "2026-12-13T08:38:16.970917+00:00",
+  "last_thread_updated_at": "2026-12-12T19:51:04+00:00",
   "processed_keys": [
     "contrib:3:7507503191",
     "thread:1:open",
     "thread:2:open",
+    "thread:30:open",
     "thread:3:open",
     "thread:4:open",
     "thread:5:open",
@@ -17,6 +18,7 @@
     "1": "F-008",
     "2": "F-007",
     "3": "F-001",
+    "30": "F-009",
     "4": "F-006",
     "5": "F-005",
     "6": "F-004",

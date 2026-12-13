@@ -1,89 +1,752 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SELF_REAL="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$0")"
-SCRIPT_DIR="$(dirname "$SELF_REAL")"
-SCRIPT_REPO_ROOT="$(dirname "$(dirname "$(dirname "$(dirname "$SCRIPT_DIR")")")")"
+_realpath() {
+  local CDPATH=""
+  [ $# -gt 0 ] && [ -n "$1" ] || return 1
+  local target="$1"
+  while [ "$target" != "/" ] && [ "${target%/}" != "$target" ]; do
+    target="${target%/}"
+  done
+  if command -v realpath >/dev/null 2>&1; then
+    if realpath -- "$target" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  if command -v readlink >/dev/null 2>&1; then
+    if readlink -f -- "$target" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  local dir base depth=0
+  while [ -L "$target" ]; do
+    depth=$((depth + 1))
+    if [ "$depth" -gt 40 ]; then
+      return 1
+    fi
+    dir="$(dirname -- "$target" 2>/dev/null)" || return 1
+    dir="$(cd -P -- "$dir" 2>/dev/null && pwd -P)" || return 1
+    base="$(readlink -- "$target" 2>/dev/null)" || return 1
+    case "$base" in
+      /*) target="$base" ;;
+      *)
+        if [ "$dir" = "/" ]; then
+          target="/$base"
+        else
+          target="$dir/$base"
+        fi
+        ;;
+    esac
+    while [ "$target" != "/" ] && [ "${target%/}" != "$target" ]; do
+      target="${target%/}"
+    done
+  done
+  if [ -d "$target" ]; then
+    (cd -P -- "$target" 2>/dev/null && pwd -P)
+  else
+    dir="$(dirname -- "$target" 2>/dev/null)" || return 1
+    dir="$(cd -P -- "$dir" 2>/dev/null && pwd -P)" || return 1
+    base="${target##*/}"
+    if [ "$dir" = "/" ]; then
+      printf '/%s\n' "$base"
+    else
+      printf '%s/%s\n' "$dir" "$base"
+    fi
+  fi
+}
 
-TARGET_ROOT=""
-SUBCMD=""
-expect_repo_root=0
-expect_opt_val=0
-for arg in "$@"; do
-  if [ "$expect_repo_root" -eq 1 ]; then
-    TARGET_ROOT="$arg"
-    expect_repo_root=0
-    continue
+_find_python311() {
+  local cand
+  for cand in python3 python3.15 python3.14 python3.13 python3.12 python3.11; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      if "$cand" -I -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+_hash_source() {
+  local h=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    h="$(printf '%s' "$1" | sha256sum 2>/dev/null | cut -c1-12)" || h=""
+    if [[ "$h" =~ ^[0-9a-f]{12}$ ]]; then
+      printf '%s\n' "$h"
+      return 0
+    fi
   fi
-  if [ "$expect_opt_val" -eq 1 ]; then
-    expect_opt_val=0
-    continue
+  if command -v shasum >/dev/null 2>&1; then
+    h="$(printf '%s' "$1" | shasum -a 256 2>/dev/null | cut -c1-12)" || h=""
+    if [[ "$h" =~ ^[0-9a-f]{12}$ ]]; then
+      printf '%s\n' "$h"
+      return 0
+    fi
   fi
-  case "$arg" in
-    --repo-root=*)
-      TARGET_ROOT="${arg#--repo-root=}"
-      ;;
-    --repo-root)
-      expect_repo_root=1
-      ;;
-    --medium=*)
-      ;;
-    --medium)
-      expect_opt_val=1
-      ;;
+  if [ -n "${PY_BIN:-}" ]; then
+    h="$("$PY_BIN" -I -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "$1" 2>/dev/null)" || h=""
+    if [[ "$h" =~ ^[0-9a-f]{12}$ ]]; then
+      printf '%s\n' "$h"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+_is_agent_ctx_output() {
+  case "${1:-}" in
+    "agent-context "*|*$'\n'"agent-context "*) return 0 ;;
+  esac
+  return 1
+}
+
+_PY_UNSET_VARS=(PYTHONPATH PYTHONHOME PYTHONUSERBASE PYTHONSTARTUP PYTHONWARNINGS PYTHONINSPECT PYTHONPLATLIBDIR)
+_PY_UNSET_ENV=(-u PYTHONPATH -u PYTHONHOME -u PYTHONUSERBASE -u PYTHONSTARTUP -u PYTHONWARNINGS -u PYTHONINSPECT -u PYTHONPLATLIBDIR)
+
+_run_clean_py() {
+  env "${_PY_UNSET_ENV[@]}" "$@"
+}
+
+_cleanup() {
+  local promoted_target="" imm_real=""
+  if [ -n "${LOCK_PID:-}" ]; then
+    kill -TERM "$LOCK_PID" 2>/dev/null || true
+    wait "$LOCK_PID" 2>/dev/null || true
+    LOCK_PID=""
+  fi
+  [ -n "${TMP_LOCK:-}" ] && rm -f "$TMP_LOCK" 2>/dev/null || true
+  TMP_LOCK=""
+  [ -n "${TMP_VENV:-}" ] && rm -rf "$TMP_VENV" 2>/dev/null || true
+  TMP_VENV=""
+  [ -n "${TMP_CLONE:-}" ] && rm -rf "$TMP_CLONE" 2>/dev/null || true
+  TMP_CLONE=""
+  [ -n "${TMP_LINK_DIR:-}" ] && rm -rf "$TMP_LINK_DIR" 2>/dev/null || true
+  TMP_LINK_DIR=""
+  [ -n "${TMP_CUR_DIR:-}" ] && rm -rf "$TMP_CUR_DIR" 2>/dev/null || true
+  TMP_CUR_DIR=""
+  if [ -n "${IMMUTABLE_DIR:-}" ]; then
+    if [ -n "${CACHE_VENV:-}" ] && [ -e "$CACHE_VENV" ]; then
+      promoted_target="$(_realpath "$CACHE_VENV" 2>/dev/null || true)"
+    fi
+    imm_real="$(_realpath "$IMMUTABLE_DIR" 2>/dev/null || printf '%s' "$IMMUTABLE_DIR")"
+    if [ -z "$promoted_target" ] || [ "$promoted_target" != "$imm_real" ]; then
+      rm -rf "$IMMUTABLE_DIR" 2>/dev/null || true
+    fi
+    IMMUTABLE_DIR=""
+  fi
+  if [ "${LOCK_HELD:-0}" -eq 1 ]; then
+    { exec 9>&-; } 2>/dev/null || true
+    LOCK_HELD=0
+  fi
+}
+
+_set_cleanup_traps() {
+  trap _cleanup EXIT
+  trap '_cleanup; trap - EXIT INT TERM; kill -INT $$' INT
+  trap '_cleanup; trap - EXIT INT TERM; kill -TERM $$' TERM
+}
+
+_validate_cache_venv() {
+  local strict="${1:-1}"
+  local venv_root_real link_raw cache_venv_real rel_part
+  if [ -L "$CACHE_VENV" ]; then
+    venv_root_real="$(_realpath "$VENV_ROOT" 2>/dev/null || true)"
+    link_raw="$(readlink "$CACHE_VENV" 2>/dev/null || true)"
+    if [ -e "$CACHE_VENV" ]; then
+      cache_venv_real="$(_realpath "$CACHE_VENV" 2>/dev/null || true)"
+      case "$cache_venv_real" in
+        "$venv_root_real/${SOURCE_HASH}."*)
+          rel_part="${cache_venv_real#${venv_root_real}/}"
+          case "$rel_part" in
+            */*)
+              printf 'error: cache venv symlink target is invalid or not owned by current user: %s (remove symlink or set CTX_CACHE_DIR)\n' "$CACHE_VENV" >&2
+              exit 1
+              ;;
+          esac
+          if [ -z "$venv_root_real" ] || [ ! -O "$cache_venv_real" ]; then
+            printf 'error: cache venv symlink target is invalid or not owned by current user: %s (remove symlink or set CTX_CACHE_DIR)\n' "$CACHE_VENV" >&2
+            exit 1
+          fi
+          ;;
+        *)
+          printf 'error: cache venv symlink points outside user venv root: %s (remove symlink or set CTX_CACHE_DIR)\n' "$CACHE_VENV" >&2
+          exit 1
+          ;;
+      esac
+    else
+      case "$link_raw" in
+        */*|"")
+          printf 'error: broken foreign cache venv symlink: %s (remove symlink or set CTX_CACHE_DIR)\n' "$CACHE_VENV" >&2
+          exit 1
+          ;;
+        "${SOURCE_HASH}."*) ;;
+        *)
+          printf 'error: broken foreign cache venv symlink: %s (remove symlink or set CTX_CACHE_DIR)\n' "$CACHE_VENV" >&2
+          exit 1
+          ;;
+      esac
+    fi
+  elif [ -e "$CACHE_VENV" ] && [ ! -O "$CACHE_VENV" ]; then
+    # Pre-lock legacy migration may move CACHE_VENV between existence and ownership checks.
+    if [ "$strict" -eq 1 ] || { [ -e "$CACHE_VENV" ] && [ ! -O "$CACHE_VENV" ]; }; then
+      printf 'error: cache venv path is not owned by the current user: %s (fix ownership or set CTX_CACHE_DIR)\n' "$CACHE_VENV" >&2
+      exit 1
+    fi
+  fi
+}
+
+_read_install_source() {
+  local marker="$1/.install-source"
+  if [ -f "$marker" ]; then
+    if [ ! -r "$marker" ]; then
+      printf 'warning: existing install marker is unreadable (%s); re-bootstrapping venv\n' "$marker" >&2
+      return 0
+    fi
+    cat "$marker" 2>/dev/null || printf 'warning: failed reading install marker (%s); re-bootstrapping venv\n' "$marker" >&2
+  fi
+}
+
+_cache_venv_ready() {
+  local venv="$1"
+  local recorded
+  [ -x "$venv/bin/ctx" ] && [ ! -d "$venv/bin/ctx" ] && [ -O "$venv/bin/ctx" ] || return 1
+  if [ -e "$venv/bin/python3" ] || [ -L "$venv/bin/python3" ]; then
+    [ -x "$venv/bin/python3" ] && [ ! -d "$venv/bin/python3" ] || return 1
+  fi
+  recorded="$(_read_install_source "$venv")"
+  [ "$recorded" = "$INSTALL_SOURCE" ]
+}
+
+_GIT_REPO_UNSET_ENV=(
+  -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY
+  -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR -u GIT_NAMESPACE
+  -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT
+  -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 -u GIT_CONFIG_KEY_1 -u GIT_CONFIG_VALUE_1
+  -u GIT_EXEC_PATH -u GIT_TEMPLATE_DIR
+)
+
+_GIT_GH_HTTPS_UNSET_ENV=(
+  -u GIT_PROXY_COMMAND -u GIT_SSH -u GIT_SSH_COMMAND -u GIT_ASKPASS
+  GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+  GIT_ALLOW_PROTOCOL=https
+)
+
+_git_clean() {
+  env "${_GIT_REPO_UNSET_ENV[@]}" "${_GIT_GH_HTTPS_UNSET_ENV[@]}" git "$@"
+}
+
+_git_auth_fetch() {
+  local repo_dir="$1"
+  local https_url="$2"
+  shift 2
+  (
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+      GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE \
+      GIT_CONFIG GIT_CONFIG_PARAMETERS \
+      GIT_EXEC_PATH GIT_TEMPLATE_DIR GIT_PROXY_COMMAND \
+      GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS
+    export GIT_TERMINAL_PROMPT=0 \
+      GIT_CONFIG_GLOBAL=/dev/null \
+      GIT_CONFIG_SYSTEM=/dev/null \
+      GIT_ALLOW_PROTOCOL=https \
+      GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0="credential.https://github.com.helper" \
+      GIT_CONFIG_VALUE_0="" \
+      GIT_CONFIG_KEY_1="http.${https_url}.extraHeader" \
+      GIT_CONFIG_VALUE_1="AUTHORIZATION: basic ${AUTH_B64}"
+    exec git -C "$repo_dir" fetch --quiet "$@"
+  )
+}
+
+_acquire_bootstrap_lock() {
+  local lock_acquired=0 _pre_locked=0
+  # Why: Re-check lock path validity and ownership right before opening after mkdir/race windows.
+  if [ -L "$LOCK_FILE" ] || [ -d "$LOCK_FILE" ]; then
+    printf 'error: bootstrap lock path is invalid (symlink or directory): %s (remove path or set CTX_CACHE_DIR)\n' "$LOCK_FILE" >&2
+    exit 1
+  fi
+  if [ -e "$LOCK_FILE" ] && [ ! -O "$LOCK_FILE" ]; then
+    printf 'error: bootstrap lock path is not owned by the current user: %s (fix ownership or set CTX_CACHE_DIR)\n' "$LOCK_FILE" >&2
+    exit 1
+  fi
+
+  _set_cleanup_traps
+
+  # Why: On cold cache, lock a private temp file BEFORE linking it to LOCK_FILE so ctx-hook.sh
+  # never observes an unlocked .flock file during Python fcntl startup.
+  if [ ! -e "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ]; then
+    TMP_LOCK="$(mktemp "$CACHE_PARENT/.ctx-lock.XXXXXX")"
+    exec 9<>"$TMP_LOCK"
+    LOCK_HELD=1
+    if command -v flock >/dev/null 2>&1; then
+      if flock -n 9 2>/dev/null; then
+        _pre_locked=1
+      fi
+    else
+      if "$PY_BIN" -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; then
+        _pre_locked=1
+      fi
+    fi
+    if [ "$_pre_locked" -eq 1 ] && "$PY_BIN" -I -c '
+import os, sys
+try:
+    os.link(sys.argv[1], sys.argv[2])
+except OSError:
+    raise SystemExit(1)
+' "$TMP_LOCK" "$LOCK_FILE" 2>/dev/null; then
+      rm -f "$TMP_LOCK" 2>/dev/null || true
+      TMP_LOCK=""
+      lock_acquired=1
+    else
+      { exec 9>&-; } 2>/dev/null || true
+      LOCK_HELD=0
+      rm -f "$TMP_LOCK" 2>/dev/null || true
+      TMP_LOCK=""
+    fi
+  fi
+
+  if [ "$lock_acquired" -eq 0 ]; then
+    if [ -L "$LOCK_FILE" ] || [ -d "$LOCK_FILE" ]; then
+      printf 'error: bootstrap lock path is invalid (symlink or directory): %s (remove path or set CTX_CACHE_DIR)\n' "$LOCK_FILE" >&2
+      exit 1
+    fi
+    if [ -e "$LOCK_FILE" ] && [ ! -O "$LOCK_FILE" ]; then
+      printf 'error: bootstrap lock path is not owned by the current user: %s (fix ownership or set CTX_CACHE_DIR)\n' "$LOCK_FILE" >&2
+      exit 1
+    fi
+    exec 9>>"$LOCK_FILE"
+    LOCK_HELD=1
+    if command -v flock >/dev/null 2>&1 && flock -n 9 2>/dev/null; then
+      lock_acquired=1
+    else
+      # Why: Background blocking flock so INT/TERM traps run immediately instead of deferring under wait.
+      if command -v flock >/dev/null 2>&1; then
+        flock 9 &
+        LOCK_PID=$!
+      else
+        "$PY_BIN" -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' &
+        LOCK_PID=$!
+      fi
+      wait "$LOCK_PID"
+      LOCK_PID=""
+    fi
+  fi
+}
+
+_promote_tmp_venv() {
+  local legacy_venv=""
+  # Why: mktemp -d + rmdir guarantees a unique unused target path so mv does not nest inside an existing dir.
+  IMMUTABLE_DIR="$(mktemp -d "$CACHE_PARENT/${SOURCE_HASH}.v.XXXXXX")"
+  IMMUTABLE_BASE="$(basename "$IMMUTABLE_DIR")"
+  rmdir "$IMMUTABLE_DIR"
+  mv "$TMP_VENV" "$IMMUTABLE_DIR"
+  TMP_VENV=""
+  TMP_LINK_DIR="$(mktemp -d "$CACHE_PARENT/.link.XXXXXX")"
+  TMP_LINK="$TMP_LINK_DIR/link"
+  ln -s "$IMMUTABLE_BASE" "$TMP_LINK"
+  if [ -d "$CACHE_VENV" ] && [ ! -L "$CACHE_VENV" ]; then
+    # Why: Move legacy non-symlink CACHE_VENV aside rather than rm -rf'ing it underneath concurrent readers.
+    legacy_venv="$(mktemp -d "$CACHE_PARENT/${SOURCE_HASH}.v.legacy.XXXXXX")"
+    rmdir "$legacy_venv"
+    "$PY_BIN" -I -c 'import os, sys; os.replace(sys.argv[3], sys.argv[4]); os.replace(sys.argv[1], sys.argv[2])' "$TMP_LINK" "$CACHE_VENV" "$CACHE_VENV" "$legacy_venv"
+  else
+    "$PY_BIN" -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$TMP_LINK" "$CACHE_VENV"
+  fi
+  IMMUTABLE_DIR=""
+  rmdir "$TMP_LINK_DIR" 2>/dev/null || true
+  TMP_LINK_DIR=""
+}
+
+_parse_github_source() {
+  local gh_info=""
+  if ! gh_info="$("$PY_BIN" -I -c '
+import re, sys, urllib.parse
+m = re.match(
+    r"^git\+(https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+?(?:\.git)?)(?:@([^@#\s]+))?(?:#([^\s]+))?$",
+    sys.argv[1],
+)
+if m:
+    ref = m.group(2) or ""
+    frag = m.group(3) or ""
+    if ref.startswith("-") or "|" in ref or any(ord(c) < 32 or ord(c) == 127 for c in ref):
+        raise SystemExit(2)
+    subdir = ""
+    if frag:
+        qs = urllib.parse.parse_qs(frag, keep_blank_values=False)
+        subs = qs.get("subdirectory", [])
+        if subs:
+            raw_val = subs[0]
+            if "|" in raw_val or any(ord(c) < 32 or ord(c) == 127 for c in raw_val):
+                raise SystemExit(2)
+            raw_sub = raw_val.strip("/")
+            parts = [p for p in raw_sub.split("/") if p]
+            if raw_val.startswith("/") or any(p in (".", "..") for p in parts):
+                raise SystemExit(2)
+            subdir = "/".join(parts)
+    print(f"{m.group(1)}|{ref}|{subdir}")
+  ' "$INSTALL_SOURCE")"; then
+    printf 'error: invalid GitHub install source (ref must not start with "-", subdirectory must stay relative without "..", and "|" or control characters are disallowed; check CTX_INSTALL_SOURCE): %s\n' "$INSTALL_SOURCE" >&2
+    exit 2
+  fi
+  IFS='|' read -r GH_HTTPS_URL GH_REF GH_SUBDIR <<< "$gh_info" || true
+
+  if [ -n "$TOKEN_VAL" ] && [ -n "$GH_HTTPS_URL" ]; then
+    if [[ "$TOKEN_VAL" =~ [[:space:][:cntrl:]@/:?#] ]]; then
+      printf 'error: %s contains disallowed token characters (whitespace, control characters, or @/:?#; verify the exported token value)\n' "$TOKEN_ENV" >&2
+      exit 2
+    fi
+  fi
+}
+
+_ensure_cache_dirs() {
+  CACHE_PARENT="$(dirname "$CACHE_VENV")"
+  mkdir -p "$CACHE_PARENT"
+  # Why: Re-validate cache roots after mkdir -p to eliminate pre-creation TOCTOU races.
+  if [ -L "$CACHE_ROOT" ] || [ ! -d "$CACHE_ROOT" ] || [ ! -O "$CACHE_ROOT" ]; then
+    printf 'error: cache root is a symlink, not a directory, or not owned by the current user: %s (remove path, fix ownership, or set CTX_CACHE_DIR)\n' "$CACHE_ROOT" >&2
+    exit 1
+  fi
+  if [ -L "$CACHE_PARENT" ] || [ ! -d "$CACHE_PARENT" ] || [ ! -O "$CACHE_PARENT" ]; then
+    printf 'error: cache venv root is a symlink, not a directory, or not owned by the current user: %s (remove symlink, fix ownership, or set CTX_CACHE_DIR)\n' "$CACHE_PARENT" >&2
+    exit 1
+  fi
+}
+
+_install_into_tmp_venv() {
+  local -a pip_unset
+  local pip_failed=0 clone_failed=0 resolved_sha="" clone_target="" clone_root_real="" clone_target_real=""
+
+  TMP_VENV="$(mktemp -d "$CACHE_PARENT/.ctx-venv.XXXXXX")"
+  "$PY_BIN" -I -m venv "$TMP_VENV"
+
+  pip_unset=(
+    -u AGENT_CONTEXT_TOKEN
+    "${_GIT_REPO_UNSET_ENV[@]}"
+    "${_PY_UNSET_ENV[@]}"
+    -u PIP_TARGET -u PIP_PREFIX -u PIP_USER -u PIP_DRY_RUN -u PIP_ROOT
+    -u PIP_BREAK_SYSTEM_PACKAGES -u PIP_REQUIRE_VIRTUALENV -u PIP_CONSTRAINT
+  )
+  if [ -n "$TOKEN_ENV" ] && [ "$TOKEN_ENV" != "AGENT_CONTEXT_TOKEN" ]; then
+    pip_unset+=(-u "$TOKEN_ENV")
+  fi
+
+  if [ -n "$TOKEN_VAL" ] && [ -n "$GH_HTTPS_URL" ]; then
+    TMP_CLONE="$(mktemp -d "$CACHE_PARENT/.ctx-src.XXXXXX")"
+    AUTH_B64="$(CTX_AUTH_TOKEN="$TOKEN_VAL" "$PY_BIN" -I -c 'import base64, os; print(base64.b64encode(("x-access-token:" + os.environ["CTX_AUTH_TOKEN"]).encode("utf-8")).decode("ascii"))')"
+    if ! _git_clean -C "$TMP_CLONE" init --quiet || ! _git_clean -C "$TMP_CLONE" remote add origin "$GH_HTTPS_URL"; then
+      clone_failed=1
+    elif [ -n "$GH_REF" ]; then
+      if _git_auth_fetch "$TMP_CLONE" "$GH_HTTPS_URL" --depth 1 origin "$GH_REF" 2>/dev/null; then
+        if ! _git_clean -C "$TMP_CLONE" checkout --quiet FETCH_HEAD; then
+          clone_failed=1
+        fi
+      elif _git_auth_fetch "$TMP_CLONE" "$GH_HTTPS_URL" origin; then
+        if resolved_sha="$(_git_clean -C "$TMP_CLONE" rev-parse --verify "${GH_REF}^{commit}" 2>/dev/null || _git_clean -C "$TMP_CLONE" rev-parse --verify "origin/${GH_REF}^{commit}" 2>/dev/null)" && \
+           _git_clean -C "$TMP_CLONE" checkout --quiet "$resolved_sha"; then
+          :
+        else
+          clone_failed=1
+        fi
+      else
+        clone_failed=1
+      fi
+    else
+      if _git_auth_fetch "$TMP_CLONE" "$GH_HTTPS_URL" --depth 1 origin HEAD && \
+         _git_clean -C "$TMP_CLONE" checkout --quiet FETCH_HEAD; then
+        :
+      else
+        clone_failed=1
+      fi
+    fi
+    unset AUTH_B64
+
+    if [ "$clone_failed" -ne 0 ]; then
+      pip_failed=1
+    else
+      clone_target="$TMP_CLONE"
+      if [ -n "$GH_SUBDIR" ]; then
+        clone_target="$TMP_CLONE/$GH_SUBDIR"
+      fi
+      clone_root_real="$(_realpath "$TMP_CLONE" 2>/dev/null || true)"
+      clone_target_real="$(_realpath "$clone_target" 2>/dev/null || true)"
+      case "$clone_target_real" in
+        "$clone_root_real"|"$clone_root_real"/*) ;;
+        *) clone_target_real="" ;;
+      esac
+      if [ -z "$clone_root_real" ] || [ -z "$clone_target_real" ] || [ ! -e "$clone_target_real" ] || ! env "${pip_unset[@]}" GIT_TERMINAL_PROMPT=0 "$TMP_VENV/bin/python3" -P -E -s -m pip install --quiet "$clone_target_real"; then
+        pip_failed=1
+      fi
+    fi
+    rm -rf "$TMP_CLONE" 2>/dev/null || true
+    TMP_CLONE=""
+  else
+    if [ -n "$GH_HTTPS_URL" ]; then
+      if ! env "${pip_unset[@]}" "${_GIT_GH_HTTPS_UNSET_ENV[@]}" "$TMP_VENV/bin/python3" -P -E -s -m pip install --quiet "$INSTALL_SOURCE"; then
+        pip_failed=1
+      fi
+    # Why: Preserve GIT_SSH*, GIT_ASKPASS, GIT_PROXY_COMMAND, and user gitconfig for custom non-GitHub CTX_INSTALL_SOURCE overrides.
+    elif ! env "${pip_unset[@]}" GIT_TERMINAL_PROMPT=0 "$TMP_VENV/bin/python3" -P -E -s -m pip install --quiet "$INSTALL_SOURCE"; then
+      pip_failed=1
+    fi
+  fi
+
+  if [ "$pip_failed" -ne 0 ]; then
+    if [ -z "$TOKEN_VAL" ] && [ -n "$GH_HTTPS_URL" ] && [ -n "$TOKEN_ENV" ]; then
+      printf 'error: failed to install %s into %s; if this repository is private, export %s before running %s (or check CTX_INSTALL_SOURCE and network access)\n' "$INSTALL_SOURCE" "$CACHE_VENV" "$TOKEN_ENV" "$0" >&2
+    else
+      printf 'error: failed to install %s into %s (check CTX_INSTALL_SOURCE, token permissions, and network access)\n' "$INSTALL_SOURCE" "$CACHE_VENV" >&2
+    fi
+    exit 1
+  fi
+}
+
+_write_ctx_trampoline() {
+  local _ver="" _ver_rc=0
+  # Replace pip's hardcoded TMP_VENV shebang with a symlink-safe, PYTHONPATH-isolated trampoline.
+  cat > "$TMP_VENV/bin/ctx" <<'CTX_TRAMPOLINE'
+#!/bin/sh
+set -eu
+TARGET="$0"
+while [ "$TARGET" != "/" ] && [ "${TARGET%/}" != "$TARGET" ]; do
+  TARGET="${TARGET%/}"
+done
+DEPTH=0
+while [ -L "$TARGET" ]; do
+  DEPTH=$((DEPTH + 1))
+  if [ "$DEPTH" -gt 40 ]; then
+    printf 'error: too many symlink levels resolving %s\n' "$0" >&2
+    exit 1
+  fi
+  case "$TARGET" in
     -*)
+      TDIR="$(dirname "./$TARGET")"
+      LINK="$(readlink "./$TARGET")"
       ;;
     *)
-      if [ -z "$SUBCMD" ]; then
-        SUBCMD="$arg"
+      TDIR="$(dirname "$TARGET")"
+      LINK="$(readlink "$TARGET")"
+      ;;
+  esac
+  case "$TDIR" in
+    -*) TDIR="$(CDPATH="" cd -P "./$TDIR" && pwd -P)" ;;
+    *) TDIR="$(CDPATH="" cd -P "$TDIR" && pwd -P)" ;;
+  esac
+  case "$LINK" in
+    /*) TARGET="$LINK" ;;
+    *)
+      if [ "$TDIR" = "/" ]; then
+        TARGET="/$LINK"
+      else
+        TARGET="$TDIR/$LINK"
       fi
       ;;
   esac
+  while [ "$TARGET" != "/" ] && [ "${TARGET%/}" != "$TARGET" ]; do
+    TARGET="${TARGET%/}"
+  done
 done
-
-if [ -n "$TARGET_ROOT" ] && [ -d "$TARGET_ROOT" ]; then
-  TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd)"
-elif [ -z "$TARGET_ROOT" ]; then
-  TARGET_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-fi
-
-if [ "${CTX_NO_AUTO_LINK:-0}" != "1" ] && [ -n "${HOME:-}" ]; then
-  LOCAL_CTX="$HOME/.local/bin/ctx"
-  if [ ! -e "$LOCAL_CTX" ] && [ ! -L "$LOCAL_CTX" ]; then
-    mkdir -p "$HOME/.local/bin" 2>/dev/null || true
-    ln -s "$SELF_REAL" "$LOCAL_CTX" 2>/dev/null || true
+case "$TARGET" in
+  -*) BIN_DIR="$(CDPATH="" cd -P "$(dirname "./$TARGET")" && pwd -P)" ;;
+  *) BIN_DIR="$(CDPATH="" cd -P "$(dirname "$TARGET")" && pwd -P)" ;;
+esac
+exec "$BIN_DIR/python3" -P -E -m agent_context "$@"
+CTX_TRAMPOLINE
+  chmod 755 "$TMP_VENV/bin/ctx"
+  _ver="$("$TMP_VENV/bin/ctx" --version </dev/null 2>&1)" || _ver_rc=$?
+  if [ "$_ver_rc" -ne 0 ] || ! _is_agent_ctx_output "$_ver"; then
+    printf 'error: bootstrapped %s into %s, but agent_context is not importable in the venv (rc=%s; check pip.conf target, prefix, or dry-run settings)\n' "$INSTALL_SOURCE" "$CACHE_VENV" "$_ver_rc" >&2
+    if [ -n "$_ver" ]; then
+      printf '%s\n' "$_ver" >&2
+    fi
+    exit 1
   fi
-fi
+  printf '%s\n' "$INSTALL_SOURCE" > "$TMP_VENV/.install-source"
+}
 
-if [ -f "$SCRIPT_REPO_ROOT/src/agent_context/cli.py" ]; then
-  PYTHONPATH="$SCRIPT_REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m agent_context "$@"
-fi
-
-if [ -f "$TARGET_ROOT/src/agent_context/cli.py" ]; then
-  PYTHONPATH="$TARGET_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m agent_context "$@"
-fi
-
-if python3 -c "import agent_context" >/dev/null 2>&1; then
-  exec python3 -m agent_context "$@"
-fi
-
-IFS=: read -ra PATH_DIRS <<< "${PATH:-}"
-for dir in "${PATH_DIRS[@]}"; do
-  [ -z "$dir" ] && continue
-  CANDIDATE="${dir%/}/ctx"
-  if [ -x "$CANDIDATE" ] && [ ! -d "$CANDIDATE" ]; then
-    CANDIDATE_REAL="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$CANDIDATE" 2>/dev/null || true)"
-    if [ -n "$CANDIDATE_REAL" ] && [ "$CANDIDATE_REAL" != "$SELF_REAL" ]; then
-      exec "$CANDIDATE" "$@"
+_update_current_venv() {
+  # Updating current-venv is intentionally best-effort for fallback discovery.
+  local current_link="$CACHE_ROOT/current-venv" current_target=""
+  if [ ! -e "$current_link" ] || [ -L "$current_link" ]; then
+    current_target="$(readlink "$current_link" 2>/dev/null || true)"
+    if [ "$current_target" != "$CACHE_VENV" ]; then
+      _set_cleanup_traps
+      TMP_CUR_DIR="$(mktemp -d "$CACHE_ROOT/.current-venv.XXXXXX" 2>/dev/null || true)"
+      if [ -n "$TMP_CUR_DIR" ]; then
+        if ln -s "$CACHE_VENV" "$TMP_CUR_DIR/link" 2>/dev/null; then
+          if [ -n "$PY_BIN" ]; then
+            "$PY_BIN" -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$TMP_CUR_DIR/link" "$current_link" 2>/dev/null || true
+          elif ! mv -Tf "$TMP_CUR_DIR/link" "$current_link" 2>/dev/null; then
+            ln -sfn "$CACHE_VENV" "$current_link" 2>/dev/null || true
+          fi
+        fi
+        rm -rf "$TMP_CUR_DIR" 2>/dev/null || true
+        TMP_CUR_DIR=""
+      fi
     fi
   fi
+}
+
+TMP_LOCK=""
+TMP_VENV=""
+TMP_CLONE=""
+TMP_LINK_DIR=""
+TMP_CUR_DIR=""
+IMMUTABLE_DIR=""
+LOCK_PID=""
+LOCK_HELD=0
+GH_HTTPS_URL=""
+GH_REF=""
+GH_SUBDIR=""
+CACHE_PARENT=""
+
+SELF_REAL="$(_realpath "$0" 2>/dev/null || printf '%s' "$0")"
+# Cache-layout contract (shared with .context/hooks/ctx-hook.sh — keep in sync):
+# 1. Line below keeps single-line INSTALL_SOURCE assignment (parsed without sourcing by ctx-hook.sh).
+# 2. CACHE_ROOT is "$CTX_CACHE_DIR" or "${XDG_CACHE_HOME:-$HOME/.cache}/agent-context".
+# 3. VENV_ROOT="$CACHE_ROOT/venvs", CACHE_VENV="$VENV_ROOT/$SOURCE_HASH" -> relative symlink "${SOURCE_HASH}.v.<suffix>".
+# 4. Bootstrap lock path is LOCK_FILE="${CACHE_VENV}.flock".
+# 5. Best-effort fallback symlink is CURRENT_LINK="$CACHE_ROOT/current-venv" -> "$CACHE_VENV".
+INSTALL_SOURCE="${CTX_INSTALL_SOURCE:-git+https://github.com/techleek/agent-context.git}"
+TOKEN_ENV="${CTX_TOKEN_ENV-AGENT_CONTEXT_TOKEN}"
+PY_BIN="$(_find_python311 || true)"
+
+TOKEN_VAL=""
+if [ -n "$TOKEN_ENV" ]; then
+  if [[ ! "$TOKEN_ENV" =~ ^[A-Z_][A-Z0-9_]*$ ]]; then
+    printf 'error: invalid CTX_TOKEN_ENV "%s" (expected uppercase env var name)\n' "$TOKEN_ENV" >&2
+    exit 2
+  fi
+  TOKEN_VAL="${!TOKEN_ENV:-}"
+fi
+
+CACHE_ROOT=""
+SOURCE_HASH=""
+if [ -z "${CTX_CACHE_DIR:-}" ]; then
+  if [ -z "${CTX_INSTALL_SOURCE:-}" ]; then
+    case "$INSTALL_SOURCE" in
+      *@*)
+        # Pinned source bypasses PYTHONPATH, PATH, and ambient site-packages installs.
+        ;;
+      *)
+        if [ -n "${PYTHONPATH:-}" ] && [ -n "$PY_BIN" ]; then
+          _ver="$("$PY_BIN" -P -m agent_context --version </dev/null 2>/dev/null)" || _ver=""
+          if _is_agent_ctx_output "$_ver"; then
+            exec "$PY_BIN" -P -m agent_context "$@"
+          fi
+        fi
+
+        SEEN_REAL=":"
+        if [ -n "${PATH:-}" ]; then
+          IFS=: read -ra PATH_DIRS <<< "$PATH"
+          for dir in ${PATH_DIRS[@]+"${PATH_DIRS[@]}"}; do
+            [ -z "$dir" ] && continue
+            case "$dir" in
+              /*) ;;
+              *) continue ;;
+            esac
+            CANDIDATE="${dir%/}/ctx"
+            if [ -x "$CANDIDATE" ] && [ ! -d "$CANDIDATE" ]; then
+              CANDIDATE_REAL="$(_realpath "$CANDIDATE" 2>/dev/null || printf '%s' "$CANDIDATE")"
+              [ "$CANDIDATE_REAL" = "$SELF_REAL" ] && continue
+              case "$CANDIDATE_REAL" in
+                */scripts/ctx) continue ;;
+              esac
+              case "$SEEN_REAL" in
+                *":$CANDIDATE_REAL:"*) continue ;;
+              esac
+              SEEN_REAL="$SEEN_REAL$CANDIDATE_REAL:"
+              _ver="$(_run_clean_py "$CANDIDATE" --version </dev/null 2>/dev/null)" || _ver=""
+              if _is_agent_ctx_output "$_ver"; then
+                exec env "${_PY_UNSET_ENV[@]}" "$CANDIDATE" "$@"
+              fi
+            fi
+          done
+        fi
+
+        if [ -n "$PY_BIN" ]; then
+          _ver="$(_run_clean_py "$PY_BIN" -P -E -m agent_context --version </dev/null 2>/dev/null)" || _ver=""
+          if _is_agent_ctx_output "$_ver"; then
+            exec env "${_PY_UNSET_ENV[@]}" "$PY_BIN" -P -E -m agent_context "$@"
+          fi
+        fi
+        ;;
+    esac
+  fi
+
+  CACHE_BASE=""
+  if [ -n "${XDG_CACHE_HOME:-}" ]; then
+    case "$XDG_CACHE_HOME" in
+      /*) CACHE_BASE="$XDG_CACHE_HOME" ;;
+    esac
+  fi
+  if [ -z "$CACHE_BASE" ] && [ -n "${HOME:-}" ]; then
+    case "$HOME" in
+      /*) CACHE_BASE="$HOME/.cache" ;;
+    esac
+  fi
+  if [ -z "$CACHE_BASE" ]; then
+    printf 'error: cannot determine user cache directory (set absolute HOME, XDG_CACHE_HOME, or CTX_CACHE_DIR)\n' >&2
+    exit 1
+  fi
+  CACHE_ROOT="${CACHE_BASE%/}/agent-context"
+else
+  case "$CTX_CACHE_DIR" in
+    /*) CACHE_ROOT="$CTX_CACHE_DIR" ;;
+    *)
+      printf 'error: CTX_CACHE_DIR must be an absolute path: %s\n' "$CTX_CACHE_DIR" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+while [ "$CACHE_ROOT" != "/" ] && [ "${CACHE_ROOT%/}" != "$CACHE_ROOT" ]; do
+  CACHE_ROOT="${CACHE_ROOT%/}"
 done
 
-CACHE_BASE="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}"
-CACHE_VENV="${CTX_CACHE_DIR:-$CACHE_BASE/agent-context/venv}"
-if [ ! -x "$CACHE_VENV/bin/ctx" ]; then
-  mkdir -p "$(dirname "$CACHE_VENV")"
-  python3 -m venv "$CACHE_VENV"
-  "$CACHE_VENV/bin/pip" install --quiet "${CTX_INSTALL_SOURCE:-git+https://github.com/techleek/agent-context.git@9922df006ea637b8be1fcb84c062bb5a7a07b949}"
+SOURCE_HASH="$(_hash_source "$INSTALL_SOURCE" || true)"
+if [ -z "$SOURCE_HASH" ]; then
+  printf 'error: Python 3.11+ or sha256sum/shasum is required to bootstrap agent-context\n' >&2
+  exit 1
 fi
+if [ -L "$CACHE_ROOT" ] || { [ -e "$CACHE_ROOT" ] && [ ! -O "$CACHE_ROOT" ]; }; then
+  printf 'error: cache root is a symlink or not owned by the current user: %s (remove symlink, fix ownership, or set CTX_CACHE_DIR)\n' "$CACHE_ROOT" >&2
+  exit 1
+fi
+
+VENV_ROOT="$CACHE_ROOT/venvs"
+CACHE_VENV="$VENV_ROOT/$SOURCE_HASH"
+
+if [ -L "$VENV_ROOT" ] || { [ -e "$VENV_ROOT" ] && [ ! -O "$VENV_ROOT" ]; }; then
+  printf 'error: cache venv root is a symlink or not owned by the current user: %s (remove symlink, fix ownership, or set CTX_CACHE_DIR)\n' "$VENV_ROOT" >&2
+  exit 1
+fi
+_validate_cache_venv 0
+
+if ! _cache_venv_ready "$CACHE_VENV"; then
+  if [ -z "$PY_BIN" ]; then
+    printf 'error: Python 3.11+ is required to bootstrap agent-context (%s)\n' "$INSTALL_SOURCE" >&2
+    exit 1
+  fi
+
+  _parse_github_source
+  _ensure_cache_dirs
+
+  LOCK_FILE="${CACHE_VENV}.flock"
+  _acquire_bootstrap_lock
+
+  _validate_cache_venv 1
+
+  if ! _cache_venv_ready "$CACHE_VENV"; then
+    _install_into_tmp_venv
+    _write_ctx_trampoline
+    _promote_tmp_venv
+  fi
+
+  _cleanup
+fi
+
+_update_current_venv
+
+trap - EXIT INT TERM
 exec "$CACHE_VENV/bin/ctx" "$@"
