@@ -46,9 +46,9 @@ jobs:
             GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0="url.https://x-access-token:${AGENT_CONTEXT_TOKEN}@github.com/techleek/agent-context.git.insteadOf" \
             GIT_CONFIG_VALUE_0="https://github.com/techleek/agent-context.git" \
-            pip install "git+https://github.com/techleek/agent-context.git@84bd5eb894d212249ab750a1d21ef19b93d4f367"
+            pip install "git+https://github.com/techleek/agent-context.git@ce1937589a4ef2865263bd804457a407bc62a0a0"
           else
-            pip install "git+https://github.com/techleek/agent-context.git@84bd5eb894d212249ab750a1d21ef19b93d4f367"
+            pip install "git+https://github.com/techleek/agent-context.git@ce1937589a4ef2865263bd804457a407bc62a0a0"
           fi
 
       - name: Run periodic context curation
