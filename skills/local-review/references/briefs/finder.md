@@ -12,6 +12,9 @@ your dispatch prompt.
    Read the surrounding code, callers and tests as needed; bugs often sit just outside the diff.
 3. If ROUND is 2 or more, run `python3 SKILL_DIR/scripts/ledger.py summary WORKDIR` for the known
    findings, which you shouldn't re-report, and work on FOCUS.
+4. If DELTA is set (follow-up review of a new commit), focus on bugs and regressions introduced by
+   `WORKDIR/DELTA` (use `WORKDIR/diff.patch` and `REPO` to inspect callers, invariants, and mirror
+   paths touched by the delta). Don't report low/nit items on lines untouched by `WORKDIR/DELTA`.
 
 Report the plausible issues from your angle, each with a concrete failure scenario and `file:line`
 evidence. Where a quick probe can show the behaviour, run it on head and on `WORKDIR/base`

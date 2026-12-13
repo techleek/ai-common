@@ -9,11 +9,13 @@ SKILL_DIR={SKILL_DIR}
 WORKDIR={WORKDIR}
 REPO={repo root}
 ROUND={N}
+REV={R}                  (verifier, delta finder when follow-up)
 ANGLE={angle}            (finder, owner; the judge's angle for a refuter)
-PACKET={file name}       (refuter, owner)
+PACKET={file name}       (refuter, owner, verifier)
+DELTA={file name}        (optional delta patch for verifier / follow-up finder)
 IDS={F3,F9}              (arbiter)
-FOCUS={one or two lines} (round ≥ 2 finders, optional)
+FOCUS={one or two lines} (round >= 2 finders, optional)
 ```
 
-Roles: `finder`, `refuter`, `owner`, `arbiter`. Formats and the probe rules are in
+Roles: `finder`, `refuter`, `owner`, `arbiter`, `verifier`. Formats and the probe rules are in
 `../protocol.md`; each angle's lens is its section of `../angles.md`.

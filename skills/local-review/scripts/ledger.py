@@ -10,26 +10,38 @@ Worker files the planner has workers write into WORKDIR (round N):
     rN-owner-<angle>.json              owners: list of {id, decision, reason, amended, guide?}
 
 Commands (each prints a short summary for the planner):
-    init     WORKDIR --base SHA --target TEXT --panel a,b,c [--min-severity medium]
-    ingest   WORKDIR --round N --phase find|refute|owner
-    route    WORKDIR --round N [--max-judges 2] [--batch 10]   -> rN-packet-refute-<judge>[-deep][-k].json
-    triage   WORKDIR --round N                                 -> rN-packet-owner-*.json, tradeoffs
-    resolve  WORKDIR ID --status confirmed|rejected|disputed --note TEXT   (planner arbitration)
-    merge    WORKDIR DUP_ID --into KEEP_ID                     (duplicate the script missed)
-    panel    WORKDIR --set a,b,c                               (change panel for next round)
-    guide    WORKDIR list|add|edit|drop|mark-applied ...       (manage style/best-practice proposals)
-    status   WORKDIR [--round N]     counts, open items, convergence signal
-    summary  WORKDIR                 one line per finding (brief for later rounds)
-    report   WORKDIR [--out PATH]    draft report.md from the ledger
+    init         WORKDIR --base SHA --target TEXT --panel a,b,c [--min-severity medium] [--head SHA]
+    ingest       WORKDIR --round N --phase find|refute|owner
+    route        WORKDIR --round N [--max-judges 2] [--batch 10]   -> rN-packet-refute-<judge>[-deep][-k].json
+    triage       WORKDIR --round N                                 -> rN-packet-owner-*.json, tradeoffs
+    resolve      WORKDIR ID --status confirmed|rejected|disputed --note TEXT   (planner arbitration)
+    merge        WORKDIR DUP_ID --into KEEP_ID                     (duplicate the script missed)
+    panel        WORKDIR --set a,b,c                               (change panel for next round)
+    guide        WORKDIR list|add|edit|drop|mark-applied ...       (manage style/best-practice proposals)
+    rev-start    WORKDIR --head SHA [--base SHA] [--delta-files ...] [--delta-patch PATH] [--author-json PATH]
+    verify-ingest WORKDIR --rev R
+    export-state WORKDIR [--out PATH] [--cycle N] [--max-cycles 3]
+    import-state WORKDIR --state-json PATH
+    status       WORKDIR [--round N]     counts, open items, convergence signal
+    summary      WORKDIR                 one line per finding (brief for later rounds)
+    report       WORKDIR [--out PATH]    draft report.md from the ledger
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 SEVERITIES = ["nit", "low", "medium", "high", "critical"]
 SEV = {s: i for i, s in enumerate(SEVERITIES)}
@@ -49,20 +61,61 @@ OPPOSING: dict[str, list[str]] = {
 }
 GENERALISTS = ["correctness-reliability", "bug-hunter"]
 LINE_WINDOW = 3
+VALID_VERDICTS = {
+    "fixed",
+    "still_fixed",
+    "partially_fixed",
+    "still_open",
+    "regressed",
+    "withdrawn",
+    "disputed",
+    "still_rejected",
+}
+PATH_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])(\.?[A-Za-z0-9_./-]+\.[A-Za-z][A-Za-z0-9]{0,9})(?::\d+(?:-\d+)?)?(?![A-Za-z0-9_./-])"
+)
 GUIDE_ACTIONS = ("propose", "corroborate", "clarify", "dispute", "supersede")
 GUIDE_SCOPES = ("repo", "shared")
 CTX_FACT_RE = re.compile(r"\bF-\d{3,}\b")
 
 
 # --------------------------------------------------------------------------- #
+@contextlib.contextmanager
+def _ledger_lock(wd: Path):
+    wd.mkdir(parents=True, exist_ok=True)
+    lock_path = wd / ".ledger.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        if fcntl is not None:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def load(wd: Path) -> dict:
     return json.loads((wd / "ledger.json").read_text(encoding="utf-8"))
 
 
 def save(wd: Path, led: dict) -> None:
-    tmp = wd / "ledger.json.tmp"
-    tmp.write_text(json.dumps(led, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(wd / "ledger.json")
+    _atomic_write_text(wd / "ledger.json", json.dumps(led, indent=2) + "\n")
 
 
 def read_json_list(p: Path) -> list[dict]:
@@ -83,6 +136,97 @@ def sev(x: str | None) -> str:
 
 def words(s: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9_]+", s.lower()) if len(w) > 2}
+
+
+def norm_rel_path(raw: str) -> str:
+    p = raw.strip().strip('"').strip("'")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _strip_diff_prefix(raw: str) -> str:
+    p = raw.strip().strip('"').strip("'")
+    if p.startswith(("a/", "b/")):
+        p = p[2:]
+    return norm_rel_path(p)
+
+
+def parse_patch_files(patch_text: str) -> list[str]:
+    """Extract normalized repo-relative paths from unified diff headers."""
+    files: set[str] = set()
+    for raw_line in patch_text.splitlines():
+        if raw_line.startswith(("+++ ", "--- ")):
+            target = raw_line[4:].split("\t", 1)[0].strip()
+            if target and target != "/dev/null":
+                files.add(_strip_diff_prefix(target))
+        elif raw_line.startswith("diff --git "):
+            parts = raw_line[len("diff --git "):].split()
+            if len(parts) >= 2:
+                for p in (parts[0], parts[1]):
+                    if p and p != "/dev/null":
+                        files.add(_strip_diff_prefix(p))
+    return sorted(f for f in files if f)
+
+
+def extract_cited_files(f: dict) -> set[str]:
+    """Collect the finding's own file and any file paths cited in evidence/refutations."""
+    out: set[str] = set()
+    if f.get("file"):
+        out.add(norm_rel_path(str(f["file"])))
+    for rf in f.get("ref_files") or []:
+        if rf:
+            out.add(norm_rel_path(str(rf)))
+    texts = [evidence_text(f.get("evidence")), str(f.get("resolution", ""))]
+    for x in f.get("xref") or []:
+        texts.append(evidence_text(x.get("evidence")))
+        texts.append(str(x.get("note", "")))
+    if isinstance(f.get("owner"), dict):
+        texts.append(str(f["owner"].get("reason", "")))
+    if isinstance(f.get("verification"), dict):
+        texts.append(str(f["verification"].get("evidence", "")))
+        texts.append(str(f["verification"].get("note", "")))
+    for text in texts:
+        for m in PATH_TOKEN_RE.finditer(text):
+            tok = norm_rel_path(m.group(1))
+            if not tok or tok in (".", "..") or tok.startswith("..") or tok.endswith("."):
+                continue
+            if tok.startswith(("/", "~")):
+                continue
+            if tok.startswith(".") and "/" not in tok and "." not in tok[1:]:
+                continue
+            out.add(tok)
+    return out
+
+
+def files_intersect(cited_files: set[str], delta_files: set[str]) -> bool:
+    if not cited_files or not delta_files:
+        return False
+    for c in cited_files:
+        cn = norm_rel_path(c)
+        if cn in delta_files:
+            return True
+        if "/" not in cn and any(d == cn or d.endswith("/" + cn) for d in delta_files):
+            return True
+    return False
+
+
+def rejection_reason(f: dict) -> str:
+    if f.get("owner") and f["owner"].get("decision") == "retract":
+        return f"retracted by owner: {f['owner'].get('reason', '')}"
+    ref = "; ".join(f"refuted by {x['by']}: {x['note']}" for x in f.get("xref", []) if x["stance"] == "refute")
+    return ref or f.get("resolution", "")
+
+
+def stale_rejection_reason(f: dict) -> str:
+    parts = [rejection_reason(f)]
+    evs = [str(x.get("evidence", "")).strip() for x in f.get("xref", []) if x.get("stance") == "refute" and x.get("evidence")]
+    if evs:
+        parts.append("evidence: " + ", ".join(evs))
+    res = (f.get("resolution") or "").strip()
+    if res and res not in parts[0]:
+        parts.append(res)
+    return "; ".join(p for p in parts if p)
 
 
 def same_issue(a: dict, b: dict, a_angle: str, b_angles: list[str]) -> bool:
@@ -167,25 +311,27 @@ def _signal_survives(f: dict, sig: dict) -> bool:
     act = sig.get("action")
     owner_dec = (f.get("owner") or {}).get("decision")
     if src == "find":
-        return st == "confirmed"
+        return st in ("confirmed", "fixed")
     if src == "refute":
         if act in ("clarify", "dispute", "supersede"):
             if owner_dec == "uphold":
                 return False
             if sig.get("stance") == "refute":
-                return st == "rejected" or owner_dec == "amend"
+                return st == "rejected" or (owner_dec == "amend" and st in ("confirmed", "fixed"))
             if sig.get("stance") == "conflict":
-                return st in ("confirmed", "disputed")
+                return st in ("confirmed", "fixed", "disputed")
             return False
         if act in ("propose", "corroborate"):
-            return sig.get("stance") == "endorse" and st == "confirmed"
+            return sig.get("stance") == "endorse" and st in ("confirmed", "fixed")
         return False
     if src == "owner":
         sig_dec = sig.get("decision") or owner_dec
         if act in ("clarify", "dispute", "supersede"):
-            return sig_dec in ("retract", "amend", "uphold") and st in ("rejected", "confirmed")
+            return (sig_dec == "retract" and st == "rejected") or (
+                sig_dec in ("amend", "uphold") and st in ("confirmed", "fixed")
+            )
         if act in ("propose", "corroborate"):
-            return st == "confirmed"
+            return st in ("confirmed", "fixed")
         return False
     return False
 
@@ -218,9 +364,9 @@ def sync_guide_proposals(led: dict) -> None:
         finding_survivors.append((f, surviving))
 
     for f, surviving in finding_survivors:
-        # Auto-corroborate existing agent-context [F-NNN] citations on confirmed findings,
+        # Auto-corroborate existing agent-context [F-NNN] citations on confirmed/fixed findings,
         # unless any surviving explicit signal across findings already targets that F-NNN.
-        if f.get("status") == "confirmed":
+        if f.get("status") in ("confirmed", "fixed"):
             seen_fids: list[str] = []
             for fid in CTX_FACT_RE.findall(evidence_text(f.get("evidence"))):
                 fid_up = fid.upper()
@@ -313,16 +459,20 @@ def guide_line(g: dict) -> str:
 # --------------------------------------------------------------------------- #
 def cmd_init(a) -> None:
     wd = Path(a.workdir)
-    wd.mkdir(parents=True, exist_ok=True)
-    led = {"base": a.base, "target": a.target, "min_severity": sev(a.min_severity),
-           "panel": [p.strip() for p in a.panel.split(",") if p.strip()],
-           "next_id": 1, "next_guide_id": 1, "findings": [], "guide_proposals": [], "rounds": []}
-    save(wd, led)
+    with _ledger_lock(wd):
+        head = a.head or ""
+        led = {"base": a.base, "head": head, "target": a.target, "min_severity": sev(a.min_severity),
+               "panel": [p.strip() for p in a.panel.split(",") if p.strip()],
+               "revision": 1,
+               "revisions": [{"rev": 1, "base": a.base, "head": head, "prev_head": "", "delta_files": []}],
+               "next_id": 1, "next_guide_id": 1, "findings": [], "guide_proposals": [], "rounds": []}
+        save(wd, led)
     print(f"ledger initialised in {wd}; panel: {', '.join(led['panel'])}")
 
 
 def ingest_find(wd: Path, led: dict, rnd: int) -> None:
     new, merged = 0, 0
+    rev = led.get("revision", 1)
     led.setdefault("coverage", {})
     rounds = led.setdefault("rounds", [])
     if not any(r["n"] == rnd for r in rounds):
@@ -363,8 +513,9 @@ def ingest_find(wd: Path, led: dict, rnd: int) -> None:
                 _append_unique_signals(dup.setdefault("guide_signals", []), sigs)
                 merged += 1
                 continue
-            f.update(id=f"F{led['next_id']}", round_found=rnd, angles=[angle], status="pending",
-                     xref=[], owner=None, resolution="", judges=[], guide_signals=sigs)
+            f.update(id=f"F{led['next_id']}", round_found=rnd, rev_found=rev, angles=[angle], status="pending",
+                     xref=[], owner=None, resolution="", judges=[], verification=None, author_response=None,
+                     guide_signals=sigs)
             led["next_id"] += 1
             led["findings"].append(f)
             new += 1
@@ -432,6 +583,10 @@ DEEP_REFUTE_ANGLES = {"concurrency", "security"}
 def needs_deep_refuter(f: dict) -> bool:
     """Critical findings, and concurrency or security findings at high or above (runtime.md)."""
     return f["severity"] == "critical" or (SEV[f["severity"]] >= SEV["high"] and bool(DEEP_REFUTE_ANGLES & set(f["angles"])))
+
+
+def needs_deep_verifier(f: dict) -> bool:
+    return needs_deep_refuter(f) or (f.get("author_response") or {}).get("action") == "disagree"
 
 
 def judges_for(f: dict, led: dict, max_judges: int) -> list[str]:
@@ -561,12 +716,20 @@ def cmd_merge(a) -> None:
     dup, keep = idx.get(a.id), idx.get(a.into)
     if not dup or not keep or dup is keep:
         sys.exit("merge needs two distinct existing finding IDs")
+    if dup.get("status") == "merged" or keep.get("status") == "merged":
+        sys.exit(f"cannot merge {a.id} into {a.into}: both findings must not already have status 'merged'")
     for ang in dup["angles"]:
         if ang not in keep["angles"]:
             keep["angles"].append(ang)
     if SEV[dup["severity"]] > SEV[keep["severity"]]:
         keep["severity"] = dup["severity"]
     keep["xref"] += dup["xref"]
+    refs = list(keep.get("ref_files") or [])
+    for rf in list(dup.get("ref_files") or []) + ([dup["file"]] if dup.get("file") else []):
+        if rf and rf not in refs:
+            refs.append(rf)
+    if refs:
+        keep["ref_files"] = refs
     ev = evidence_text(dup.get("evidence"))
     if ev:
         cur = evidence_text(keep.get("evidence"))
@@ -586,6 +749,834 @@ def cmd_panel(a) -> None:
     print(f"panel: {', '.join(led['panel'])}")
 
 
+def _extract_author_responses(data: object) -> list[dict]:
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        if isinstance(data.get("responses"), list):
+            return [x for x in data["responses"] if isinstance(x, dict)]
+        if isinstance(data.get("payload"), dict) and isinstance(data["payload"].get("responses"), list):
+            return [x for x in data["payload"]["responses"] if isinstance(x, dict)]
+        latest = data.get("latest_author")
+        if isinstance(latest, dict):
+            payload = latest.get("payload")
+            if isinstance(payload, dict) and isinstance(payload.get("responses"), list):
+                return [x for x in payload["responses"] if isinstance(x, dict)]
+    return []
+
+
+def cmd_rev_start(a: argparse.Namespace) -> None:
+    wd = Path(a.workdir)
+    led = load(wd)
+    prev_rev = led.get("revision", 1)
+    new_rev = prev_rev + 1
+    prev_head = led.get("head", "")
+    prev_unverified = set(_unverified_targets(led))
+    if a.base:
+        led["base"] = a.base
+    led["head"] = a.head
+    led["revision"] = new_rev
+
+    dfiles: set[str] = set()
+    if a.delta_files:
+        dfiles.update(norm_rel_path(x) for x in a.delta_files.split(",") if x.strip())
+    if a.delta_patch:
+        dfiles.update(parse_patch_files(Path(a.delta_patch).read_text(encoding="utf-8")))
+    delta_list = sorted(x for x in dfiles if x)
+
+    revisions = led.setdefault("revisions", [])
+    if not revisions:
+        revisions.append({"rev": 1, "base": led["base"], "head": prev_head, "prev_head": "", "delta_files": []})
+    rev_entry: dict = {
+        "rev": new_rev,
+        "base": led["base"],
+        "head": a.head,
+        "prev_head": prev_head,
+        "delta_files": delta_list,
+    }
+    revisions.append(rev_entry)
+
+    responded_ids: set[str] = set()
+    if a.author_json:
+        raw_author = json.loads(Path(a.author_json).read_text(encoding="utf-8"))
+        idx = by_id(led)
+        for resp in _extract_author_responses(raw_author):
+            fid = str(resp.get("id", ""))
+            f = idx.get(fid)
+            if not f:
+                continue
+            f["author_response"] = {
+                "rev": new_rev,
+                "action": str(resp.get("action", "")).lower().strip(),
+                "commit": resp.get("commit", ""),
+                "evidence": resp.get("evidence", ""),
+                "note": resp.get("note", ""),
+            }
+            responded_ids.add(fid)
+
+    _clear_verify_artifacts(wd, min_rev=new_rev)
+
+    floor = SEV[led["min_severity"]]
+    deep_items: list[dict] = []
+    std_items: list[dict] = []
+    for f in led["findings"]:
+        st = f["status"]
+        if st in ("merged", "pending"):
+            continue
+        check_kind = None
+        if st == "confirmed" and (SEV[f["severity"]] >= floor or f["id"] in responded_ids or f["id"] in prev_unverified):
+            check_kind = "verify"
+        elif st == "disputed":
+            check_kind = "verify"
+        elif st == "fixed" and (files_intersect(extract_cited_files(f), dfiles) or f["id"] in responded_ids or f["id"] in prev_unverified):
+            check_kind = "recheck_fixed"
+        elif st == "rejected" and (files_intersect(extract_cited_files(f), dfiles) or f["id"] in prev_unverified):
+            check_kind = "stale_rejection"
+        if not check_kind:
+            continue
+
+        is_deep = needs_deep_refuter(f) if check_kind in ("stale_rejection", "recheck_fixed") else needs_deep_verifier(f)
+        out_name = f"rev{new_rev}-verify-deep.json" if is_deep else f"rev{new_rev}-verify.json"
+        item = {
+            "id": f["id"],
+            "rev": new_rev,
+            "head": a.head,
+            "packet": out_name,
+            "check_kind": check_kind,
+            "title": f["title"],
+            "file": f["file"],
+            "line": f.get("line"),
+            "severity": f["severity"],
+            "scenario": f.get("scenario", ""),
+            "evidence": evidence_text(f.get("evidence")),
+            "suggested_fix": f.get("suggested_fix", ""),
+            "angles": f["angles"],
+            "status": st,
+            "resolution": stale_rejection_reason(f) if check_kind == "stale_rejection" else f.get("resolution", ""),
+            "author_response": f.get("author_response"),
+            "previous_verification": f.get("verification"),
+        }
+        if f["id"] in prev_unverified:
+            item["carried_forward_from_rev"] = prev_rev
+        (deep_items if is_deep else std_items).append(item)
+
+    carried = sorted(item["id"] for item in deep_items + std_items if item["id"] in prev_unverified)
+    if carried:
+        rev_entry["carried_forward"] = carried
+
+    rev_entry["verify_targets"] = {item["id"]: item["check_kind"] for item in deep_items + std_items}
+    verify_packets: dict[str, list[str]] = {}
+    if deep_items:
+        verify_packets[f"rev{new_rev}-verify-deep.json"] = [item["id"] for item in deep_items]
+    if std_items:
+        verify_packets[f"rev{new_rev}-verify.json"] = [item["id"] for item in std_items]
+    rev_entry["verify_packets"] = verify_packets
+
+    out = []
+    if deep_items:
+        name = f"rev{new_rev}-packet-verify-deep.json"
+        (wd / name).write_text(json.dumps(deep_items, indent=2) + "\n", encoding="utf-8")
+        out.append(f"{name} ({len(deep_items)}, deep tier)")
+    if std_items:
+        name = f"rev{new_rev}-packet-verify.json"
+        (wd / name).write_text(json.dumps(std_items, indent=2) + "\n", encoding="utf-8")
+        out.append(f"{name} ({len(std_items)})")
+
+    next_round = max(
+        [r["n"] for r in led.get("rounds", [])] + [f.get("round_found", 0) for f in led["findings"]] + [0]
+    ) + 1
+    save(wd, led)
+    print(f"rev {new_rev}: {prev_head[:10] or '-'} -> {a.head[:10]}, delta files {len(delta_list)}, next_round {next_round}")
+    if carried:
+        print(f"carrying forward {len(carried)} unverified check(s) from rev {prev_rev}: {', '.join(carried)}")
+    print("packets:\n  " + "\n  ".join(out) if out else "nothing to verify")
+    if out:
+        print("write each verifier's output to the packet name with 'packet-verify' -> 'verify'")
+
+
+VERIFY_FILE_RE = re.compile(r"^rev(\d+)-(?:packet-)?verify.*\.json$")
+
+
+def _clear_verify_artifacts(wd: Path, *, min_rev: int) -> None:
+    if not wd.is_dir():
+        return
+    for p in wd.iterdir():
+        if not p.is_file():
+            continue
+        m = VERIFY_FILE_RE.match(p.name)
+        if m and int(m.group(1)) >= min_rev:
+            p.unlink()
+
+
+def _parse_rev_int(val: object, label: str, fname: str) -> int:
+    if isinstance(val, bool):
+        sys.exit(f"verify-ingest rejected: invalid {label} {val!r} in {fname}")
+    try:
+        return int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        sys.exit(f"verify-ingest rejected: invalid {label} {val!r} in {fname}")
+
+
+def _parse_verify_file(p: Path) -> tuple[dict[str, object], list[dict]]:
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        sys.exit(f"verify-ingest rejected: {p.name} is not valid JSON ({e})")
+    if isinstance(raw, list):
+        return {}, raw
+    if isinstance(raw, dict):
+        entries = None
+        for key in ("results", "verdicts", "findings", "items"):
+            if key in raw:
+                entries = raw[key]
+                break
+        if isinstance(entries, list):
+            meta = {k: raw[k] for k in ("rev", "head", "packet") if k in raw}
+            return meta, entries
+    sys.exit(f"verify-ingest rejected: {p.name} must be a JSON list or an object with a 'results' list")
+
+
+ALLOWED_BY_CHECK_KIND = {
+    "verify": {"fixed", "partially_fixed", "still_open", "regressed", "withdrawn", "disputed"},
+    "stale_rejection": {"still_rejected", "regressed"},
+    "recheck_fixed": {"still_fixed", "fixed", "regressed", "partially_fixed", "still_open"},
+}
+
+
+def cmd_verify_ingest(a: argparse.Namespace) -> None:
+    wd = Path(a.workdir)
+    led = load(wd)
+    active_rev = led.get("revision", 1)
+    if a.rev != active_rev:
+        sys.exit(f"verify-ingest --rev {a.rev} rejected: active revision is {active_rev}")
+
+    rev_entry: dict | None = None
+    for r in reversed(led.get("revisions") or []):
+        if r.get("rev") == a.rev:
+            rev_entry = r
+            break
+    expected_head = str((rev_entry or {}).get("head") or led.get("head") or "").strip()
+
+    verify_targets: dict[str, str] | None = None
+    verify_packets: dict[str, set[str]] | None = None
+    if rev_entry and isinstance(rev_entry.get("verify_targets"), dict):
+        verify_targets = {str(k): str(v) for k, v in rev_entry["verify_targets"].items()}
+    if rev_entry and isinstance(rev_entry.get("verify_packets"), dict):
+        verify_packets = {str(k): {str(x) for x in (v or [])} for k, v in rev_entry["verify_packets"].items()}
+
+    if verify_targets is None or verify_packets is None:
+        legacy_targets: dict[str, str] = {}
+        legacy_packets: dict[str, set[str]] = {}
+        for pkt in sorted(wd.glob(f"rev{a.rev}-packet-verify*.json")):
+            out_name = pkt.name.replace("-packet-verify", "-verify")
+            fids = legacy_packets.setdefault(out_name, set())
+            for item in read_json_list(pkt):
+                if item.get("id") and item.get("check_kind"):
+                    fid = str(item["id"])
+                    legacy_targets[fid] = str(item["check_kind"])
+                    fids.add(fid)
+        if verify_targets is None:
+            verify_targets = legacy_targets
+        if verify_packets is None:
+            verify_packets = legacy_packets
+
+    id_to_packet = {fid: fname for fname, fids in verify_packets.items() for fid in fids}
+
+    # Pass 1: validate every scheduled output file read-only before mutating ledger.json
+    warnings: list[str] = []
+    for p in sorted(wd.glob(f"rev{a.rev}-verify*.json")):
+        if p.name not in verify_packets:
+            warnings.append(f"warning: ignoring unscheduled verifier file {p.name}")
+
+    seen_ids: dict[str, str] = {}
+    validated: list[tuple[str, str, dict]] = []
+    for fname, expected_ids in sorted(verify_packets.items()):
+        p = wd / fname
+        if not p.is_file():
+            continue
+        meta, entries = _parse_verify_file(p)
+        if meta.get("rev") is not None:
+            file_rev = _parse_rev_int(meta["rev"], "rev", fname)
+            if file_rev != a.rev:
+                sys.exit(f"verify-ingest rejected: {fname} has rev {file_rev} (expected {a.rev})")
+        if meta.get("packet"):
+            file_pkt = str(meta["packet"]).strip()
+            if file_pkt != fname:
+                sys.exit(f"verify-ingest rejected: {fname} declares packet '{file_pkt}' (expected '{fname}')")
+        top_head = str(meta.get("head") or "").strip()
+
+        for v in entries:
+            if not isinstance(v, dict):
+                sys.exit(f"verify-ingest rejected: non-object entry in {fname}")
+            fid = str(v.get("id") or "").strip()
+            if fid and fid in seen_ids:
+                sys.exit(f"verify-ingest rejected: duplicate verdict for {fid} (in {seen_ids[fid]} and {fname})")
+            if fid:
+                seen_ids[fid] = fname
+            if v.get("rev") is not None:
+                entry_rev = _parse_rev_int(v["rev"], f"rev for {fid or '?'}", fname)
+                if entry_rev != a.rev:
+                    sys.exit(f"verify-ingest rejected: {fname} entry {fid or '?'} has rev {entry_rev} (expected {a.rev})")
+            if v.get("packet"):
+                entry_pkt = str(v["packet"]).strip()
+                if entry_pkt != fname:
+                    sys.exit(f"verify-ingest rejected: {fname} entry {fid or '?'} declares packet '{entry_pkt}' (expected '{fname}')")
+            if fid not in verify_targets:
+                warnings.append(f"warning: {fid or '?'} is not in rev {a.rev} verify packets; skipped")
+                continue
+            if fid not in expected_ids:
+                warnings.append(f"warning: {fid} in {fname} belongs to packet '{id_to_packet.get(fid, '?')}'; skipped")
+                continue
+            if expected_head:
+                entry_head = str(v.get("head") or top_head or "").strip()
+                if not entry_head:
+                    sys.exit(f"verify-ingest rejected: {fname} entry {fid} missing 'head' (expected '{expected_head}')")
+                if entry_head != expected_head:
+                    sys.exit(f"verify-ingest rejected: {fname} entry {fid} has head '{entry_head}' (expected '{expected_head}')")
+            validated.append((fname, fid, v))
+
+    # Pass 2: apply validated verdicts and mark missing targets disputed
+    idx = by_id(led)
+    counts: dict[str, int] = {}
+    ingested_ids: set[str] = set()
+    head = led.get("head", "")
+
+    for fname, fid, v in validated:
+        f = idx.get(fid)
+        if not f:
+            continue
+        ingested_ids.add(fid)
+        check_kind = verify_targets[fid]
+        raw_verdict = str(v.get("verdict") or "").lower().strip()
+        evidence = str(v.get("evidence") or "").strip()
+        note = str(v.get("note") or "").strip()
+        verdict = raw_verdict
+
+        if raw_verdict not in VALID_VERDICTS:
+            warnings.append(f"warning: unknown verdict '{raw_verdict}' for {fid} in {fname}; marked 'disputed' for adjudication")
+            verdict = "disputed"
+            f["status"] = "disputed"
+            f["resolution"] = f"unrecognized verifier verdict '{raw_verdict}' for {check_kind}; needs adjudication"
+        else:
+            allowed = ALLOWED_BY_CHECK_KIND.get(check_kind)
+            if allowed is not None and verdict not in allowed:
+                warnings.append(
+                    f"warning: {fid} verdict '{raw_verdict}' invalid for {check_kind} packet; marked 'disputed' for adjudication"
+                )
+                verdict = "disputed"
+                f["status"] = "disputed"
+                f["resolution"] = f"invalid verifier verdict '{raw_verdict}' for {check_kind}; needs adjudication"
+            else:
+                if verdict in ("fixed", "still_fixed") and not evidence:
+                    warnings.append(f"warning: {fid} verdict '{verdict}' lacks evidence; downgraded to 'still_open'")
+                    verdict = "still_open"
+                elif verdict == "withdrawn":
+                    ar = f.get("author_response")
+                    has_rebuttal = isinstance(ar, dict) and ar.get("rev") == a.rev and ar.get("action") in ("disagree", "wontfix")
+                    if not evidence:
+                        warnings.append(f"warning: {fid} verdict 'withdrawn' lacks evidence; downgraded to 'disputed'")
+                        verdict = "disputed"
+                    elif not has_rebuttal:
+                        warnings.append(f"warning: {fid} verdict 'withdrawn' lacks current-rev author rebuttal; downgraded to 'disputed'")
+                        verdict = "disputed"
+
+                if verdict in ("fixed", "still_fixed"):
+                    f["status"] = "fixed"
+                elif verdict in ("partially_fixed", "still_open", "regressed"):
+                    f["status"] = "confirmed"
+                    if verdict == "regressed":
+                        if not evidence_text(f.get("evidence")) and evidence:
+                            f["evidence"] = evidence
+                        if (
+                            check_kind == "stale_rejection"
+                            and isinstance(f.get("owner"), dict)
+                            and f["owner"].get("decision") == "retract"
+                        ):
+                            f["owner"] = None
+                elif verdict == "withdrawn":
+                    f["status"] = "rejected"
+                    f["resolution"] = f"withdrawn after author rebuttal: {note}" if note else "withdrawn after author rebuttal"
+                elif verdict == "disputed":
+                    f["status"] = "disputed"
+                    if note:
+                        f["resolution"] = note
+                elif verdict == "still_rejected":
+                    f["status"] = "rejected"
+
+        f["verification"] = {
+            "rev": a.rev,
+            "head": head,
+            "verdict": verdict,
+            "evidence": evidence,
+            "note": note,
+        }
+        counts[verdict] = counts.get(verdict, 0) + 1
+
+    for fid in sorted(verify_targets):
+        if fid in ingested_ids:
+            continue
+        f = idx.get(fid)
+        if not f:
+            continue
+        check_kind = verify_targets[fid]
+        pkt_name = id_to_packet.get(fid, "?")
+        warnings.append(
+            f"warning: {fid} ({check_kind}) missing from rev {a.rev} verifier output ({pkt_name}); marked 'disputed' for adjudication"
+        )
+        f["status"] = "disputed"
+        f["resolution"] = f"missing verifier result for {check_kind} in rev {a.rev}; needs adjudication"
+        f["verification"] = {
+            "rev": a.rev,
+            "head": head,
+            "verdict": "disputed",
+            "evidence": "",
+            "note": f"missing verifier result for {check_kind}",
+        }
+        counts["disputed"] = counts.get("disputed", 0) + 1
+
+    for w in warnings:
+        print(w, file=sys.stderr)
+
+    sync_guide_proposals(led)
+    save(wd, led)
+    print(f"rev {a.rev}: verified -> " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none"))
+
+
+def _unverified_targets(led: dict) -> list[str]:
+    rev = led.get("revision", 1)
+    head = str(led.get("head") or "")
+    rev_entry = next((r for r in reversed(led.get("revisions") or []) if r.get("rev") == rev), None)
+    vt = (rev_entry or {}).get("verify_targets")
+    if not isinstance(vt, dict) or not vt:
+        return []
+    idx = by_id(led)
+    missing: list[str] = []
+    for fid in sorted(vt):
+        f = idx.get(str(fid))
+        if not f or f.get("status") == "merged":
+            continue
+        ver = f.get("verification")
+        if (
+            not isinstance(ver, dict)
+            or ver.get("rev") != rev
+            or str(ver.get("head") or "") != head
+            or ver.get("verdict") not in VALID_VERDICTS
+        ):
+            missing.append(str(fid))
+    return missing
+
+
+def _compute_verdict_and_turn(led: dict, cycle: int, max_cycles: int) -> tuple[str, str]:
+    floor = SEV[led["min_severity"]]
+    major_open = [
+        f for f in led["findings"]
+        if f["status"] == "confirmed" and SEV[f["severity"]] >= max(floor, SEV["medium"])
+    ]
+    open_disp = [f for f in led["findings"] if f["status"] == "disputed"]
+    if not major_open and not open_disp:
+        return "ship", "done"
+    if (not major_open and open_disp) or (cycle >= max_cycles):
+        return "needs_human", "human"
+    return "fix first", "author"
+
+
+MAX_STATE_BYTES = 28000
+HARD_STATE_LIMIT = 55000
+
+
+def _trunc(text: str, n: int) -> str:
+    if len(text) <= n:
+        return text
+    return text[:max(0, n - 3)] + "..."
+
+
+def _compact_bytes(state: dict) -> int:
+    return len(json.dumps(state, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+
+
+def cmd_export_state(a: argparse.Namespace) -> None:
+    wd = Path(a.workdir)
+    led = load(wd)
+    rev = led.get("revision", 1)
+    unverified = _unverified_targets(led)
+    if unverified:
+        sys.exit(
+            f"export-state rejected: rev {rev} has unverified scheduled target(s) for head "
+            f"{led.get('head', '')[:10] or '-'}: {', '.join(unverified)}; run verify-ingest first"
+        )
+    cycle = a.cycle if a.cycle is not None else rev
+    verdict, turn = _compute_verdict_and_turn(led, cycle, a.max_cycles)
+    revisions = led.get("revisions") or []
+    prev_head = revisions[-1].get("prev_head", "") if revisions else ""
+    floor = SEV[led["min_severity"]]
+
+    wd_prefixes = sorted({str(wd.resolve()), str(wd)}, key=len, reverse=True)
+
+    def san(val: object) -> str:
+        s = str(val or "")
+        for pref in wd_prefixes:
+            if pref:
+                s = s.replace(pref, "WORKDIR")
+        return s
+
+    def clean_ref_files(f: dict) -> list[str]:
+        def _keep(rf: str) -> str:
+            if not rf or rf.startswith(("/", "~")) or any(rf == p or rf.startswith(p + "/") for p in wd_prefixes):
+                return ""
+            c = san(rf)
+            if not c or c == "WORKDIR" or c.startswith("WORKDIR/"):
+                return ""
+            return c
+
+        return sorted({c for rf in extract_cited_files(f) if (c := _keep(rf))})
+
+    def san_owner(ow: object) -> dict | None:
+        if not isinstance(ow, dict):
+            return None
+        return {
+            "decision": str(ow.get("decision") or ""),
+            "reason": san(ow.get("reason", "")),
+        }
+
+    def san_xref(xr: object) -> list[dict]:
+        if not isinstance(xr, list):
+            return []
+        out_xr: list[dict] = []
+        for x in xr:
+            if not isinstance(x, dict):
+                continue
+            out_xr.append({
+                "by": str(x.get("by") or ""),
+                "stance": str(x.get("stance") or ""),
+                "evidence": san(evidence_text(x.get("evidence"))),
+                "note": san(x.get("note", "")),
+            })
+        return out_xr
+
+    def san_signals(gs: object) -> list[dict]:
+        if not isinstance(gs, list):
+            return []
+        out_gs: list[dict] = []
+        for s in gs:
+            if not isinstance(s, dict):
+                continue
+            item_s = dict(s)
+            for key in ("title", "rule", "why", "evidence"):
+                if key in item_s and isinstance(item_s[key], str):
+                    item_s[key] = san(item_s[key])
+            out_gs.append(item_s)
+        return out_gs
+
+    def san_proposals(gps: object) -> list[dict]:
+        if not isinstance(gps, list):
+            return []
+        out_gp: list[dict] = []
+        for g in gps:
+            if not isinstance(g, dict):
+                continue
+            item_g = dict(g)
+            for key in ("title", "rule", "why", "evidence", "tradeoff", "drop_reason", "applied_note"):
+                if key in item_g and isinstance(item_g[key], str):
+                    item_g[key] = san(item_g[key])
+            out_gp.append(item_g)
+        return out_gp
+
+    def san_tradeoffs(trs: object) -> list[dict]:
+        if not isinstance(trs, list):
+            return []
+        out_tr: list[dict] = []
+        for t in trs:
+            if not isinstance(t, dict):
+                continue
+            item_t = dict(t)
+            if isinstance(item_t.get("note"), str):
+                item_t["note"] = san(item_t["note"])
+            out_tr.append(item_t)
+        return out_tr
+
+    findings_out = []
+    rejected_files = {}
+    for f in led["findings"]:
+        if f["status"] == "merged":
+            continue
+        if f["status"] == "rejected":
+            rejected_files[f["id"]] = {
+                "title": san(f["title"]),
+                "file": f["file"],
+                "line": f.get("line"),
+                "severity": f["severity"],
+                "angles": f["angles"],
+                "scenario": san(f.get("scenario", "")),
+                "evidence": san(evidence_text(f.get("evidence"))),
+                "suggested_fix": san(f.get("suggested_fix", "")),
+                "reason": san(stale_rejection_reason(f)),
+                "ref_files": clean_ref_files(f),
+            }
+            continue
+        ver = f.get("verification")
+        san_ver = None
+        if isinstance(ver, dict):
+            san_ver = {
+                "rev": ver.get("rev"),
+                "head": ver.get("head", ""),
+                "verdict": ver.get("verdict", ""),
+                "evidence": san(ver.get("evidence", "")),
+                "note": san(ver.get("note", "")),
+            }
+        ar = f.get("author_response")
+        san_ar = None
+        if isinstance(ar, dict):
+            san_ar = {
+                "rev": ar.get("rev"),
+                "action": ar.get("action", ""),
+                "commit": ar.get("commit", ""),
+                "evidence": san(ar.get("evidence", "")),
+                "note": san(ar.get("note", "")),
+            }
+        findings_out.append({
+            "id": f["id"],
+            "status": f["status"],
+            "severity": f["severity"],
+            "file": f["file"],
+            "line": f.get("line"),
+            "title": san(f["title"]),
+            "scenario": san(f.get("scenario", "")),
+            "evidence": san(evidence_text(f.get("evidence"))),
+            "suggested_fix": san(f.get("suggested_fix", "")),
+            "angles": f["angles"],
+            "round_found": f.get("round_found", 1),
+            "rev_found": f.get("rev_found", 1),
+            "resolution": san(f.get("resolution", "")),
+            "ref_files": clean_ref_files(f),
+            "owner": san_owner(f.get("owner")),
+            "xref": san_xref(f.get("xref")),
+            "guide_signals": san_signals(f.get("guide_signals")),
+            "verification": san_ver,
+            "author_response": san_ar,
+        })
+
+    state = {
+        "schema": 1,
+        "kind": "review",
+        "rev": rev,
+        "base_sha": led["base"],
+        "head_sha": led.get("head", ""),
+        "prev_head_sha": prev_head,
+        "target": san(led["target"]),
+        "min_severity": led["min_severity"],
+        "panel": led["panel"],
+        "verdict": verdict,
+        "turn": turn,
+        "cycle": cycle,
+        "max_cycles": a.max_cycles,
+        "next_id": led["next_id"],
+        "next_guide_id": led.get("next_guide_id", 1),
+        "findings": findings_out,
+        "rejected_files": rejected_files,
+        "tradeoffs": san_tradeoffs(led.get("tradeoffs")),
+        "guide_proposals": san_proposals(led.get("guide_proposals")),
+    }
+
+    if _compact_bytes(state) > MAX_STATE_BYTES:
+        for item in state["findings"]:
+            if item["status"] == "fixed":
+                if isinstance(item.get("verification"), dict):
+                    item["verification"]["note"] = _trunc(item["verification"].get("note", ""), 200)
+                    item["verification"]["evidence"] = _trunc(item["verification"].get("evidence", ""), 200)
+                for key in ("scenario", "evidence", "suggested_fix"):
+                    item[key] = _trunc(item.get(key, ""), 200)
+                for x in item.get("xref") or []:
+                    if isinstance(x, dict):
+                        x["note"] = _trunc(x.get("note", ""), 200)
+                        x["evidence"] = _trunc(x.get("evidence", ""), 200)
+        for info in state["rejected_files"].values():
+            for key in ("reason", "scenario", "evidence", "suggested_fix"):
+                info[key] = _trunc(info.get(key, ""), 200)
+
+    if _compact_bytes(state) > MAX_STATE_BYTES:
+        for item in state["findings"]:
+            if item["status"] == "fixed":
+                item["verification"] = None
+                item["xref"] = []
+        for info in state["rejected_files"].values():
+            info["scenario"] = ""
+            info["evidence"] = ""
+            info["suggested_fix"] = ""
+            info["reason"] = _trunc(info.get("reason", ""), 160)
+        state["guide_proposals"] = [g for g in state["guide_proposals"] if g.get("status") != "dropped"]
+
+    if _compact_bytes(state) > MAX_STATE_BYTES:
+        state["state_compacted"] = True
+        print("warning: exported state exceeded 28KB; trimmed active finding details", file=sys.stderr)
+        for item in state["findings"]:
+            if item["status"] != "fixed":
+                for key in ("scenario", "evidence", "suggested_fix", "resolution"):
+                    item[key] = _trunc(item.get(key, ""), 240)
+                for x in item.get("xref") or []:
+                    if isinstance(x, dict):
+                        x["note"] = _trunc(x.get("note", ""), 120)
+
+    sz = _compact_bytes(state)
+    if sz > HARD_STATE_LIMIT:
+        sys.exit(f"export-state failed: serialized state ({sz} bytes) exceeds GitHub envelope limit ({HARD_STATE_LIMIT} bytes)")
+
+    text = json.dumps(state, indent=2) + "\n"
+    if a.out:
+        _atomic_write_text(Path(a.out), text)
+        print(f"state exported to {a.out} (rev {rev}, verdict={verdict}, turn={turn})")
+    else:
+        print(text, end="")
+
+
+ALLOWED_IMPORT_STATUSES = {"confirmed", "fixed", "disputed", "rejected"}
+
+
+def _unwrap_state(raw: object, src: str = "state-json") -> dict:
+    if not isinstance(raw, dict):
+        sys.exit(f"{src}: expected a JSON object, got {type(raw).__name__}")
+    if raw.get("kind") == "review" and "findings" in raw:
+        return raw
+    payload = raw.get("payload")
+    if isinstance(payload, dict) and payload.get("kind") == "review":
+        return payload
+    latest = raw.get("latest_review")
+    if isinstance(latest, dict):
+        lpayload = latest.get("payload")
+        if isinstance(lpayload, dict) and lpayload.get("kind") == "review":
+            return lpayload
+    sys.exit(f"{src}: does not contain a valid local-review state payload")
+
+
+def _validate_dict_list(val: object, field_name: str, src: str) -> list[dict]:
+    if val is None:
+        return []
+    if not isinstance(val, list) or not all(isinstance(x, dict) for x in val):
+        sys.exit(f"{src}: '{field_name}' must be a JSON list of objects")
+    return [dict(x) for x in val]
+
+
+def cmd_import_state(a: argparse.Namespace) -> None:
+    wd = Path(a.workdir)
+    raw = json.loads(Path(a.state_json).read_text(encoding="utf-8"))
+    state = _unwrap_state(raw, src=str(a.state_json))
+    if state.get("schema") != 1:
+        sys.exit(f"{a.state_json}: unsupported or missing schema {state.get('schema')!r} (expected 1)")
+
+    raw_findings = state.get("findings")
+    if not isinstance(raw_findings, list):
+        sys.exit(f"{a.state_json}: 'findings' must be a JSON list")
+
+    findings: list[dict] = []
+    for i, item in enumerate(raw_findings):
+        if not isinstance(item, dict):
+            sys.exit(f"{a.state_json}: finding #{i} must be an object")
+        for req in ("id", "status", "file", "title"):
+            if not item.get(req) or not isinstance(item.get(req), str):
+                sys.exit(f"{a.state_json}: finding #{i} missing valid string '{req}'")
+        st = item["status"]
+        if st not in ALLOWED_IMPORT_STATUSES:
+            sys.exit(f"{a.state_json}: finding {item['id']} has unsupported status {st!r}")
+        owner_val = item.get("owner")
+        if owner_val is not None and not isinstance(owner_val, dict):
+            sys.exit(f"{a.state_json}: finding {item['id']} 'owner' must be an object or null")
+        xref_list = _validate_dict_list(item.get("xref"), f"finding {item['id']}.xref", str(a.state_json))
+        sig_list = _validate_dict_list(
+            item.get("guide_signals"), f"finding {item['id']}.guide_signals", str(a.state_json)
+        )
+        findings.append({
+            "id": item["id"],
+            "status": st,
+            "severity": sev(item.get("severity")),
+            "file": item["file"],
+            "line": item.get("line"),
+            "title": item["title"],
+            "scenario": item.get("scenario", ""),
+            "evidence": item.get("evidence", ""),
+            "suggested_fix": item.get("suggested_fix", ""),
+            "angles": list(item.get("angles") or []),
+            "round_found": int(item.get("round_found", 1)),
+            "rev_found": int(item.get("rev_found", 1)),
+            "xref": xref_list,
+            "owner": dict(owner_val) if isinstance(owner_val, dict) else None,
+            "resolution": item.get("resolution", ""),
+            "judges": [],
+            "ref_files": list(item.get("ref_files") or []),
+            "guide_signals": sig_list,
+            "verification": item.get("verification"),
+            "author_response": item.get("author_response"),
+        })
+
+    rej_map = state.get("rejected_files") or {}
+    if not isinstance(rej_map, dict):
+        sys.exit(f"{a.state_json}: 'rejected_files' must be a JSON object")
+    for fid, info in rej_map.items():
+        if not isinstance(info, dict) or not info.get("file"):
+            sys.exit(f"{a.state_json}: rejected_files[{fid!r}] must be an object with 'file'")
+        findings.append({
+            "id": fid,
+            "status": "rejected",
+            "severity": sev(info.get("severity")),
+            "file": info["file"],
+            "line": info.get("line"),
+            "title": info.get("title", ""),
+            "scenario": info.get("scenario", ""),
+            "evidence": info.get("evidence", ""),
+            "suggested_fix": info.get("suggested_fix", ""),
+            "angles": list(info.get("angles") or []),
+            "round_found": 1,
+            "rev_found": 1,
+            "xref": [],
+            "owner": None,
+            "resolution": info.get("reason", ""),
+            "judges": [],
+            "ref_files": list(info.get("ref_files") or []),
+            "verification": None,
+            "author_response": None,
+        })
+
+    imported_tradeoffs = _validate_dict_list(state.get("tradeoffs"), "tradeoffs", str(a.state_json))
+    imported_proposals = _validate_dict_list(state.get("guide_proposals"), "guide_proposals", str(a.state_json))
+
+    def id_key(f: dict) -> tuple[int, str]:
+        m = re.fullmatch(r"F(\d+)", str(f["id"]))
+        return (int(m.group(1)), str(f["id"])) if m else (10**9, str(f["id"]))
+
+    findings.sort(key=id_key)
+    max_num = max([int(m.group(1)) for f in findings if (m := re.fullmatch(r"F(\d+)", str(f["id"])))], default=0)
+    next_id = max(int(state.get("next_id", 1)), max_num + 1)
+    max_gnum = max(
+        [int(m.group(1)) for g in imported_proposals if (m := re.fullmatch(r"G(\d+)", str(g.get("id", ""))))],
+        default=0,
+    )
+    next_guide_id = max(int(state.get("next_guide_id", 1)), max_gnum + 1)
+    max_rnd = max([f["round_found"] for f in findings] or [1])
+    panel = list(state.get("panel") or [])
+    rev = int(state.get("rev", 1))
+    base = state.get("base_sha", "")
+    head = state.get("head_sha", "")
+    prev_head = state.get("prev_head_sha", "")
+
+    with _ledger_lock(wd):
+        led = {
+            "base": base,
+            "head": head,
+            "target": state.get("target", ""),
+            "min_severity": sev(state.get("min_severity")),
+            "panel": panel,
+            "revision": rev,
+            "revisions": [{"rev": rev, "base": base, "head": head, "prev_head": prev_head, "delta_files": []}],
+            "next_id": next_id,
+            "next_guide_id": next_guide_id,
+            "findings": findings,
+            "tradeoffs": imported_tradeoffs,
+            "guide_proposals": imported_proposals,
+            "rounds": [{"n": max_rnd, "panel": list(panel), "finders": []}],
+        }
+        save(wd, led)
+        _clear_verify_artifacts(wd, min_rev=rev + 1)
+    print(f"imported rev {rev} into {wd} ({len(findings)} findings, next_id=F{next_id})")
+
+
 def _validate_guide_fields(action: str, scope: str, target: str, rule: str, *, verb: str) -> None:
     if action not in GUIDE_ACTIONS:
         sys.exit(f"guide {verb} invalid action {action!r}")
@@ -597,7 +1588,7 @@ def _validate_guide_fields(action: str, scope: str, target: str, rule: str, *, v
         sys.exit(f"guide {verb} --action {action} requires --rule")
 
 
-def cmd_guide(a) -> None:
+def cmd_guide(a: argparse.Namespace) -> None:
     wd = Path(a.workdir)
     led = load(wd)
     led.setdefault("next_guide_id", 1)
@@ -679,20 +1670,23 @@ def cmd_guide(a) -> None:
         print(guide_line(g))
 
 
-def cmd_status(a) -> None:
+def cmd_status(a: argparse.Namespace) -> None:
     wd = Path(a.workdir)
     led = load(wd)
     before = json.dumps(led.get("guide_proposals", []), sort_keys=True)
     sync_guide_proposals(led)
     if json.dumps(led.get("guide_proposals", []), sort_keys=True) != before:
         save(wd, led)
-    rnd = a.round or max([f["round_found"] for f in led["findings"]] or [0])
+    rev = led.get("revision", 1)
+    rnd = a.round or max([r["n"] for r in led.get("rounds", [])] + [f["round_found"] for f in led["findings"]] or [0])
     by = {}
     for f in led["findings"]:
         by.setdefault(f["status"], []).append(f)
     floor = SEV[led["min_severity"]]
     new_conf = [f for f in by.get("confirmed", []) if f["round_found"] == rnd and SEV[f["severity"]] >= floor]
     open_disp = [f for f in by.get("disputed", []) if SEV[f["severity"]] >= floor]
+    if rev > 1:
+        print(f"rev {rev} (head {led.get('head', '')[:10] or '-'})")
     print(f"round {rnd}: " + ", ".join(f"{k} {len(v)}" for k, v in sorted(by.items())))
     print(f"new confirmed >= {led['min_severity']} this round: {len(new_conf)}; open disputes >= {led['min_severity']}: {len(open_disp)}")
     for f in open_disp + by.get("pending", []):
@@ -710,13 +1704,30 @@ def cmd_summary(a) -> None:
         print(line(f))
 
 
+def _rev_finding_tag(f: dict, rev: int) -> str:
+    v = f.get("verification") or {}
+    if v.get("rev") == rev:
+        vd = v.get("verdict")
+        if vd == "regressed":
+            return f"[regressed in Rev {rev}]"
+        if vd == "partially_fixed":
+            return "[partially fixed]"
+        if vd == "still_open":
+            return f"[still open from Rev {f.get('rev_found', 1)}]"
+    if f.get("rev_found", 1) == rev:
+        return f"[new in Rev {rev}]"
+    return f"[still open from Rev {f.get('rev_found', 1)}]"
+
+
 def cmd_report(a) -> None:
     wd = Path(a.workdir)
     led = load(wd)
+    rev = led.get("revision", 1)
     sync_guide_proposals(led)
     save(wd, led)
     fs = sorted(led["findings"], key=lambda f: -SEV[f["severity"]])
     conf = [f for f in fs if f["status"] == "confirmed"]
+    fixed = [f for f in fs if f["status"] == "fixed"]
     disp = [f for f in fs if f["status"] == "disputed"]
     rej = [f for f in fs if f["status"] == "rejected"]  # merged duplicates are listed separately
     counts = ", ".join(f"{sum(f['severity'] == s for f in conf)} {s}" for s in reversed(SEVERITIES) if any(f['severity'] == s for f in conf))
@@ -725,31 +1736,79 @@ def cmd_report(a) -> None:
                else "needs discussion" if disp else "ship")
     rounds = max([f["round_found"] for f in led["findings"]] or [1])
     panels = " · ".join(f"R{r['n']}: {', '.join(r.get('finders') or r['panel'])}" for r in led.get("rounds", []))
-    out = [f"# Local review: {led['target']} (base {led['base'][:10]})", "",
-           f"**Verdict:** {verdict} · {len(conf)} confirmed ({counts or 'none'}) · {len(disp)} disputed · {len(rej)} rejected/retracted",
-           f"**Rounds:** {rounds} · Finders: {panels or ', '.join(led['panel'])}", "", "## Confirmed"]
+
+    if rev == 1:
+        out = [f"# Local review: {led['target']} (base {led['base'][:10]})", "",
+               f"**Verdict:** {verdict} · {len(conf)} confirmed ({counts or 'none'}) · {len(disp)} disputed · {len(rej)} rejected/retracted",
+               f"**Rounds:** {rounds} · Finders: {panels or ', '.join(led['panel'])}", "", "## Confirmed"]
+    else:
+        head_s = (led.get("head") or "")[:10]
+        base_str = f"base {led['base'][:10]}" + (f", head {head_s}" if head_s else "")
+        out = [f"# Local review (Rev {rev}): {led['target']} ({base_str})", "",
+               f"**Verdict:** {verdict} · {len(conf)} confirmed ({counts or 'none'}) · {len(fixed)} fixed · {len(disp)} disputed · {len(rej)} rejected/retracted",
+               f"**Rounds:** {rounds} · Finders: {panels or ', '.join(led['panel'])}", "", "## Confirmed"]
+
     major = [f for f in conf if SEV[f["severity"]] >= SEV["medium"]]
     minor = [f for f in conf if SEV[f["severity"]] < SEV["medium"]]
     for f in major:
         endorsed = sorted({x["by"] for x in f["xref"] if x["stance"] == "endorse"})
-        out += [f"### [{f['severity']}] {f['title']} (`{f['file']}:{f.get('line', '?')}`)",
+        if rev == 1:
+            hdr = f"### [{f['severity']}] {f['title']} (`{f['file']}:{f.get('line', '?')}`)"
+        else:
+            hdr = f"### [{f['severity']}] {f['id']}: {f['title']} (`{f['file']}:{f.get('line', '?')}`) {_rev_finding_tag(f, rev)}"
+        out += [hdr,
                 f"*Found by:* {', '.join(f['angles'])}" + (f"; *endorsed by:* {', '.join(endorsed)}" if endorsed else "")
                 + ({"uphold": "; *upheld by owner over refutation*", "amend": "; *amended by owner after refutation*"}
                    .get((f.get("owner") or {}).get("decision"), "")),
-                "", f["scenario"], "", f"**Evidence:** {evidence_text(f.get('evidence'))}", f"**Fix:** {f['suggested_fix']}", ""]
+                "", f["scenario"], "", f"**Evidence:** {evidence_text(f.get('evidence'))}", f"**Fix:** {f['suggested_fix']}"]
+        if rev > 1 and isinstance(f.get("verification"), dict):
+            v = f["verification"]
+            v_bits = [v.get("verdict", "")]
+            if v.get("note"):
+                v_bits.append(v["note"])
+            if v.get("evidence"):
+                v_bits.append(f"({v['evidence']})")
+            out.append(f"**Latest check (Rev {v.get('rev', rev)}):** " + " — ".join(b for b in v_bits if b))
+        out.append("")
     if not major:
         out += ["None at medium or above.", ""]
     if minor:  # one line each: lows and nits are worth listing, not worth a page
         out += ["## Minor (low / nit)", ""]
-        out += [f"- [{f['severity']}] {f['title']} (`{f['file']}:{f.get('line', '?')}`). *Fix:* {f['suggested_fix']}"
-                for f in minor]
+        out += [
+            f"- {f['id'] + ' ' if rev > 1 else ''}[{f['severity']}] {f['title']} (`{f['file']}:{f.get('line', '?')}`). *Fix:* {f['suggested_fix']}"
+            for f in minor
+        ]
         out.append("")
+    if rev > 1:
+        withdrawn = [f for f in rej if (f.get("verification") or {}).get("verdict") == "withdrawn"]
+        out += ["## Resolved since previous review", ""]
+        resolved_lines = []
+        for f in fixed:
+            v = f.get("verification") or {}
+            detail = " ".join(x for x in (v.get("note", ""), f"({v['evidence']})" if v.get("evidence") else "") if x)
+            resolved_lines.append(
+                f"- {f['id']} [{f['severity']}] {f['title']} (`{f['file']}:{f.get('line', '?')}`): fixed"
+                + (f" — {detail}" if detail else "")
+            )
+        for f in withdrawn:
+            v = f.get("verification") or {}
+            detail = " ".join(x for x in (v.get("note", ""), f"({v['evidence']})" if v.get("evidence") else "") if x)
+            resolved_lines.append(
+                f"- {f['id']} [{f['severity']}] {f['title']} (`{f['file']}:{f.get('line', '?')}`): withdrawn"
+                + (f" — {detail}" if detail else "")
+            )
+        out += resolved_lines or ["None."]
+        out.append("")
+
     out += ["## Trade-offs"]
-    live = {f["id"] for f in fs if f["status"] not in ("rejected", "merged")}
+    live = {f["id"] for f in fs if f["status"] not in ("rejected", "merged", "fixed")}
     out += [f"- **{t['finding']}** vs {t.get('with') or t['by']}: {t['note']} **Recommendation:** _planner to fill_"
             for t in led.get("tradeoffs", []) if t["finding"] in live] or ["None."]
     out += ["", "## Disputed (needs your call)"]
-    out += [f"- **{f['title']}** (`{f['file']}:{f.get('line', '?')}`): {f.get('resolution') or ''}" for f in disp] or ["None."]
+    out += [
+        f"- {f['id'] + ': ' if rev > 1 else ''}**{f['title']}** (`{f['file']}:{f.get('line', '?')}`): {f.get('resolution') or ''}"
+        for f in disp
+    ] or ["None."]
     out += ["", "## Style & best-practice guide updates"]
     guides = [g for g in led.get("guide_proposals", []) if g["status"] == "proposed"]
     applied = [g for g in led.get("guide_proposals", []) if g["status"] == "applied"]
@@ -791,10 +1850,7 @@ def cmd_report(a) -> None:
                 out.append(f"- **{g['id']}** `[{g['action']} -> {g['target']}]`{note}")
     out += ["", "## Rejected / retracted", f"<details><summary>{len(rej)} findings considered and dropped</summary>", ""]
     for f in rej:
-        why = (f"retracted by owner: {f['owner']['reason']}" if f.get("owner") and f["owner"]["decision"] == "retract"
-               else "; ".join(f"refuted by {x['by']}: {x['note']}" for x in f["xref"] if x["stance"] == "refute")
-               or f.get("resolution", ""))
-        out.append(f"- {f['title']} (`{f['file']}:{f.get('line', '?')}`): {why}")
+        out.append(f"- {f['title']} (`{f['file']}:{f.get('line', '?')}`): {rejection_reason(f)}")
     merged = [f for f in fs if f["status"] == "merged"]
     if merged:
         out += ["", "Merged duplicates: " + ", ".join(f"{f['id']} -> {f['resolution']}" for f in merged)]
@@ -808,8 +1864,14 @@ def cmd_report(a) -> None:
         out.append(f"- {f['id']}: judged by {', '.join(f['judges']) or '-'}" + (f"; owner: {f['owner']['decision']}" if f.get("owner") else ""))
     text = "\n".join(out) + "\n"
     dest = Path(a.out) if a.out else wd / "report.md"
-    dest.write_text(text, encoding="utf-8")
+    _atomic_write_text(dest, text)
     print(f"draft report written to {dest} (fill in trade-off recommendations and coverage notes)")
+
+
+LOCKED_MUTATING_CMDS = {
+    "ingest", "route", "triage", "resolve", "merge", "panel",
+    "rev-start", "verify-ingest", "guide", "status", "report",
+}
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -817,7 +1879,7 @@ def main(argv: list[str] | None = None) -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("init"); p.add_argument("workdir"); p.add_argument("--base", required=True)
     p.add_argument("--target", required=True); p.add_argument("--panel", required=True)
-    p.add_argument("--min-severity", default="medium")
+    p.add_argument("--min-severity", default="medium"); p.add_argument("--head", default="")
     p = sub.add_parser("ingest"); p.add_argument("workdir"); p.add_argument("--round", type=int, required=True)
     p.add_argument("--phase", choices=["find", "refute", "owner"], required=True)
     p = sub.add_parser("route"); p.add_argument("workdir"); p.add_argument("--round", type=int, required=True)
@@ -828,6 +1890,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--note", required=True); p.add_argument("--severity")
     p = sub.add_parser("merge"); p.add_argument("workdir"); p.add_argument("id"); p.add_argument("--into", required=True)
     p = sub.add_parser("panel"); p.add_argument("workdir"); p.add_argument("--set", required=True)
+    p = sub.add_parser("rev-start"); p.add_argument("workdir"); p.add_argument("--head", required=True)
+    p.add_argument("--base"); p.add_argument("--delta-files"); p.add_argument("--delta-patch")
+    p.add_argument("--author-json")
+    p = sub.add_parser("verify-ingest"); p.add_argument("workdir"); p.add_argument("--rev", type=int, required=True)
+    p = sub.add_parser("export-state"); p.add_argument("workdir"); p.add_argument("--out")
+    p.add_argument("--cycle", type=int); p.add_argument("--max-cycles", type=int, default=3)
+    p = sub.add_parser("import-state"); p.add_argument("workdir"); p.add_argument("--state-json", required=True)
     pg = sub.add_parser("guide"); pg.add_argument("workdir")
     gsub = pg.add_subparsers(dest="guide_cmd", required=True)
     gp = gsub.add_parser("list"); gp.add_argument("--all", action="store_true")
@@ -848,7 +1917,12 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("summary"); p.add_argument("workdir")
     p = sub.add_parser("report"); p.add_argument("workdir"); p.add_argument("--out")
     a = ap.parse_args(argv)
-    globals()[f"cmd_{a.cmd}"](a)
+    fn = globals()[f"cmd_{a.cmd.replace('-', '_')}"]
+    if a.cmd in LOCKED_MUTATING_CMDS:
+        with _ledger_lock(Path(a.workdir)):
+            fn(a)
+    else:
+        fn(a)
 
 
 if __name__ == "__main__":
