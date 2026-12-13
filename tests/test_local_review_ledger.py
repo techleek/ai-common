@@ -292,18 +292,18 @@ class LedgerTest(unittest.TestCase):
         self.run_cmd("rev-start", "--head", "h2", "--delta-files", "a.py", "--author-json", str(self.wd / "rev2-author.json"))
 
         self.write("rev2-verify-deep.json", [
-            {"id": "F1", "verdict": "fixed", "evidence": "a.py:1", "note": "fixed cleanly"},
-            {"id": "F2", "verdict": "fixed", "evidence": "", "note": "forgot evidence"},  # -> still_open
+            {"id": "F4", "head": "h2", "verdict": "withdrawn", "evidence": "a.py:4", "note": "caller checks it"},
         ])
         self.write("rev2-verify.json", [
-            {"id": "F3", "verdict": "partially_fixed", "evidence": "a.py:3", "note": "one branch left"},
-            {"id": "F4", "verdict": "withdrawn", "evidence": "a.py:4", "note": "caller checks it"},
-            {"id": "F5", "verdict": "withdrawn", "evidence": "", "note": "no proof"},  # -> disputed
-            {"id": "F6", "verdict": "disputed", "evidence": "a.py:6", "note": "intent unclear"},
-            {"id": "F7", "verdict": "still_rejected", "evidence": "a.py:7", "note": "still guarded"},
-            {"id": "F8", "verdict": "regressed", "evidence": "a.py:8", "note": "guard removed"},
+            {"id": "F1", "head": "h2", "verdict": "fixed", "evidence": "a.py:1", "note": "fixed cleanly"},
+            {"id": "F2", "head": "h2", "verdict": "fixed", "evidence": "", "note": "forgot evidence"},  # -> still_open
+            {"id": "F3", "head": "h2", "verdict": "partially_fixed", "evidence": "a.py:3", "note": "one branch left"},
+            {"id": "F5", "head": "h2", "verdict": "withdrawn", "evidence": "", "note": "no proof"},  # -> disputed
+            {"id": "F6", "head": "h2", "verdict": "disputed", "evidence": "a.py:6", "note": "intent unclear"},
+            {"id": "F7", "head": "h2", "verdict": "still_rejected", "evidence": "a.py:7", "note": "still guarded"},
+            {"id": "F8", "head": "h2", "verdict": "regressed", "evidence": "a.py:8", "note": "guard removed"},
             # Withdrawn with evidence but NO current-rev author rebuttal -> downgraded to disputed
-            {"id": "F9", "verdict": "withdrawn", "evidence": "a.py:9", "note": "reviewer tried unprompted withdraw"},
+            {"id": "F9", "head": "h2", "verdict": "withdrawn", "evidence": "a.py:9", "note": "reviewer tried unprompted withdraw"},
         ])
         out = self.run_cmd("verify-ingest", "--rev", "2")
         self.assertIn("warning: F2 verdict 'fixed' lacks evidence", out)
@@ -394,8 +394,8 @@ class LedgerTest(unittest.TestCase):
 
         # Mark F1 fixed -> export-state reports ship / done
         (wd2 / "rev2-verify.json").write_text(json.dumps([
-            {"id": "F1", "verdict": "fixed", "evidence": "pkg/a.py:10", "note": "fixed"},
-            {"id": "F2", "verdict": "still_rejected", "evidence": "pkg/guard_only.py:99", "note": "ok"},
+            {"id": "F1", "head": "head22", "verdict": "fixed", "evidence": "pkg/a.py:10", "note": "fixed"},
+            {"id": "F2", "head": "head22", "verdict": "still_rejected", "evidence": "pkg/guard_only.py:99", "note": "ok"},
         ]))
         ledger.main(["verify-ingest", str(wd2), "--rev", "2"])
         ledger.main(["resolve", str(wd2), "F3", "--status", "rejected", "--note", "false alarm"])
@@ -443,9 +443,9 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual((self.wd / "ledger.json").read_text(), before)
 
         self.write("rev2-verify.json", [
-            {"id": "F99", "verdict": "fixed", "evidence": "a.py:99", "note": "ghost"},
-            {"id": "F1", "verdict": "still_rejected", "evidence": "a.py:1", "note": "wrong kind"},
-            {"id": "F2", "verdict": "fixed", "evidence": "b.py:2", "note": "wrong kind"},
+            {"id": "F99", "head": "h2", "verdict": "fixed", "evidence": "a.py:99", "note": "ghost"},
+            {"id": "F1", "head": "h2", "verdict": "still_rejected", "evidence": "a.py:1", "note": "wrong kind"},
+            {"id": "F2", "head": "h2", "verdict": "fixed", "evidence": "b.py:2", "note": "wrong kind"},
         ])
         out = self.run_cmd("verify-ingest", "--rev", "2")
         self.assertIn("warning: F99 is not in rev 2 verify packets; skipped", out)
@@ -468,8 +468,8 @@ class LedgerTest(unittest.TestCase):
 
         self.run_cmd("rev-start", "--head", "h2", "--delta-files", "a.py,b.py")
         self.write("rev2-verify.json", [
-            {"id": "F1", "verdict": "fixed", "evidence": "a.py:10", "note": "fixed"},
-            {"id": "F2", "verdict": "fixed", "evidence": "b.py:20", "note": "fixed"},
+            {"id": "F1", "head": "h2", "verdict": "fixed", "evidence": "a.py:10", "note": "fixed"},
+            {"id": "F2", "head": "h2", "verdict": "fixed", "evidence": "b.py:20", "note": "fixed"},
         ])
         self.run_cmd("verify-ingest", "--rev", "2")
 
@@ -482,7 +482,7 @@ class LedgerTest(unittest.TestCase):
 
         # still_fixed without evidence downgrades to still_open (confirmed)
         self.write("rev3-verify.json", [
-            {"id": "F1", "verdict": "still_fixed", "evidence": "", "note": "forgot cite"},
+            {"id": "F1", "head": "h3", "verdict": "still_fixed", "evidence": "", "note": "forgot cite"},
         ])
         out3 = self.run_cmd("verify-ingest", "--rev", "3")
         self.assertIn("warning: F1 verdict 'still_fixed' lacks evidence", out3)
@@ -490,10 +490,10 @@ class LedgerTest(unittest.TestCase):
 
         # Re-fix, then test still_fixed with evidence keeps fixed -> ship
         self.run_cmd("rev-start", "--head", "h4", "--delta-files", "a.py")
-        self.write("rev4-verify.json", [{"id": "F1", "verdict": "fixed", "evidence": "a.py:10", "note": "ok"}])
+        self.write("rev4-verify.json", [{"id": "F1", "head": "h4", "verdict": "fixed", "evidence": "a.py:10", "note": "ok"}])
         self.run_cmd("verify-ingest", "--rev", "4")
         self.run_cmd("rev-start", "--head", "h5", "--delta-files", "a.py")
-        self.write("rev5-verify.json", [{"id": "F1", "verdict": "still_fixed", "evidence": "a.py:10", "note": "intact"}])
+        self.write("rev5-verify.json", [{"id": "F1", "head": "h5", "verdict": "still_fixed", "evidence": "a.py:10", "note": "intact"}])
         self.run_cmd("verify-ingest", "--rev", "5")
         self.assertEqual(self.led()["findings"][0]["status"], "fixed")
         ship_p = self.wd / "ship5.json"
@@ -502,7 +502,7 @@ class LedgerTest(unittest.TestCase):
 
         # Regression on recheck_fixed re-opens F1 and blocks ship
         self.run_cmd("rev-start", "--head", "h6", "--delta-files", "a.py")
-        self.write("rev6-verify.json", [{"id": "F1", "verdict": "regressed", "evidence": "a.py:12", "note": "reverted"}])
+        self.write("rev6-verify.json", [{"id": "F1", "head": "h6", "verdict": "regressed", "evidence": "a.py:12", "note": "reverted"}])
         self.run_cmd("verify-ingest", "--rev", "6")
         self.assertEqual(self.led()["findings"][0]["status"], "confirmed")
         block_p = self.wd / "block6.json"
@@ -544,7 +544,7 @@ class LedgerTest(unittest.TestCase):
             ledger.main(["import-state", str(wd2), "--state-json", str(imp_state)])
             ledger.main(["rev-start", str(wd2), "--head", "h1", "--delta-files", "guard.py"])
             (wd2 / "rev2-verify.json").write_text(json.dumps([
-                {"id": "R1", "verdict": "regressed", "evidence": "guard.py:8 check removed", "note": "regressed"}
+                {"id": "R1", "head": "h1", "verdict": "regressed", "evidence": "guard.py:8 check removed", "note": "regressed"}
             ]))
             ledger.main(["verify-ingest", str(wd2), "--rev", "2"])
         led2 = json.loads((wd2 / "ledger.json").read_text())
@@ -667,6 +667,198 @@ class LedgerTest(unittest.TestCase):
                         ledger.main(["import-state", str(wd_target), "--state-json", str(p)])
             self.assertFalse((wd_empty / "ledger.json").exists())
             self.assertEqual(existing_ledger.read_text(), '{"keep": true}\n')
+
+    def test_verify_ingest_rejects_stale_files_wrong_head_and_duplicates(self):
+        # Finding 1 reproducer: stale rev2-verify.json on disk after import-state + rev-start on H3
+        self.run_cmd("init", "--base", "b1", "--head", "H1", "--target", "PR", "--panel", PANEL)
+        self.write("r1-find-bug-hunter.json", [
+            self.f("f1", file="a.py", line=1, severity="high"),
+            self.f("f2", file="b.py", line=2, severity="high"),
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "open")
+        self.run_cmd("resolve", "F2", "--status", "confirmed", "--note", "open")
+        rev1_state = self.wd / "rev1_published.json"
+        self.run_cmd("export-state", "--out", str(rev1_state), "--cycle", "1", "--max-cycles", "3")
+
+        # Simulate prior incomplete Rev 2 on H2 leaving rev2-verify.json marking F1/F2 fixed
+        self.run_cmd("rev-start", "--head", "H2", "--delta-files", "a.py,b.py")
+        self.write("rev2-verify.json", [
+            {"id": "F1", "head": "H2", "verdict": "fixed", "evidence": "a.py:1", "note": "stale H2"},
+            {"id": "F2", "head": "H2", "verdict": "fixed", "evidence": "b.py:2", "note": "stale H2"},
+        ])
+        self.assertTrue((self.wd / "rev2-verify.json").is_file())
+
+        # Restore published Rev 1 in SAME workdir -> clears stale Rev 2 files immediately
+        self.run_cmd("import-state", "--state-json", str(rev1_state))
+        self.assertFalse((self.wd / "rev2-verify.json").exists())
+        self.assertFalse((self.wd / "rev2-packet-verify.json").exists())
+
+        # Start Rev 2 on H3 with author rebuttal on F1 -> schedules F1 in deep, F2 in std
+        self.write("rev2-author.json", [
+            {"id": "F1", "action": "disagree", "evidence": "a.py:1", "note": "claimed false"},
+        ])
+        self.run_cmd("rev-start", "--head", "H3", "--delta-files", "a.py,b.py", "--author-json", str(self.wd / "rev2-author.json"))
+        self.assertTrue((self.wd / "rev2-packet-verify-deep.json").is_file())
+        self.assertTrue((self.wd / "rev2-packet-verify.json").is_file())
+
+        # Fail-closed checks BEFORE mutating ledger.json:
+        # a) Wrong head -> SystemExit, ledger unchanged
+        before_bytes = (self.wd / "ledger.json").read_text()
+        self.write("rev2-verify-deep.json", [
+            {"id": "F1", "head": "H2", "verdict": "fixed", "evidence": "a.py:1", "note": "wrong head"},
+        ])
+        self.write("rev2-verify.json", [
+            {"id": "F2", "head": "H3", "verdict": "fixed", "evidence": "b.py:2", "note": "ok"},
+        ])
+        with self.assertRaises(SystemExit) as cm_wh:
+            self.run_cmd("verify-ingest", "--rev", "2")
+        self.assertIn("has head 'H2'", str(cm_wh.exception))
+        self.assertEqual((self.wd / "ledger.json").read_text(), before_bytes)
+
+        # b) Missing head -> SystemExit, ledger unchanged
+        self.write("rev2-verify-deep.json", [
+            {"id": "F1", "verdict": "still_open", "evidence": "a.py:1", "note": "missing head"},
+        ])
+        with self.assertRaises(SystemExit) as cm_mh:
+            self.run_cmd("verify-ingest", "--rev", "2")
+        self.assertIn("missing 'head'", str(cm_mh.exception))
+        self.assertEqual((self.wd / "ledger.json").read_text(), before_bytes)
+
+        # c) Wrong packet declaration -> SystemExit, ledger unchanged
+        self.write("rev2-verify-deep.json", [
+            {"id": "F1", "head": "H3", "packet": "rev2-verify.json", "verdict": "still_open", "evidence": "a.py:1", "note": "wrong pkt"},
+        ])
+        with self.assertRaises(SystemExit) as cm_wp:
+            self.run_cmd("verify-ingest", "--rev", "2")
+        self.assertIn("declares packet 'rev2-verify.json'", str(cm_wp.exception))
+        self.assertEqual((self.wd / "ledger.json").read_text(), before_bytes)
+
+        # d) Duplicate ID within single file -> SystemExit, ledger unchanged
+        self.write("rev2-verify-deep.json", [
+            {"id": "F1", "head": "H3", "verdict": "still_open", "evidence": "a.py:1", "note": "one"},
+            {"id": "F1", "head": "H3", "verdict": "fixed", "evidence": "a.py:1", "note": "dup"},
+        ])
+        with self.assertRaises(SystemExit) as cm_d1:
+            self.run_cmd("verify-ingest", "--rev", "2")
+        self.assertIn("duplicate verdict for F1", str(cm_d1.exception))
+        self.assertEqual((self.wd / "ledger.json").read_text(), before_bytes)
+
+        # e) Duplicate ID across two scheduled files -> SystemExit, ledger unchanged
+        self.write("rev2-verify-deep.json", [
+            {"id": "F1", "head": "H3", "verdict": "still_open", "evidence": "a.py:1", "note": "deep open"},
+        ])
+        self.write("rev2-verify.json", [
+            {"id": "F1", "head": "H3", "verdict": "fixed", "evidence": "a.py:1", "note": "stale override"},
+            {"id": "F2", "head": "H3", "verdict": "fixed", "evidence": "b.py:2", "note": "ok"},
+        ])
+        with self.assertRaises(SystemExit) as cm_d2:
+            self.run_cmd("verify-ingest", "--rev", "2")
+        self.assertIn("duplicate verdict for F1", str(cm_d2.exception))
+        self.assertEqual((self.wd / "ledger.json").read_text(), before_bytes)
+
+        # Clean valid H3 outputs + an unscheduled stray rev2-verify-legacy.json on disk ->
+        # unscheduled file is ignored, still_open holds, export-state stays "fix first" (not ship)
+        self.write("rev2-verify.json", [
+            {"id": "F2", "head": "H3", "verdict": "fixed", "evidence": "b.py:2", "note": "fixed cleanly"},
+        ])
+        self.write("rev2-verify-legacy.json", [
+            {"id": "F1", "head": "H2", "verdict": "fixed", "evidence": "a.py:1", "note": "stray"},
+        ])
+        out = self.run_cmd("verify-ingest", "--rev", "2")
+        self.assertIn("warning: ignoring unscheduled verifier file rev2-verify-legacy.json", out)
+        by = {f["id"]: f for f in self.led()["findings"]}
+        self.assertEqual((by["F1"]["status"], by["F1"]["verification"]["verdict"]), ("confirmed", "still_open"))
+        self.assertEqual((by["F2"]["status"], by["F2"]["verification"]["verdict"]), ("fixed", "fixed"))
+
+        st_out = self.wd / "state_rev2.json"
+        self.run_cmd("export-state", "--out", str(st_out), "--cycle", "2", "--max-cycles", "4")
+        st = json.loads(st_out.read_text())
+        self.assertEqual((st["verdict"], st["turn"]), ("fix first", "author"))
+
+        # Wrapper object format with top-level rev/head/packet is accepted on Rev 3
+        self.run_cmd("rev-start", "--head", "H4", "--delta-files", "a.py")
+        self.write("rev3-verify-deep.json", {
+            "rev": 3,
+            "head": "H4",
+            "packet": "rev3-verify-deep.json",
+            "results": [{"id": "F1", "verdict": "fixed", "evidence": "a.py:1", "note": "wrapped"}],
+        })
+        self.run_cmd("verify-ingest", "--rev", "3")
+        self.assertEqual(self.led()["findings"][0]["status"], "fixed")
+
+    def test_missing_or_invalid_recheck_blocks_ship(self):
+        # Finding 2 reproducer: missing verifier output, export without verify-ingest, unrecognized verdict, wrong packet
+        self.run_cmd("init", "--base", "b1", "--head", "h1", "--target", "PR", "--panel", PANEL)
+        self.write("r1-find-bug-hunter.json", [self.f("high bug", file="a.py", line=10, severity="high")])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "open")
+
+        self.run_cmd("rev-start", "--head", "h2", "--delta-files", "a.py")
+        self.write("rev2-verify.json", [{"id": "F1", "head": "h2", "verdict": "fixed", "evidence": "a.py:10", "note": "fixed"}])
+        self.run_cmd("verify-ingest", "--rev", "2")
+
+        # Rev 3 touches a.py -> schedules F1 as recheck_fixed
+        self.run_cmd("rev-start", "--head", "h3", "--delta-files", "a.py")
+
+        # A) Exporting before verify-ingest fails closed
+        with self.assertRaises(SystemExit) as cm_unv:
+            self.run_cmd("export-state", "--out", str(self.wd / "blocked.json"), "--cycle", "2", "--max-cycles", "4")
+        self.assertIn("export-state rejected", str(cm_unv.exception))
+        self.assertIn("unverified scheduled target", str(cm_unv.exception))
+
+        # B) Running verify-ingest --rev 3 with NO verifier file marks F1 disputed -> needs_human (NOT ship)
+        out3 = self.run_cmd("verify-ingest", "--rev", "3")
+        self.assertIn("missing from rev 3 verifier output", out3)
+        self.assertEqual(self.led()["findings"][0]["status"], "disputed")
+        st3_path = self.wd / "st3.json"
+        self.run_cmd("export-state", "--out", str(st3_path), "--cycle", "2", "--max-cycles", "4")
+        st3 = json.loads(st3_path.read_text())
+        self.assertEqual((st3["verdict"], st3["turn"]), ("needs_human", "human"))
+
+        # C) Unrecognized verdict in Rev 4 marks F1 disputed -> needs_human (NOT ship)
+        self.run_cmd("rev-start", "--head", "h4", "--delta-files", "a.py")
+        self.write("rev4-verify.json", [
+            {"id": "F1", "head": "h4", "verdict": "looks_good", "evidence": "a.py:10", "note": "invalid token"},
+        ])
+        out4 = self.run_cmd("verify-ingest", "--rev", "4")
+        self.assertIn("unknown verdict 'looks_good'", out4)
+        self.assertEqual(self.led()["findings"][0]["status"], "disputed")
+        st4_path = self.wd / "st4.json"
+        self.run_cmd("export-state", "--out", str(st4_path), "--cycle", "3", "--max-cycles", "5")
+        st4 = json.loads(st4_path.read_text())
+        self.assertEqual((st4["verdict"], st4["turn"]), ("needs_human", "human"))
+
+        # D) Writing a deep-scheduled ID into std packet while omitting deep output marks it disputed -> needs_human
+        wd2 = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, wd2)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ledger.main(["init", str(wd2), "--base", "b1", "--head", "h1", "--target", "PR", "--panel", PANEL])
+            (wd2 / "r1-find-bug-hunter.json").write_text(json.dumps([
+                self.f("deep bug", file="a.py", line=1, severity="high"),
+                self.f("std bug", file="b.py", line=2, severity="high"),
+            ]))
+            ledger.main(["ingest", str(wd2), "--round", "1", "--phase", "find"])
+            ledger.main(["resolve", str(wd2), "F1", "--status", "confirmed", "--note", "open"])
+            ledger.main(["resolve", str(wd2), "F2", "--status", "confirmed", "--note", "open"])
+            (wd2 / "rev2-author.json").write_text(json.dumps([
+                {"id": "F1", "action": "disagree", "evidence": "a.py:1", "note": "rebuttal"},
+            ]))
+            ledger.main(["rev-start", str(wd2), "--head", "h2", "--delta-files", "a.py,b.py", "--author-json", str(wd2 / "rev2-author.json")])
+            # Misplace F1 into rev2-verify.json and omit rev2-verify-deep.json
+            (wd2 / "rev2-verify.json").write_text(json.dumps([
+                {"id": "F1", "head": "h2", "verdict": "fixed", "evidence": "a.py:1", "note": "wrong packet"},
+                {"id": "F2", "head": "h2", "verdict": "fixed", "evidence": "b.py:2", "note": "ok"},
+            ]))
+        err_d = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_d):
+            ledger.main(["verify-ingest", str(wd2), "--rev", "2"])
+            st_d_path = wd2 / "st_d.json"
+            ledger.main(["export-state", str(wd2), "--out", str(st_d_path), "--cycle", "2", "--max-cycles", "4"])
+        self.assertIn("belongs to packet 'rev2-verify-deep.json'", err_d.getvalue())
+        self.assertIn("missing from rev 2 verifier output (rev2-verify-deep.json)", err_d.getvalue())
+        st_d = json.loads(st_d_path.read_text())
+        self.assertEqual((st_d["verdict"], st_d["turn"]), ("needs_human", "human"))
 
     def test_guide_finder_signal_survives_confirmed_and_drops_on_reject(self):
         f1 = self.f("uses mktemp", file="a.py", line=10, severity="high")

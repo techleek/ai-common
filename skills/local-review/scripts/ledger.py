@@ -767,8 +767,7 @@ def cmd_rev_start(a: argparse.Namespace) -> None:
             }
             responded_ids.add(fid)
 
-    for old in wd.glob(f"rev{new_rev}-packet-verify*.json"):
-        old.unlink()
+    _clear_verify_artifacts(wd, min_rev=new_rev)
 
     floor = SEV[led["min_severity"]]
     deep_items: list[dict] = []
@@ -789,8 +788,13 @@ def cmd_rev_start(a: argparse.Namespace) -> None:
         if not check_kind:
             continue
 
+        is_deep = needs_deep_refuter(f) if check_kind in ("stale_rejection", "recheck_fixed") else needs_deep_verifier(f)
+        out_name = f"rev{new_rev}-verify-deep.json" if is_deep else f"rev{new_rev}-verify.json"
         item = {
             "id": f["id"],
+            "rev": new_rev,
+            "head": a.head,
+            "packet": out_name,
             "check_kind": check_kind,
             "title": f["title"],
             "file": f["file"],
@@ -805,10 +809,15 @@ def cmd_rev_start(a: argparse.Namespace) -> None:
             "author_response": f.get("author_response"),
             "previous_verification": f.get("verification"),
         }
-        is_deep = needs_deep_refuter(f) if check_kind in ("stale_rejection", "recheck_fixed") else needs_deep_verifier(f)
         (deep_items if is_deep else std_items).append(item)
 
     rev_entry["verify_targets"] = {item["id"]: item["check_kind"] for item in deep_items + std_items}
+    verify_packets: dict[str, list[str]] = {}
+    if deep_items:
+        verify_packets[f"rev{new_rev}-verify-deep.json"] = [item["id"] for item in deep_items]
+    if std_items:
+        verify_packets[f"rev{new_rev}-verify.json"] = [item["id"] for item in std_items]
+    rev_entry["verify_packets"] = verify_packets
 
     out = []
     if deep_items:
@@ -830,6 +839,48 @@ def cmd_rev_start(a: argparse.Namespace) -> None:
         print("write each verifier's output to the packet name with 'packet-verify' -> 'verify'")
 
 
+VERIFY_FILE_RE = re.compile(r"^rev(\d+)-(?:packet-)?verify.*\.json$")
+
+
+def _clear_verify_artifacts(wd: Path, *, min_rev: int) -> None:
+    if not wd.is_dir():
+        return
+    for p in wd.iterdir():
+        if not p.is_file():
+            continue
+        m = VERIFY_FILE_RE.match(p.name)
+        if m and int(m.group(1)) >= min_rev:
+            p.unlink()
+
+
+def _parse_rev_int(val: object, label: str, fname: str) -> int:
+    if isinstance(val, bool):
+        sys.exit(f"verify-ingest rejected: invalid {label} {val!r} in {fname}")
+    try:
+        return int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        sys.exit(f"verify-ingest rejected: invalid {label} {val!r} in {fname}")
+
+
+def _parse_verify_file(p: Path) -> tuple[dict[str, object], list[dict]]:
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        sys.exit(f"verify-ingest rejected: {p.name} is not valid JSON ({e})")
+    if isinstance(raw, list):
+        return {}, raw
+    if isinstance(raw, dict):
+        entries = None
+        for key in ("results", "verdicts", "findings", "items"):
+            if key in raw:
+                entries = raw[key]
+                break
+        if isinstance(entries, list):
+            meta = {k: raw[k] for k in ("rev", "head", "packet") if k in raw}
+            return meta, entries
+    sys.exit(f"verify-ingest rejected: {p.name} must be a JSON list or an object with a 'results' list")
+
+
 ALLOWED_BY_CHECK_KIND = {
     "verify": {"fixed", "partially_fixed", "still_open", "regressed", "withdrawn", "disputed"},
     "stale_rejection": {"still_rejected", "regressed"},
@@ -844,60 +895,134 @@ def cmd_verify_ingest(a: argparse.Namespace) -> None:
     if a.rev != active_rev:
         sys.exit(f"verify-ingest --rev {a.rev} rejected: active revision is {active_rev}")
 
-    verify_targets: dict[str, str] | None = None
+    rev_entry: dict | None = None
     for r in reversed(led.get("revisions") or []):
-        if r.get("rev") == a.rev and isinstance(r.get("verify_targets"), dict):
-            verify_targets = {str(k): str(v) for k, v in r["verify_targets"].items()}
+        if r.get("rev") == a.rev:
+            rev_entry = r
             break
-    if verify_targets is None:
-        verify_targets = {}
+    expected_head = str((rev_entry or {}).get("head") or led.get("head") or "").strip()
+
+    verify_targets: dict[str, str] | None = None
+    verify_packets: dict[str, set[str]] | None = None
+    if rev_entry and isinstance(rev_entry.get("verify_targets"), dict):
+        verify_targets = {str(k): str(v) for k, v in rev_entry["verify_targets"].items()}
+    if rev_entry and isinstance(rev_entry.get("verify_packets"), dict):
+        verify_packets = {str(k): {str(x) for x in (v or [])} for k, v in rev_entry["verify_packets"].items()}
+
+    if verify_targets is None or verify_packets is None:
+        legacy_targets: dict[str, str] = {}
+        legacy_packets: dict[str, set[str]] = {}
         for pkt in sorted(wd.glob(f"rev{a.rev}-packet-verify*.json")):
+            out_name = pkt.name.replace("-packet-verify", "-verify")
+            fids = legacy_packets.setdefault(out_name, set())
             for item in read_json_list(pkt):
                 if item.get("id") and item.get("check_kind"):
-                    verify_targets[str(item["id"])] = str(item["check_kind"])
+                    fid = str(item["id"])
+                    legacy_targets[fid] = str(item["check_kind"])
+                    fids.add(fid)
+        if verify_targets is None:
+            verify_targets = legacy_targets
+        if verify_packets is None:
+            verify_packets = legacy_packets
 
+    id_to_packet = {fid: fname for fname, fids in verify_packets.items() for fid in fids}
+
+    # Pass 1: validate every scheduled output file read-only before mutating ledger.json
+    warnings: list[str] = []
+    for p in sorted(wd.glob(f"rev{a.rev}-verify*.json")):
+        if p.name not in verify_packets:
+            warnings.append(f"warning: ignoring unscheduled verifier file {p.name}")
+
+    seen_ids: dict[str, str] = {}
+    validated: list[tuple[str, str, dict]] = []
+    for fname, expected_ids in sorted(verify_packets.items()):
+        p = wd / fname
+        if not p.is_file():
+            continue
+        meta, entries = _parse_verify_file(p)
+        if meta.get("rev") is not None:
+            file_rev = _parse_rev_int(meta["rev"], "rev", fname)
+            if file_rev != a.rev:
+                sys.exit(f"verify-ingest rejected: {fname} has rev {file_rev} (expected {a.rev})")
+        if meta.get("packet"):
+            file_pkt = str(meta["packet"]).strip()
+            if file_pkt != fname:
+                sys.exit(f"verify-ingest rejected: {fname} declares packet '{file_pkt}' (expected '{fname}')")
+        top_head = str(meta.get("head") or "").strip()
+
+        for v in entries:
+            if not isinstance(v, dict):
+                sys.exit(f"verify-ingest rejected: non-object entry in {fname}")
+            fid = str(v.get("id") or "").strip()
+            if fid and fid in seen_ids:
+                sys.exit(f"verify-ingest rejected: duplicate verdict for {fid} (in {seen_ids[fid]} and {fname})")
+            if fid:
+                seen_ids[fid] = fname
+            if v.get("rev") is not None:
+                entry_rev = _parse_rev_int(v["rev"], f"rev for {fid or '?'}", fname)
+                if entry_rev != a.rev:
+                    sys.exit(f"verify-ingest rejected: {fname} entry {fid or '?'} has rev {entry_rev} (expected {a.rev})")
+            if v.get("packet"):
+                entry_pkt = str(v["packet"]).strip()
+                if entry_pkt != fname:
+                    sys.exit(f"verify-ingest rejected: {fname} entry {fid or '?'} declares packet '{entry_pkt}' (expected '{fname}')")
+            if fid not in verify_targets:
+                warnings.append(f"warning: {fid or '?'} is not in rev {a.rev} verify packets; skipped")
+                continue
+            if fid not in expected_ids:
+                warnings.append(f"warning: {fid} in {fname} belongs to packet '{id_to_packet.get(fid, '?')}'; skipped")
+                continue
+            if expected_head:
+                entry_head = str(v.get("head") or top_head or "").strip()
+                if not entry_head:
+                    sys.exit(f"verify-ingest rejected: {fname} entry {fid} missing 'head' (expected '{expected_head}')")
+                if entry_head != expected_head:
+                    sys.exit(f"verify-ingest rejected: {fname} entry {fid} has head '{entry_head}' (expected '{expected_head}')")
+            validated.append((fname, fid, v))
+
+    # Pass 2: apply validated verdicts and mark missing targets disputed
     idx = by_id(led)
     counts: dict[str, int] = {}
+    ingested_ids: set[str] = set()
     head = led.get("head", "")
-    for p in sorted(wd.glob(f"rev{a.rev}-verify*.json")):
-        for v in read_json_list(p):
-            fid = str(v.get("id") or "")
-            if fid not in verify_targets:
-                print(f"warning: {fid or '?'} is not in rev {a.rev} verify packets; skipped", file=sys.stderr)
-                continue
-            f = idx.get(fid)
-            if not f:
-                continue
-            raw_verdict = str(v.get("verdict") or "").lower().strip()
-            if raw_verdict not in VALID_VERDICTS:
-                print(f"warning: unknown verdict '{raw_verdict}' for {fid} in {p.name}; skipped", file=sys.stderr)
-                continue
-            check_kind = verify_targets[fid]
-            evidence = str(v.get("evidence") or "").strip()
-            note = str(v.get("note") or "").strip()
-            verdict = raw_verdict
 
+    for fname, fid, v in validated:
+        f = idx.get(fid)
+        if not f:
+            continue
+        ingested_ids.add(fid)
+        check_kind = verify_targets[fid]
+        raw_verdict = str(v.get("verdict") or "").lower().strip()
+        evidence = str(v.get("evidence") or "").strip()
+        note = str(v.get("note") or "").strip()
+        verdict = raw_verdict
+
+        if raw_verdict not in VALID_VERDICTS:
+            warnings.append(f"warning: unknown verdict '{raw_verdict}' for {fid} in {fname}; marked 'disputed' for adjudication")
+            verdict = "disputed"
+            f["status"] = "disputed"
+            f["resolution"] = f"unrecognized verifier verdict '{raw_verdict}' for {check_kind}; needs adjudication"
+        else:
             allowed = ALLOWED_BY_CHECK_KIND.get(check_kind)
             if allowed is not None and verdict not in allowed:
-                print(
-                    f"warning: {fid} verdict '{raw_verdict}' invalid for {check_kind} packet; marked 'disputed' for adjudication",
-                    file=sys.stderr,
+                warnings.append(
+                    f"warning: {fid} verdict '{raw_verdict}' invalid for {check_kind} packet; marked 'disputed' for adjudication"
                 )
                 verdict = "disputed"
                 f["status"] = "disputed"
                 f["resolution"] = f"invalid verifier verdict '{raw_verdict}' for {check_kind}; needs adjudication"
             else:
                 if verdict in ("fixed", "still_fixed") and not evidence:
-                    print(f"warning: {fid} verdict '{verdict}' lacks evidence; downgraded to 'still_open'", file=sys.stderr)
+                    warnings.append(f"warning: {fid} verdict '{verdict}' lacks evidence; downgraded to 'still_open'")
                     verdict = "still_open"
                 elif verdict == "withdrawn":
                     ar = f.get("author_response")
                     has_rebuttal = isinstance(ar, dict) and ar.get("rev") == a.rev and ar.get("action") in ("disagree", "wontfix")
                     if not evidence:
-                        print(f"warning: {fid} verdict 'withdrawn' lacks evidence; downgraded to 'disputed'", file=sys.stderr)
+                        warnings.append(f"warning: {fid} verdict 'withdrawn' lacks evidence; downgraded to 'disputed'")
                         verdict = "disputed"
                     elif not has_rebuttal:
-                        print(f"warning: {fid} verdict 'withdrawn' lacks current-rev author rebuttal; downgraded to 'disputed'", file=sys.stderr)
+                        warnings.append(f"warning: {fid} verdict 'withdrawn' lacks current-rev author rebuttal; downgraded to 'disputed'")
                         verdict = "disputed"
 
                 if verdict in ("fixed", "still_fixed"):
@@ -916,17 +1041,67 @@ def cmd_verify_ingest(a: argparse.Namespace) -> None:
                 elif verdict == "still_rejected":
                     f["status"] = "rejected"
 
-            f["verification"] = {
-                "rev": a.rev,
-                "head": head,
-                "verdict": verdict,
-                "evidence": evidence,
-                "note": note,
-            }
-            counts[verdict] = counts.get(verdict, 0) + 1
+        f["verification"] = {
+            "rev": a.rev,
+            "head": head,
+            "verdict": verdict,
+            "evidence": evidence,
+            "note": note,
+        }
+        counts[verdict] = counts.get(verdict, 0) + 1
+
+    for fid in sorted(verify_targets):
+        if fid in ingested_ids:
+            continue
+        f = idx.get(fid)
+        if not f:
+            continue
+        check_kind = verify_targets[fid]
+        pkt_name = id_to_packet.get(fid, "?")
+        warnings.append(
+            f"warning: {fid} ({check_kind}) missing from rev {a.rev} verifier output ({pkt_name}); marked 'disputed' for adjudication"
+        )
+        f["status"] = "disputed"
+        f["resolution"] = f"missing verifier result for {check_kind} in rev {a.rev}; needs adjudication"
+        f["verification"] = {
+            "rev": a.rev,
+            "head": head,
+            "verdict": "disputed",
+            "evidence": "",
+            "note": f"missing verifier result for {check_kind}",
+        }
+        counts["disputed"] = counts.get("disputed", 0) + 1
+
+    for w in warnings:
+        print(w, file=sys.stderr)
+
     sync_guide_proposals(led)
     save(wd, led)
     print(f"rev {a.rev}: verified -> " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none"))
+
+
+def _unverified_targets(led: dict) -> list[str]:
+    rev = led.get("revision", 1)
+    head = str(led.get("head") or "")
+    rev_entry = next((r for r in reversed(led.get("revisions") or []) if r.get("rev") == rev), None)
+    vt = (rev_entry or {}).get("verify_targets")
+    if not isinstance(vt, dict) or not vt:
+        return []
+    idx = by_id(led)
+    missing: list[str] = []
+    for fid in sorted(vt):
+        f = idx.get(str(fid))
+        if not f:
+            continue
+        ver = f.get("verification")
+        if (
+            not isinstance(ver, dict)
+            or ver.get("rev") != rev
+            or str(ver.get("head") or "") != head
+            or ver.get("verdict") not in VALID_VERDICTS
+        ):
+            missing.append(str(fid))
+    return missing
 
 
 def _compute_verdict_and_turn(led: dict, cycle: int, max_cycles: int) -> tuple[str, str]:
@@ -961,6 +1136,12 @@ def cmd_export_state(a: argparse.Namespace) -> None:
     wd = Path(a.workdir)
     led = load(wd)
     rev = led.get("revision", 1)
+    unverified = _unverified_targets(led)
+    if unverified:
+        sys.exit(
+            f"export-state rejected: rev {rev} has unverified scheduled target(s) for head "
+            f"{led.get('head', '')[:10] or '-'}: {', '.join(unverified)}; run verify-ingest first"
+        )
     cycle = a.cycle if a.cycle is not None else rev
     verdict, turn = _compute_verdict_and_turn(led, cycle, a.max_cycles)
     revisions = led.get("revisions") or []
@@ -1253,6 +1434,7 @@ def cmd_import_state(a: argparse.Namespace) -> None:
         "rounds": [{"n": max_rnd, "panel": list(panel), "finders": []}],
     }
     save(wd, led)
+    _clear_verify_artifacts(wd, min_rev=rev + 1)
     print(f"imported rev {rev} into {wd} ({len(findings)} findings, next_id=F{next_id})")
 
 

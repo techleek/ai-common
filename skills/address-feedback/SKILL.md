@@ -27,7 +27,7 @@ See `references/protocol.md` for `responses.json` schema, `gh_bridge.py` flags, 
 
 ## Step 1: Preflight & fetch PR state
 
-1. Resolve the PR (`B resolve-pr [--pr ...] [--hostname ...]`) and pin `PR_TARGET="<repo>#<number>"`, `PR_HOST="<host>"`, `HEAD_REPO="<head_repo>"`, `HEAD_REF="<head_ref>"`, `HEAD_CLONE_URL="<head_clone_url>"`, and `HEAD_SSH_URL="<head_ssh_url>"`. Set `HOST_FLAG="--hostname $PR_HOST"` when `PR_HOST != "github.com"` (empty otherwise), preserve any `--allow-users` / `--strict-users` options in `TRUST_FLAGS`, and pass `--pr "$PR_TARGET" $HOST_FLAG` (plus `$TRUST_FLAGS` on `fetch-state` / `wait`) on every subsequent `B` call.
+1. Resolve the PR (`B resolve-pr [--pr ...] [--hostname ...]`) and pin `PR_TARGET="<repo>#<number>"`, `PR_HOST="<host>"`, `HOST_FLAG="--hostname $PR_HOST"` (always include `--hostname`, even for `github.com`, so ambient `GH_HOST` cannot hijack subsequent calls), `HEAD_REPO="<head_repo>"`, `HEAD_REF="<head_ref>"`, `HEAD_CLONE_URL="<head_clone_url>"`, and `HEAD_SSH_URL="<head_ssh_url>"`. Preserve any `--allow-users` / `--strict-users` options in `TRUST_FLAGS`, and pass `--pr "$PR_TARGET" $HOST_FLAG` (plus `$TRUST_FLAGS` on `fetch-state` / `wait`) on every subsequent `B` call.
 2. Make a scratch work dir outside the repo: `WORKDIR=${TMPDIR:-/tmp}/address-feedback/<repo>-pr<N>/`.
 3. Run `B fetch-state --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS --out WORKDIR/gh-state.json`.
 4. Check the local git repository and enforce `HEAD == pr.head_sha`:

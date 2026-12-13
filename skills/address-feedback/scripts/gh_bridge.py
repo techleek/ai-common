@@ -215,7 +215,7 @@ def _parse_http_response(raw_stdout: str) -> tuple[int, dict[str, str], str]:
 
 def _run_gh_api(args: list[str], stdin_data: str | None = None, *, hostname: str = "") -> subprocess.CompletedProcess[str]:
     cmd = ["gh", "api"]
-    if hostname and hostname.lower() != "github.com":
+    if hostname:
         cmd.extend(["--hostname", hostname])
     cmd.extend(args)
     return subprocess.run(
@@ -394,7 +394,7 @@ def validate_hostname(host: str | None) -> str:
 
 
 def _gh_env(hostname: str) -> dict[str, str] | None:
-    if hostname and hostname.lower() != "github.com":
+    if hostname:
         return {**os.environ, "GH_HOST": hostname}
     return None
 
@@ -445,7 +445,7 @@ def resolve_pr_target(
 
     args = ["gh", "pr", "view", "--json", "number,url"]
     if repo_arg:
-        target_repo = f"{default_host}/{repo_arg}" if default_host != "github.com" and "/" in repo_arg and repo_arg.count("/") == 1 else repo_arg
+        target_repo = f"{default_host}/{repo_arg}" if default_host and "/" in repo_arg and repo_arg.count("/") == 1 else repo_arg
         args.extend(["-R", target_repo])
     proc = subprocess.run(args, cwd=cwd, env=_gh_env(cli_host), capture_output=True, text=True, check=False)
     if proc.returncode != 0:

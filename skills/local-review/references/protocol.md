@@ -59,10 +59,10 @@ finding ID or the concern the suggested fix collides with.
 `decision` is `uphold` | `amend` | `retract` | `unsure`. `amended` holds the changed
 fields (`severity`, `scenario`, `suggested_fix`, `title`, `line`).
 
-**Verifier** → `rev<R>-verify[-deep].json`, one entry per finding in its packet:
+**Verifier** → `rev<R>-verify[-deep].json`, one entry per finding in its packet (copying `"head"` from the packet, or wrapping the list as `{"rev": R, "head": "<head_sha>", "packet": "rev<R>-verify[-deep].json", "results": [...]}`):
 
 ```json
-[{"id": "F4", "verdict": "fixed",
+[{"id": "F4", "head": "abc1234", "verdict": "fixed",
   "evidence": "store.py:18-24",
   "note": "Increment moved inside self._lock block."}]
 ```
@@ -72,7 +72,7 @@ fields (`severity`, `scenario`, `suggested_fix`, `title`, `line`).
 - `stale_rejection`: `still_rejected` | `regressed` (`still_rejected` is valid only for `stale_rejection`).
 - `recheck_fixed`: `still_fixed` | `partially_fixed` | `still_open` | `regressed`.
 
-`fixed` and `still_fixed` require non-empty `evidence` (otherwise `ledger.py verify-ingest` downgrades them to `still_open`, and invalid verdicts for a `check_kind` downgrade to `disputed`). See `references/github-loop.md` for the follow-up and GitHub PR watch protocol.
+`ledger.py verify-ingest` binds outputs to `(rev, head, packet)`, rejects stale heads, unmatching packets, or duplicate IDs before saving, marks missing or unrecognized verifier verdicts `disputed`, and downgrades `fixed`/`still_fixed` without `evidence` to `still_open` (or invalid verdicts for a `check_kind` to `disputed`). See `references/github-loop.md` for the follow-up and GitHub PR watch protocol.
 
 ### Optional `guide` field (finders, refuters, owners)
 

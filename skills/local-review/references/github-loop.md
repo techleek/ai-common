@@ -13,7 +13,7 @@ Shorthands:
 
 ## Entry & crash recovery (`--pr` / `--watch`)
 
-1. Run `B resolve-pr [--pr ...] [--hostname ...]` (omit `--pr` when already checked out on the PR branch; `gh pr view` auto-detects it) and pin `PR_TARGET="<repo>#<number>"`, `PR_HOST="<host>"`, `HOST_FLAG="--hostname $PR_HOST"` (when `PR_HOST != "github.com"`, empty otherwise), plus any user `--allow-users` / `--strict-users` flags in `TRUST_FLAGS`. Pass `--pr "$PR_TARGET" $HOST_FLAG` (and `$TRUST_FLAGS` on `fetch-state`/`wait`) on all subsequent `B` calls so watch iterations never drift.
+1. Run `B resolve-pr [--pr ...] [--hostname ...]` (omit `--pr` when already checked out on the PR branch; `gh pr view` auto-detects it) and pin `PR_TARGET="<repo>#<number>"`, `PR_HOST="<host>"`, `HOST_FLAG="--hostname $PR_HOST"` (always pass `--hostname`, including `github.com`, so an ambient `GH_HOST` cannot redirect calls), plus any user `--allow-users` / `--strict-users` flags in `TRUST_FLAGS`. Pass `--pr "$PR_TARGET" $HOST_FLAG` (and `$TRUST_FLAGS` on `fetch-state`/`wait`) on all subsequent `B` calls so watch iterations never drift.
 2. Ensure `WORKDIR` exists under `${TMPDIR:-/tmp}/local-review/<repo>-pr<N>/` (stable path per PR so restarts find it, or `--followup WORKDIR` if provided).
 3. Run `B fetch-state --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS --out WORKDIR/gh-state.json`.
 4. Check `turn` in `WORKDIR/gh-state.json`:

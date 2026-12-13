@@ -2,6 +2,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -26,6 +27,14 @@ def _http_resp(status_line: str, body: object | None = None, headers: dict[str, 
     if body is not None:
         raw += json.dumps(body)
     return raw
+
+
+def _api_endpoint(cmd: list[str]) -> str:
+    if "-i" in cmd:
+        idx = cmd.index("-i")
+        if idx + 1 < len(cmd):
+            return cmd[idx + 1]
+    return ""
 
 
 class GhBridgeTest(unittest.TestCase):
@@ -122,7 +131,7 @@ class GhBridgeTest(unittest.TestCase):
 
         def run_fetch(idx):
             def fake_subproc(cmd, **kw):
-                ep = cmd[3] if len(cmd) > 3 else ""
+                ep = _api_endpoint(cmd)
                 if ep == "user":
                     return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "revbot"}), "")
                 if ep == "repos/o/r/pulls/42":
@@ -170,7 +179,7 @@ class GhBridgeTest(unittest.TestCase):
 
         def fake_wait_review(cmd, **kw):
             calls.append(cmd)
-            ep = cmd[3]
+            ep = _api_endpoint(cmd)
             if ep == "user":
                 return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "alice"}), "")
             if ep == "repos/o/r/pulls/9":
@@ -221,7 +230,7 @@ class GhBridgeTest(unittest.TestCase):
 
         # 2) Terminal ship -> exit 3
         def fake_wait_ship(cmd, **kw):
-            ep = cmd[3]
+            ep = _api_endpoint(cmd)
             if ep == "user":
                 return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "alice"}), "")
             if ep == "repos/o/r/pulls/9":
@@ -241,7 +250,7 @@ class GhBridgeTest(unittest.TestCase):
 
         # 3) Timeout -> exit 2
         def fake_timeout(cmd, **kw):
-            ep = cmd[3]
+            ep = _api_endpoint(cmd)
             if ep == "user":
                 return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "alice"}), "")
             if ep == "repos/o/r/pulls/9":
@@ -263,7 +272,7 @@ class GhBridgeTest(unittest.TestCase):
         push_poll = {"n": 0}
 
         def fake_push(cmd, **kw):
-            ep = cmd[3]
+            ep = _api_endpoint(cmd)
             if ep == "user":
                 return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "revbot"}), "")
             push_poll["n"] += 1
@@ -291,7 +300,7 @@ class GhBridgeTest(unittest.TestCase):
         push_seq = {"n": 0}
 
         def fake_push_reset(cmd, **kw):
-            ep = cmd[3]
+            ep = _api_endpoint(cmd)
             if ep == "user":
                 return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "revbot"}), "")
             push_seq["n"] += 1
@@ -316,7 +325,7 @@ class GhBridgeTest(unittest.TestCase):
         })
         pr_calls = {"n": 0}
         def fake_author_lag(cmd, **kw):
-            ep = cmd[3]
+            ep = _api_endpoint(cmd)
             if ep == "user":
                 return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "revbot"}), "")
             if ep == "repos/o/r/pulls/9":
@@ -483,7 +492,7 @@ class GhBridgeTest(unittest.TestCase):
         comment_calls = []
 
         def fake_subproc(cmd, **kw):
-            ep = cmd[3]
+            ep = _api_endpoint(cmd)
             if ep == "user":
                 return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "alice"}), "")
             if ep == "repos/o/r/pulls/11":
@@ -564,7 +573,7 @@ class GhBridgeTest(unittest.TestCase):
         pr_calls = []
 
         def fake_subproc(cmd, **kw):
-            ep = cmd[3]
+            ep = _api_endpoint(cmd)
             if ep == "user":
                 return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "alice"}), "")
             if ep == "repos/o/r/pulls/14":
@@ -689,7 +698,7 @@ class GhBridgeTest(unittest.TestCase):
         comments = [{"id": 50, "user": {"login": "revbot"}, "author_association": "OWNER", "body": ship_rev}]
 
         def fake_gh(cmd, **kw):
-            ep = cmd[3]
+            ep = _api_endpoint(cmd)
             if ep == "user":
                 return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "alice"}), "")
             if ep == "repos/o/r/pulls/31":
@@ -726,7 +735,7 @@ class GhBridgeTest(unittest.TestCase):
         pr_n = {"n": 0}
 
         def fake_subproc(cmd, **kw):
-            ep = cmd[3]
+            ep = _api_endpoint(cmd)
             if ep == "user":
                 return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "revbot"}), "")
             if ep == "repos/o/r/pulls/41":
@@ -775,6 +784,80 @@ class GhBridgeTest(unittest.TestCase):
                 gh_bridge.post_comment_idempotent("o/r", 1, env_body, "op123")
         self.assertIn("reconciliation failed", str(cm_rec.exception))
         self.assertEqual(m_post3.call_count, 1)
+
+    def test_explicit_github_com_overrides_conflicting_gh_host(self):
+        pr_json = {
+            "number": 33, "html_url": "https://github.com/org/repo/pull/33", "state": "open", "merged": False,
+            "user": {"login": "alice"}, "base": {"ref": "main", "sha": "b0"}, "head": {"ref": "feat", "sha": "h1"},
+        }
+        seen_cmds: list[list[str]] = []
+        seen_envs: list[dict[str, str] | None] = []
+
+        def fake_subproc(cmd, env=None, input=None, **kw):
+            seen_cmds.append(cmd)
+            seen_envs.append(env)
+            if cmd[:3] == ["gh", "repo", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"nameWithOwner": "org/repo"}), "")
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"number": 33, "url": "https://github.com/org/repo/pull/33"}), ""
+                )
+            if "-X" in cmd and "POST" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": 777, "html_url": "https://github.com/org/repo/pull/33#issuecomment-777"}), "")
+            ep = _api_endpoint(cmd)
+            if ep == "user":
+                return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "revbot"}), "")
+            if ep == "repos/org/repo/pulls/33":
+                return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", pr_json), "")
+            if ep.startswith("repos/org/repo/issues/33/comments"):
+                return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", []), "")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        rep = self.td / "rep.md"
+        rep.write_text("# Report\n\nOk\n")
+        state = self.td / "state.json"
+        state.write_text(json.dumps({
+            "kind": "review", "rev": 1, "verdict": "fix first", "turn": "author", "head_sha": "h1", "base_sha": "b0"
+        }))
+
+        with mock.patch.dict(os.environ, {"GH_HOST": "enterprise.example"}):
+            with mock.patch("subprocess.run", side_effect=fake_subproc):
+                out_res = io.StringIO()
+                with contextlib.redirect_stdout(out_res):
+                    rc_r = gh_bridge.main(["resolve-pr", "--pr", "https://github.com/org/repo/pull/33"])
+                self.assertEqual(rc_r, 0)
+                resolved = json.loads(out_res.getvalue())
+                self.assertEqual(resolved["host"], "github.com")
+
+                out_fs = self.td / "fs.json"
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_f = gh_bridge.main(["fetch-state", "--pr", "org/repo#33", "--hostname", "github.com", "--out", str(out_fs)])
+                self.assertEqual(rc_f, 0)
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_p = gh_bridge.main([
+                        "post-review", "--pr", "org/repo#33", "--hostname", "github.com",
+                        "--report", str(rep), "--state-json", str(state),
+                    ])
+                self.assertEqual(rc_p, 0)
+
+                # All gh api calls must explicitly include --hostname github.com (never enterprise.example)
+                api_cmds = [c for c in seen_cmds if c[:2] == ["gh", "api"]]
+                self.assertGreaterEqual(len(api_cmds), 5)
+                for c in api_cmds:
+                    self.assertEqual(c[2:4], ["--hostname", "github.com"])
+                    self.assertNotIn("enterprise.example", c)
+
+                # resolve_pr_target forwards GH_HOST=github.com to gh repo view and gh pr view
+                seen_cmds.clear()
+                seen_envs.clear()
+                self.assertEqual(gh_bridge.resolve_pr_target("#33", None, hostname="github.com"), ("github.com", "org/repo", 33))
+                self.assertEqual(seen_cmds[-1][:3], ["gh", "repo", "view"])
+                self.assertEqual(seen_envs[-1]["GH_HOST"], "github.com")
+
+                self.assertEqual(gh_bridge.resolve_pr_target(None, None, hostname="github.com"), ("github.com", "org/repo", 33))
+                self.assertEqual(seen_cmds[-1][:3], ["gh", "pr", "view"])
+                self.assertEqual(seen_envs[-1]["GH_HOST"], "github.com")
 
 
 if __name__ == "__main__":

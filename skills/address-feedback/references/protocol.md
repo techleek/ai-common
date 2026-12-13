@@ -32,7 +32,7 @@ Valid `action` values:
 ## `gh_bridge.py` subcommands and exit codes
 
 All subcommands default to the current branch's PR via `gh pr view` when `--pr` is omitted; pass
-`--pr <N|URL>` only when targeting a different PR, and pin the resolved `<repo>#<number>` and `--hostname` across subsequent calls in multi-step runs.
+`--pr <N|URL>` only when targeting a different PR, and pin both `<repo>#<number>` and `--hostname <host>` (including `github.com`) across subsequent calls so an ambient `GH_HOST` cannot redirect multi-step runs.
 
 - `resolve-pr [--pr N|URL] [--repo OWNER/REPO] [--hostname HOST]` → prints PR metadata JSON (`host`, `repo`, `number`, `state`, `base_ref`, `base_sha`, `head_ref`, `head_sha`, `head_repo`, `head_clone_url`, `head_ssh_url`, `author`, `viewer`).
 - `fetch-state [--pr N|URL] [--hostname HOST] [--allow-users ...] [--strict-users] [--out PATH]` → fetches PR + trusted protocol comments and computes `turn` (`initial`, `author`, `reviewer`, `done`, `human`).
