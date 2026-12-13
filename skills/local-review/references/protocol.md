@@ -67,8 +67,12 @@ fields (`severity`, `scenario`, `suggested_fix`, `title`, `line`).
   "note": "Increment moved inside self._lock block."}]
 ```
 
-`verdict` is `fixed` | `still_fixed` | `partially_fixed` | `still_open` | `regressed` | `withdrawn` | `disputed` | `still_rejected`.
-`fixed`, `still_fixed`, and `withdrawn` require non-empty `evidence` (otherwise `ledger.py verify-ingest` downgrades them to `still_open` / `disputed`). See `references/github-loop.md` for the follow-up and GitHub PR watch protocol.
+`verdict` depends on `check_kind`:
+- `verify`: `fixed` | `partially_fixed` | `still_open` | `regressed` | `withdrawn` | `disputed` (`withdrawn` requires both non-empty `evidence` and a current-revision `disagree`/`wontfix` `author_response`, else downgrades to `disputed`).
+- `stale_rejection`: `still_rejected` | `regressed` (`still_rejected` is valid only for `stale_rejection`).
+- `recheck_fixed`: `still_fixed` | `partially_fixed` | `still_open` | `regressed`.
+
+`fixed` and `still_fixed` require non-empty `evidence` (otherwise `ledger.py verify-ingest` downgrades them to `still_open`, and invalid verdicts for a `check_kind` downgrade to `disputed`). See `references/github-loop.md` for the follow-up and GitHub PR watch protocol.
 
 ### Optional `guide` field (finders, refuters, owners)
 

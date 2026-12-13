@@ -27,12 +27,15 @@ See `references/protocol.md` for `responses.json` schema, `gh_bridge.py` flags, 
 
 ## Step 1: Preflight & fetch PR state
 
-1. Resolve the PR (`B resolve-pr` or `B resolve-pr --pr ...`) to get `repo`, `number`, `head_ref`, and `state`.
+1. Resolve the PR (`B resolve-pr [--pr ...] [--hostname ...]`) and pin `PR_TARGET="<repo>#<number>"`, `PR_HOST="<host>"`, `HEAD_REPO="<head_repo>"`, `HEAD_REF="<head_ref>"`, `HEAD_CLONE_URL="<head_clone_url>"`, and `HEAD_SSH_URL="<head_ssh_url>"`. Set `HOST_FLAG="--hostname $PR_HOST"` when `PR_HOST != "github.com"` (empty otherwise), preserve any `--allow-users` / `--strict-users` options in `TRUST_FLAGS`, and pass `--pr "$PR_TARGET" $HOST_FLAG` (plus `$TRUST_FLAGS` on `fetch-state` / `wait`) on every subsequent `B` call.
 2. Make a scratch work dir outside the repo: `WORKDIR=${TMPDIR:-/tmp}/address-feedback/<repo>-pr<N>/`.
-3. Run `B fetch-state [--pr ...] [--allow-users ...] --out WORKDIR/gh-state.json`.
-4. Check the local git repository:
-   - Verify the checked-out branch matches `pr.head_ref` (or switch only if the tree is clean).
-   - Require a clean working tree (`git status --porcelain` empty). If behind `origin/<head_ref>`, run `git pull --ff-only`; never overwrite uncommitted work.
+3. Run `B fetch-state --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS --out WORKDIR/gh-state.json`.
+4. Check the local git repository and enforce `HEAD == pr.head_sha`:
+   - Resolve `<head_remote>` by matching `HEAD_REPO` + `PR_HOST` (or `HEAD_CLONE_URL` / `HEAD_SSH_URL`) against `git remote -v`. If no remote matches cleanly, stop and tell the user rather than pushing to the wrong remote.
+   - Require a clean working tree (`git status --porcelain` empty); never overwrite uncommitted work.
+   - Verify the checked-out branch matches `HEAD_REF` (or switch only if the tree is clean), fetch `<head_remote>`, and compare `git rev-parse HEAD` against `pr.head_sha` from `WORKDIR/gh-state.json`.
+   - If `HEAD` is strictly behind `pr.head_sha` (`git merge-base --is-ancestor HEAD <pr.head_sha>`), run `git pull --ff-only <head_remote> <HEAD_REF>` and re-verify `git rev-parse HEAD == pr.head_sha`.
+   - If `HEAD` is ahead or diverged (or dirty on another branch), **STOP** and ask the user (or isolate work in a clean git worktree checked out at `pr.head_sha`).
 5. Check `turn` in `WORKDIR/gh-state.json`:
    - `done`: PR is closed/merged or latest review verdict is `ship`. Report to the user and stop.
    - `human`: latest review escalated (`needs_human`). Summarize what needs human input and stop.
@@ -57,20 +60,23 @@ For each open finding (`status` `confirmed`, plus `disputed` if you can clarify 
 
 ## Step 3: Implement, test, and push
 
-1. Make minimal, focused edits for all items marked `fixed`, plus targeted regression tests.
+1. Re-verify `git status --porcelain` is empty and `git rev-parse HEAD == pr.head_sha` before editing. Make minimal, focused edits for all items marked `fixed`, plus targeted regression tests.
 2. Run the repo's test suite and linters. **Never commit or push failing tests.**
 3. If every open item is `needs_user` (and no fixes were made), stop and ask the user instead of
    looping or posting an empty turn.
 4. If code changed, create an **additive** commit (avoid `--amend` or `--force` push so the reviewer
-   can diff cleanly and preserve history) and `git push`. Record the commit SHA on each `fixed` item.
+   can diff cleanly and preserve history) and push explicitly to the verified PR head branch:
+   `git push <head_remote> HEAD:refs/heads/<HEAD_REF>` (stop if `<head_remote>` could not be verified in Step 1).
+   Record the commit SHA on each `fixed` item.
    If all items are pushback (`disagree` / `wontfix`), skip creating an empty commit (`head` stays `prev_head`).
 
 ## Step 4: Post author response
 
-Write `WORKDIR/responses.json` (`[{"id", "action", "commit", "evidence", "note"}]`) and post (omit `--pr` when on the PR branch):
+Write `WORKDIR/responses.json` (`[{"id", "action", "commit", "evidence", "note"}]`) and post using the pinned `PR_TARGET` and `HOST_FLAG`:
 
 ```bash
 python3 SKILL_DIR/scripts/gh_bridge.py post-author \
+  --pr "$PR_TARGET" $HOST_FLAG \
   --responses-json WORKDIR/responses.json \
   --in-reply-to-rev <latest_review.payload.rev> \
   --in-reply-to-comment <latest_review.comment_id> \
@@ -79,7 +85,7 @@ python3 SKILL_DIR/scripts/gh_bridge.py post-author \
   --summary "<one-line summary of fixes / rebuttals>"
 ```
 
-Save the returned `comment_id`. If `--watch` is not set, report the posted comment URL and stop.
+Save the returned `comment_id` and update `HEAD_SHA` to `<current HEAD SHA>`. If `--watch` is not set, report the posted comment URL and stop.
 
 ## Step 5: Watch for follow-up review (`--watch`)
 
@@ -88,6 +94,7 @@ Run `B wait` as a **single blocking command** (no prompt polling loops), sizing 
 
 ```bash
 python3 SKILL_DIR/scripts/gh_bridge.py wait \
+  --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS \
   --for review \
   --after-comment <last_comment_id> \
   --timeout <secs> \
@@ -96,7 +103,11 @@ python3 SKILL_DIR/scripts/gh_bridge.py wait \
 ```
 
 Handle the exit code:
-- **`0` (`review_ready`, `turn == "author"`):** run `B fetch-state --out WORKDIR/gh-state.json`, increment `cycle`, and repeat from **Step 2** (unless `cycle >= max_cycles`, in which case report remaining findings and stop).
+- **`0` (`review_ready`):** repeat the full **Step 1** preflight:
+  1. Re-run `B fetch-state --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS --out WORKDIR/gh-state.json`.
+  2. Verify `turn == "author"`, PR `state == "OPEN"`, and `latest_review.comment_id` is newer than the review you already answered.
+  3. Re-check a clean working tree (`git status --porcelain` empty), fetch `<head_remote>`, and verify `git rev-parse HEAD == pr.head_sha` (fast-forward via `git pull --ff-only <head_remote> <HEAD_REF>` only if strictly behind; stop if ahead or diverged).
+  4. Update `cycle = latest_review.payload.cycle` (or `cycle + 1`); if `cycle >= max_cycles`, report remaining findings and stop; otherwise repeat from **Step 2**.
 - **`3` (`terminal` / `pr_closed`):** the reviewer returned `ship`, `needs_human`, or the PR closed/merged. Print the final verdict and stop.
 - **`2` (`timeout`):** re-run `B wait` if within the user's `--timeout` / session budget (saved ETag state avoids redundant API cost); otherwise tell the user and stop.
 - **`1` (error):** report the error and stop.

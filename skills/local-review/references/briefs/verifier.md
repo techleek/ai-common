@@ -13,11 +13,15 @@ For each item in `WORKDIR/PACKET`, check `check_kind`:
   - `partially_fixed`: part of the fix landed, but a branch, sibling path, or edge case remains broken. Explain what still fails.
   - `still_open`: not addressed, or the attempted fix doesn't actually prevent the failure.
   - `regressed`: the follow-up made the bug worse or broke an adjacent invariant.
-  - `withdrawn`: only when `author_response.action` is `disagree` or `wontfix` AND your own check of `REPO` proves the original finding was false/harmless (cite the exact `file:line` guard or probe output; missing citation downgrades to `disputed`).
+  - `withdrawn`: valid only when BOTH a current-revision `author_response.action` (`disagree` or `wontfix`) exists AND your own check of `REPO` proves the original finding was false/harmless with non-empty `evidence` (exact `file:line` guard or probe output; missing either requirement downgrades to `disputed`).
   - `disputed`: depends on product/API intent that cannot be settled from code/docs, or `author_response.action == "needs_user"` raises a genuine ambiguity for a human.
 
 - **`stale_rejection`** (previously `rejected` finding whose cited guard/file was modified in the delta):
-  - `still_rejected`: the original refutation/guard still holds on `HEAD`. Cite `file:line`.
+  - `still_rejected` (valid only for `stale_rejection`): the original refutation/guard still holds on `HEAD`. Cite `file:line`.
   - `regressed`: the delta removed, weakened, or bypassed the guard/invariant that originally refuted this finding. Cite `file:line` or probe output.
+
+- **`recheck_fixed`** (previously `fixed` finding whose cited files/lines were touched in a later delta, or targeted by an `author_response`):
+  - `still_fixed`: the original fix still holds on `HEAD` and remains intact across the new delta. Cite exact `file:line` or probe output (missing citation downgrades to `still_open`).
+  - `partially_fixed` / `still_open` / `regressed`: the later delta partially broke, undid, or worsened the prior fix. Explain what broke and cite `file:line`.
 
 Budget: about 5–8 tool calls per finding. Don't modify the repo. Write `[{"id", "verdict", "evidence", "note"}]` to `WORKDIR/` with the packet name having `packet-verify` replaced by `verify` (e.g. `WORKDIR/rev2-verify-deep.json` or `WORKDIR/rev2-verify.json`). Then reply with **one line** of counts per verdict.

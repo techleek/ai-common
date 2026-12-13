@@ -132,7 +132,7 @@ about as much as a generalist.
 When unsure, leave the angle out and say so in the panel line; ask the user only if the change
 is centred on that area. `--angles` always wins.
 
-Run `L init WORKDIR --base SHA --target "<desc>" --panel a,b,... --min-severity <s>`,
+Run `L init WORKDIR --base SHA [--head $(git rev-parse HEAD)] --target "<desc>" --panel a,b,... --min-severity <s>` (include `--head` whenever `HEAD` exists so follow-ups and exported state record the starting commit),
 and tell the user the panel in one line, including what you skipped and why.
 
 ## Step 2: Find

@@ -104,11 +104,16 @@ def words(s: str) -> set[str]:
 
 def norm_rel_path(raw: str) -> str:
     p = raw.strip().strip('"').strip("'")
-    if p.startswith(("a/", "b/")):
-        p = p[2:]
     while p.startswith("./"):
         p = p[2:]
     return p
+
+
+def _strip_diff_prefix(raw: str) -> str:
+    p = raw.strip().strip('"').strip("'")
+    if p.startswith(("a/", "b/")):
+        p = p[2:]
+    return norm_rel_path(p)
 
 
 def parse_patch_files(patch_text: str) -> list[str]:
@@ -118,13 +123,13 @@ def parse_patch_files(patch_text: str) -> list[str]:
         if raw_line.startswith(("+++ ", "--- ")):
             target = raw_line[4:].split("\t", 1)[0].strip()
             if target and target != "/dev/null":
-                files.add(norm_rel_path(target))
+                files.add(_strip_diff_prefix(target))
         elif raw_line.startswith("diff --git "):
             parts = raw_line[len("diff --git "):].split()
             if len(parts) >= 2:
                 for p in (parts[0], parts[1]):
                     if p and p != "/dev/null":
-                        files.add(norm_rel_path(p))
+                        files.add(_strip_diff_prefix(p))
     return sorted(f for f in files if f)
 
 
@@ -136,9 +141,9 @@ def extract_cited_files(f: dict) -> set[str]:
     for rf in f.get("ref_files") or []:
         if rf:
             out.add(norm_rel_path(str(rf)))
-    texts = [str(f.get("evidence", "")), str(f.get("resolution", ""))]
+    texts = [evidence_text(f.get("evidence")), str(f.get("resolution", ""))]
     for x in f.get("xref") or []:
-        texts.append(str(x.get("evidence", "")))
+        texts.append(evidence_text(x.get("evidence")))
         texts.append(str(x.get("note", "")))
     if isinstance(f.get("owner"), dict):
         texts.append(str(f["owner"].get("reason", "")))
@@ -148,8 +153,13 @@ def extract_cited_files(f: dict) -> set[str]:
     for text in texts:
         for m in PATH_TOKEN_RE.finditer(text):
             tok = norm_rel_path(m.group(1))
-            if tok and not tok.startswith("."):
-                out.add(tok)
+            if not tok or tok in (".", "..") or tok.startswith("..") or tok.endswith("."):
+                continue
+            if tok.startswith(("/", "~")):
+                continue
+            if tok.startswith(".") and "/" not in tok and "." not in tok[1:]:
+                continue
+            out.add(tok)
     return out
 
 
@@ -709,7 +719,7 @@ def _extract_author_responses(data: object) -> list[dict]:
     return []
 
 
-def cmd_rev_start(a) -> None:
+def cmd_rev_start(a: argparse.Namespace) -> None:
     wd = Path(a.workdir)
     led = load(wd)
     prev_rev = led.get("revision", 1)
@@ -730,13 +740,14 @@ def cmd_rev_start(a) -> None:
     revisions = led.setdefault("revisions", [])
     if not revisions:
         revisions.append({"rev": 1, "base": led["base"], "head": prev_head, "prev_head": "", "delta_files": []})
-    revisions.append({
+    rev_entry: dict = {
         "rev": new_rev,
         "base": led["base"],
         "head": a.head,
         "prev_head": prev_head,
         "delta_files": delta_list,
-    })
+    }
+    revisions.append(rev_entry)
 
     responded_ids: set[str] = set()
     if a.author_json:
@@ -764,13 +775,15 @@ def cmd_rev_start(a) -> None:
     std_items: list[dict] = []
     for f in led["findings"]:
         st = f["status"]
-        if st in ("merged", "fixed", "pending"):
+        if st in ("merged", "pending"):
             continue
         check_kind = None
         if st == "confirmed" and (SEV[f["severity"]] >= floor or f["id"] in responded_ids):
             check_kind = "verify"
         elif st == "disputed":
             check_kind = "verify"
+        elif st == "fixed" and (files_intersect(extract_cited_files(f), dfiles) or f["id"] in responded_ids):
+            check_kind = "recheck_fixed"
         elif st == "rejected" and files_intersect(extract_cited_files(f), dfiles):
             check_kind = "stale_rejection"
         if not check_kind:
@@ -784,7 +797,7 @@ def cmd_rev_start(a) -> None:
             "line": f.get("line"),
             "severity": f["severity"],
             "scenario": f.get("scenario", ""),
-            "evidence": f.get("evidence", ""),
+            "evidence": evidence_text(f.get("evidence")),
             "suggested_fix": f.get("suggested_fix", ""),
             "angles": f["angles"],
             "status": st,
@@ -792,8 +805,10 @@ def cmd_rev_start(a) -> None:
             "author_response": f.get("author_response"),
             "previous_verification": f.get("verification"),
         }
-        is_deep = needs_deep_refuter(f) if check_kind == "stale_rejection" else needs_deep_verifier(f)
+        is_deep = needs_deep_refuter(f) if check_kind in ("stale_rejection", "recheck_fixed") else needs_deep_verifier(f)
         (deep_items if is_deep else std_items).append(item)
+
+    rev_entry["verify_targets"] = {item["id"]: item["check_kind"] for item in deep_items + std_items}
 
     out = []
     if deep_items:
@@ -815,43 +830,91 @@ def cmd_rev_start(a) -> None:
         print("write each verifier's output to the packet name with 'packet-verify' -> 'verify'")
 
 
-def cmd_verify_ingest(a) -> None:
+ALLOWED_BY_CHECK_KIND = {
+    "verify": {"fixed", "partially_fixed", "still_open", "regressed", "withdrawn", "disputed"},
+    "stale_rejection": {"still_rejected", "regressed"},
+    "recheck_fixed": {"still_fixed", "fixed", "regressed", "partially_fixed", "still_open"},
+}
+
+
+def cmd_verify_ingest(a: argparse.Namespace) -> None:
     wd = Path(a.workdir)
     led = load(wd)
+    active_rev = led.get("revision", 1)
+    if a.rev != active_rev:
+        sys.exit(f"verify-ingest --rev {a.rev} rejected: active revision is {active_rev}")
+
+    verify_targets: dict[str, str] | None = None
+    for r in reversed(led.get("revisions") or []):
+        if r.get("rev") == a.rev and isinstance(r.get("verify_targets"), dict):
+            verify_targets = {str(k): str(v) for k, v in r["verify_targets"].items()}
+            break
+    if verify_targets is None:
+        verify_targets = {}
+        for pkt in sorted(wd.glob(f"rev{a.rev}-packet-verify*.json")):
+            for item in read_json_list(pkt):
+                if item.get("id") and item.get("check_kind"):
+                    verify_targets[str(item["id"])] = str(item["check_kind"])
+
     idx = by_id(led)
     counts: dict[str, int] = {}
     head = led.get("head", "")
     for p in sorted(wd.glob(f"rev{a.rev}-verify*.json")):
         for v in read_json_list(p):
-            f = idx.get(str(v.get("id")))
+            fid = str(v.get("id") or "")
+            if fid not in verify_targets:
+                print(f"warning: {fid or '?'} is not in rev {a.rev} verify packets; skipped", file=sys.stderr)
+                continue
+            f = idx.get(fid)
             if not f:
                 continue
-            verdict = str(v.get("verdict") or "").lower().strip()
-            if verdict not in VALID_VERDICTS:
-                print(f"warning: unknown verdict '{verdict}' for {f['id']} in {p.name}; skipped", file=sys.stderr)
+            raw_verdict = str(v.get("verdict") or "").lower().strip()
+            if raw_verdict not in VALID_VERDICTS:
+                print(f"warning: unknown verdict '{raw_verdict}' for {fid} in {p.name}; skipped", file=sys.stderr)
                 continue
+            check_kind = verify_targets[fid]
             evidence = str(v.get("evidence") or "").strip()
             note = str(v.get("note") or "").strip()
-            if verdict == "fixed" and not evidence:
-                print(f"warning: {f['id']} verdict 'fixed' lacks evidence; downgraded to 'still_open'", file=sys.stderr)
-                verdict = "still_open"
-            elif verdict == "withdrawn" and not evidence:
-                print(f"warning: {f['id']} verdict 'withdrawn' lacks evidence; downgraded to 'disputed'", file=sys.stderr)
-                verdict = "disputed"
+            verdict = raw_verdict
 
-            if verdict == "fixed":
-                f["status"] = "fixed"
-            elif verdict in ("partially_fixed", "still_open", "regressed"):
-                f["status"] = "confirmed"
-            elif verdict == "withdrawn":
-                f["status"] = "rejected"
-                f["resolution"] = f"withdrawn after author rebuttal: {note}" if note else "withdrawn after author rebuttal"
-            elif verdict == "disputed":
+            allowed = ALLOWED_BY_CHECK_KIND.get(check_kind)
+            if allowed is not None and verdict not in allowed:
+                print(
+                    f"warning: {fid} verdict '{raw_verdict}' invalid for {check_kind} packet; marked 'disputed' for adjudication",
+                    file=sys.stderr,
+                )
+                verdict = "disputed"
                 f["status"] = "disputed"
-                if note:
-                    f["resolution"] = note
-            elif verdict == "still_rejected":
-                f["status"] = "rejected"
+                f["resolution"] = f"invalid verifier verdict '{raw_verdict}' for {check_kind}; needs adjudication"
+            else:
+                if verdict in ("fixed", "still_fixed") and not evidence:
+                    print(f"warning: {fid} verdict '{verdict}' lacks evidence; downgraded to 'still_open'", file=sys.stderr)
+                    verdict = "still_open"
+                elif verdict == "withdrawn":
+                    ar = f.get("author_response")
+                    has_rebuttal = isinstance(ar, dict) and ar.get("rev") == a.rev and ar.get("action") in ("disagree", "wontfix")
+                    if not evidence:
+                        print(f"warning: {fid} verdict 'withdrawn' lacks evidence; downgraded to 'disputed'", file=sys.stderr)
+                        verdict = "disputed"
+                    elif not has_rebuttal:
+                        print(f"warning: {fid} verdict 'withdrawn' lacks current-rev author rebuttal; downgraded to 'disputed'", file=sys.stderr)
+                        verdict = "disputed"
+
+                if verdict in ("fixed", "still_fixed"):
+                    f["status"] = "fixed"
+                elif verdict in ("partially_fixed", "still_open", "regressed"):
+                    f["status"] = "confirmed"
+                    if verdict == "regressed" and not evidence_text(f.get("evidence")) and evidence:
+                        f["evidence"] = evidence
+                elif verdict == "withdrawn":
+                    f["status"] = "rejected"
+                    f["resolution"] = f"withdrawn after author rebuttal: {note}" if note else "withdrawn after author rebuttal"
+                elif verdict == "disputed":
+                    f["status"] = "disputed"
+                    if note:
+                        f["resolution"] = note
+                elif verdict == "still_rejected":
+                    f["status"] = "rejected"
 
             f["verification"] = {
                 "rev": a.rev,
@@ -861,6 +924,7 @@ def cmd_verify_ingest(a) -> None:
                 "note": note,
             }
             counts[verdict] = counts.get(verdict, 0) + 1
+    sync_guide_proposals(led)
     save(wd, led)
     print(f"rev {a.rev}: verified -> " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none"))
 
@@ -879,7 +943,21 @@ def _compute_verdict_and_turn(led: dict, cycle: int, max_cycles: int) -> tuple[s
     return "fix first", "author"
 
 
-def cmd_export_state(a) -> None:
+MAX_STATE_BYTES = 28000
+HARD_STATE_LIMIT = 55000
+
+
+def _trunc(text: str, n: int) -> str:
+    if len(text) <= n:
+        return text
+    return text[:max(0, n - 3)] + "..."
+
+
+def _compact_bytes(state: dict) -> int:
+    return len(json.dumps(state, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+
+
+def cmd_export_state(a: argparse.Namespace) -> None:
     wd = Path(a.workdir)
     led = load(wd)
     rev = led.get("revision", 1)
@@ -887,6 +965,30 @@ def cmd_export_state(a) -> None:
     verdict, turn = _compute_verdict_and_turn(led, cycle, a.max_cycles)
     revisions = led.get("revisions") or []
     prev_head = revisions[-1].get("prev_head", "") if revisions else ""
+    floor = SEV[led["min_severity"]]
+
+    wd_prefixes = sorted({str(wd.resolve()), str(wd)}, key=len, reverse=True)
+
+    def san(val: object) -> str:
+        s = str(val or "")
+        for pref in wd_prefixes:
+            if pref:
+                s = s.replace(pref, "WORKDIR")
+        return s
+
+    def clean_ref_files(f: dict, *, minor_active: bool = False) -> list[str]:
+        def _keep(rf: str) -> str:
+            if not rf or rf.startswith(("/", "~")) or any(rf == p or rf.startswith(p + "/") for p in wd_prefixes):
+                return ""
+            c = san(rf)
+            if not c or c == "WORKDIR" or c.startswith("WORKDIR/"):
+                return ""
+            return c
+
+        if minor_active:
+            fp = _keep(norm_rel_path(str(f.get("file") or "")))
+            return [fp] if fp else []
+        return sorted({c for rf in extract_cited_files(f) if (c := _keep(rf))})
 
     findings_out = []
     rejected_files = {}
@@ -895,31 +997,82 @@ def cmd_export_state(a) -> None:
             continue
         if f["status"] == "rejected":
             rejected_files[f["id"]] = {
-                "title": f["title"],
+                "title": san(f["title"]),
                 "file": f["file"],
                 "line": f.get("line"),
                 "severity": f["severity"],
                 "angles": f["angles"],
-                "reason": stale_rejection_reason(f),
-                "ref_files": sorted(extract_cited_files(f)),
+                "scenario": san(f.get("scenario", "")),
+                "evidence": san(evidence_text(f.get("evidence"))),
+                "suggested_fix": san(f.get("suggested_fix", "")),
+                "reason": san(stale_rejection_reason(f)),
+                "ref_files": clean_ref_files(f),
             }
             continue
+        if f["status"] == "fixed":
+            ver = f.get("verification")
+            compact_ver = None
+            if isinstance(ver, dict):
+                compact_ver = {
+                    "rev": ver.get("rev"),
+                    "head": ver.get("head", ""),
+                    "verdict": ver.get("verdict", ""),
+                    "evidence": san(ver.get("evidence", "")),
+                    "note": san(ver.get("note", "")),
+                }
+            findings_out.append({
+                "id": f["id"],
+                "status": "fixed",
+                "severity": f["severity"],
+                "file": f["file"],
+                "line": f.get("line"),
+                "title": san(f["title"]),
+                "angles": f["angles"],
+                "round_found": f.get("round_found", 1),
+                "rev_found": f.get("rev_found", 1),
+                "ref_files": clean_ref_files(f),
+                "verification": compact_ver,
+            })
+            continue
+
+        is_minor = SEV[f["severity"]] < floor
+        ver = f.get("verification")
+        san_ver = None
+        if isinstance(ver, dict):
+            san_ver = {
+                "rev": ver.get("rev"),
+                "head": ver.get("head", ""),
+                "verdict": ver.get("verdict", ""),
+                "evidence": "" if is_minor else san(ver.get("evidence", "")),
+                "note": san(ver.get("note", "")),
+            }
+        ar = f.get("author_response")
+        san_ar = None
+        if isinstance(ar, dict):
+            san_ar = {
+                "rev": ar.get("rev"),
+                "action": ar.get("action", ""),
+                "commit": ar.get("commit", ""),
+                "evidence": "" if is_minor else san(ar.get("evidence", "")),
+                "note": san(ar.get("note", "")),
+            }
         findings_out.append({
             "id": f["id"],
             "status": f["status"],
             "severity": f["severity"],
             "file": f["file"],
             "line": f.get("line"),
-            "title": f["title"],
-            "scenario": f.get("scenario", ""),
-            "evidence": f.get("evidence", ""),
-            "suggested_fix": f.get("suggested_fix", ""),
+            "title": san(f["title"]),
+            "scenario": "" if is_minor else san(f.get("scenario", "")),
+            "evidence": "" if is_minor else san(evidence_text(f.get("evidence"))),
+            "suggested_fix": san(f.get("suggested_fix", "")),
             "angles": f["angles"],
             "round_found": f.get("round_found", 1),
             "rev_found": f.get("rev_found", 1),
-            "resolution": f.get("resolution", ""),
-            "verification": f.get("verification"),
-            "author_response": f.get("author_response"),
+            "resolution": san(f.get("resolution", "")),
+            "ref_files": clean_ref_files(f, minor_active=is_minor),
+            "verification": san_ver,
+            "author_response": san_ar,
         })
 
     state = {
@@ -929,7 +1082,7 @@ def cmd_export_state(a) -> None:
         "base_sha": led["base"],
         "head_sha": led.get("head", ""),
         "prev_head_sha": prev_head,
-        "target": led["target"],
+        "target": san(led["target"]),
         "min_severity": led["min_severity"],
         "panel": led["panel"],
         "verdict": verdict,
@@ -940,6 +1093,38 @@ def cmd_export_state(a) -> None:
         "findings": findings_out,
         "rejected_files": rejected_files,
     }
+
+    if _compact_bytes(state) > MAX_STATE_BYTES:
+        for item in state["findings"]:
+            if item["status"] == "fixed" and isinstance(item.get("verification"), dict):
+                item["verification"]["note"] = _trunc(item["verification"].get("note", ""), 200)
+                item["verification"]["evidence"] = _trunc(item["verification"].get("evidence", ""), 200)
+        for info in state["rejected_files"].values():
+            for key in ("reason", "scenario", "evidence", "suggested_fix"):
+                info[key] = _trunc(info.get(key, ""), 200)
+
+    if _compact_bytes(state) > MAX_STATE_BYTES:
+        for item in state["findings"]:
+            if item["status"] == "fixed":
+                item["verification"] = None
+        for info in state["rejected_files"].values():
+            info["scenario"] = ""
+            info["evidence"] = ""
+            info["suggested_fix"] = ""
+            info["reason"] = _trunc(info.get("reason", ""), 160)
+
+    if _compact_bytes(state) > MAX_STATE_BYTES:
+        state["state_compacted"] = True
+        print("warning: exported state exceeded 28KB; trimmed active finding details", file=sys.stderr)
+        for item in state["findings"]:
+            if item["status"] != "fixed":
+                for key in ("scenario", "evidence", "suggested_fix", "resolution"):
+                    item[key] = _trunc(item.get(key, ""), 240)
+
+    sz = _compact_bytes(state)
+    if sz > HARD_STATE_LIMIT:
+        sys.exit(f"export-state failed: serialized state ({sz} bytes) exceeds GitHub envelope limit ({HARD_STATE_LIMIT} bytes)")
+
     text = json.dumps(state, indent=2) + "\n"
     if a.out:
         Path(a.out).write_text(text, encoding="utf-8")
@@ -948,28 +1133,49 @@ def cmd_export_state(a) -> None:
         print(text, end="")
 
 
-def _unwrap_state(raw: dict) -> dict:
+ALLOWED_IMPORT_STATUSES = {"confirmed", "fixed", "disputed", "rejected"}
+
+
+def _unwrap_state(raw: object, src: str = "state-json") -> dict:
+    if not isinstance(raw, dict):
+        sys.exit(f"{src}: expected a JSON object, got {type(raw).__name__}")
     if raw.get("kind") == "review" and "findings" in raw:
         return raw
-    if isinstance(raw.get("payload"), dict) and raw["payload"].get("kind") == "review":
-        return raw["payload"]
+    payload = raw.get("payload")
+    if isinstance(payload, dict) and payload.get("kind") == "review":
+        return payload
     latest = raw.get("latest_review")
-    if isinstance(latest, dict) and isinstance(latest.get("payload"), dict) and latest["payload"].get("kind") == "review":
-        return latest["payload"]
-    sys.exit("state-json does not contain a valid local-review state payload")
+    if isinstance(latest, dict):
+        lpayload = latest.get("payload")
+        if isinstance(lpayload, dict) and lpayload.get("kind") == "review":
+            return lpayload
+    sys.exit(f"{src}: does not contain a valid local-review state payload")
 
 
-def cmd_import_state(a) -> None:
+def cmd_import_state(a: argparse.Namespace) -> None:
     wd = Path(a.workdir)
-    wd.mkdir(parents=True, exist_ok=True)
     raw = json.loads(Path(a.state_json).read_text(encoding="utf-8"))
-    state = _unwrap_state(raw)
+    state = _unwrap_state(raw, src=str(a.state_json))
+    if state.get("schema") != 1:
+        sys.exit(f"{a.state_json}: unsupported or missing schema {state.get('schema')!r} (expected 1)")
+
+    raw_findings = state.get("findings")
+    if not isinstance(raw_findings, list):
+        sys.exit(f"{a.state_json}: 'findings' must be a JSON list")
 
     findings: list[dict] = []
-    for item in state.get("findings", []):
+    for i, item in enumerate(raw_findings):
+        if not isinstance(item, dict):
+            sys.exit(f"{a.state_json}: finding #{i} must be an object")
+        for req in ("id", "status", "file", "title"):
+            if not item.get(req) or not isinstance(item.get(req), str):
+                sys.exit(f"{a.state_json}: finding #{i} missing valid string '{req}'")
+        st = item["status"]
+        if st not in ALLOWED_IMPORT_STATUSES:
+            sys.exit(f"{a.state_json}: finding {item['id']} has unsupported status {st!r}")
         findings.append({
             "id": item["id"],
-            "status": item["status"],
+            "status": st,
             "severity": sev(item.get("severity")),
             "file": item["file"],
             "line": item.get("line"),
@@ -984,11 +1190,17 @@ def cmd_import_state(a) -> None:
             "owner": None,
             "resolution": item.get("resolution", ""),
             "judges": [],
+            "ref_files": list(item.get("ref_files") or []),
             "verification": item.get("verification"),
             "author_response": item.get("author_response"),
         })
 
-    for fid, info in (state.get("rejected_files") or {}).items():
+    rej_map = state.get("rejected_files") or {}
+    if not isinstance(rej_map, dict):
+        sys.exit(f"{a.state_json}: 'rejected_files' must be a JSON object")
+    for fid, info in rej_map.items():
+        if not isinstance(info, dict) or not info.get("file"):
+            sys.exit(f"{a.state_json}: rejected_files[{fid!r}] must be an object with 'file'")
         findings.append({
             "id": fid,
             "status": "rejected",
@@ -996,9 +1208,9 @@ def cmd_import_state(a) -> None:
             "file": info["file"],
             "line": info.get("line"),
             "title": info.get("title", ""),
-            "scenario": "",
-            "evidence": "",
-            "suggested_fix": "",
+            "scenario": info.get("scenario", ""),
+            "evidence": info.get("evidence", ""),
+            "suggested_fix": info.get("suggested_fix", ""),
             "angles": list(info.get("angles") or []),
             "round_found": 1,
             "rev_found": 1,
@@ -1025,6 +1237,7 @@ def cmd_import_state(a) -> None:
     head = state.get("head_sha", "")
     prev_head = state.get("prev_head_sha", "")
 
+    wd.mkdir(parents=True, exist_ok=True)
     led = {
         "base": base,
         "head": head,
@@ -1034,7 +1247,9 @@ def cmd_import_state(a) -> None:
         "revision": rev,
         "revisions": [{"rev": rev, "base": base, "head": head, "prev_head": prev_head, "delta_files": []}],
         "next_id": next_id,
+        "next_guide_id": 1,
         "findings": findings,
+        "guide_proposals": [],
         "rounds": [{"n": max_rnd, "panel": list(panel), "finders": []}],
     }
     save(wd, led)

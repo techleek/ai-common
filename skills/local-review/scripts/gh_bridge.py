@@ -5,15 +5,15 @@ Coordinates cross-machine author <-> reviewer loops using hidden structured enve
 in GitHub PR issue comments and conditional GET polling (`If-None-Match` / HTTP 304).
 
 Commands:
-    resolve-pr   [--pr NUM_OR_URL] [--repo OWNER/REPO]
-    fetch-state  [--pr NUM_OR_URL] [--repo OWNER/REPO] [--allow-users ...] [--strict-users] [--out PATH]
-    post-review  [--pr NUM_OR_URL] [--repo OWNER/REPO] --report PATH --state-json PATH
-    post-author  [--pr NUM_OR_URL] [--repo OWNER/REPO] --responses-json PATH --in-reply-to-rev R
-                 --in-reply-to-comment ID --head SHA [--prev-head SHA] [--summary TEXT]
-    wait         [--pr NUM_OR_URL] [--repo OWNER/REPO] --for review|author|push|any
+    resolve-pr   [--pr NUM_OR_URL] [--repo OWNER/REPO] [--hostname HOST]
+    fetch-state  [--pr NUM_OR_URL] [--repo OWNER/REPO] [--hostname HOST] [--allow-users ...] [--strict-users] [--out PATH]
+    post-review  [--pr NUM_OR_URL] [--repo OWNER/REPO] [--hostname HOST] --report PATH --state-json PATH
+    post-author  [--pr NUM_OR_URL] [--repo OWNER/REPO] [--hostname HOST] --responses-json PATH
+                 --in-reply-to-rev R --in-reply-to-comment ID --head SHA [--prev-head SHA] [--summary TEXT]
+    wait         [--pr NUM_OR_URL] [--repo OWNER/REPO] [--hostname HOST] --for review|author|push|any
                  [--after-comment ID] [--after-sha SHA] [--interval 15] [--timeout 540]
                  [--settle 20] [--allow-users ...] [--strict-users] [--state-file PATH] [--out PATH]
-    sync-head    [--pr NUM_OR_URL] [--repo OWNER/REPO] [--remote origin] [--repo-dir .] [--allow-checkout]
+    sync-head    [--pr NUM_OR_URL] [--repo OWNER/REPO] [--hostname HOST] [--remote origin] [--repo-dir .] [--allow-checkout]
 """
 
 from __future__ import annotations
@@ -25,12 +25,13 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
-ENVELOPE_RE = re.compile(r"<!--\s*local-review:(review|author):v1\s*(.*?)\s*-->", re.DOTALL)
-PR_URL_RE = re.compile(r"https?://[^/]+/([^/]+/[^/]+)/pull/(\d+)(?:[/?#].*)?$")
+PR_URL_RE = re.compile(r"https?://([A-Za-z0-9.-]+)/([^/]+/[^/]+)/pull/(\d+)(?:[/?#].*)?$")
 PR_REF_RE = re.compile(r"^([^/#\s]+/[^/#\s]+)#(\d+)$")
+HOSTNAME_RE = re.compile(r"^[A-Za-z0-9.-]+$")
 NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 HTTP_STATUS_RE = re.compile(r"^HTTP/\S+\s+(\d{3})")
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
@@ -59,25 +60,62 @@ def encode_envelope(kind: str, payload: dict[str, Any]) -> str:
 
 
 def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
-    matches = list(ENVELOPE_RE.finditer(body or ""))
-    if not matches:
-        return None
-    m = matches[-1]
-    kind = m.group(1)
-    raw_json = m.group(2).strip()
-    try:
-        obj = json.loads(raw_json)
-    except json.JSONDecodeError as e:
-        print(f"warning: malformed local-review:{kind}:v1 envelope ({e}); ignored", file=sys.stderr)
-        return None
-    if not isinstance(obj, dict):
-        print(f"warning: non-object local-review:{kind}:v1 envelope; ignored", file=sys.stderr)
-        return None
-    return kind, obj
+    text = body or ""
+    pos = 0
+    n = len(text)
+    last: tuple[str, dict[str, Any]] | None = None
+    while pos < n:
+        start = text.find("<!--", pos)
+        if start == -1:
+            break
+        end = text.find("-->", start + 4)
+        if end == -1:
+            break
+        inner = text[start + 4:end].lstrip()
+        pos = end + 3
+        kind: str | None = None
+        rest = ""
+        for k in ("review", "author"):
+            prefix = f"local-review:{k}:v1"
+            if inner.startswith(prefix):
+                after = inner[len(prefix):]
+                if not after or after[0].isspace():
+                    kind = k
+                    rest = after.strip()
+                break
+        if kind is None:
+            continue
+        try:
+            obj = json.loads(rest)
+        except json.JSONDecodeError as e:
+            print(f"warning: malformed local-review:{kind}:v1 envelope ({e}); ignored", file=sys.stderr)
+            continue
+        if not isinstance(obj, dict):
+            print(f"warning: non-object local-review:{kind}:v1 envelope; ignored", file=sys.stderr)
+            continue
+        last = (kind, obj)
+    return last
+
+
+def _strip_html_comments(body: str) -> str:
+    out: list[str] = []
+    pos = 0
+    n = len(body)
+    while pos < n:
+        start = body.find("<!--", pos)
+        if start == -1:
+            out.append(body[pos:])
+            break
+        out.append(body[pos:start])
+        end = body.find("-->", start + 4)
+        if end == -1:
+            break
+        pos = end + 3
+    return "".join(out)
 
 
 def is_trigger_comment(body: str) -> bool:
-    stripped_comments = re.sub(r"<!--.*?-->", "", body or "", flags=re.DOTALL)
+    stripped_comments = _strip_html_comments(body or "")
     in_fence = False
     fence_char = ""
     for raw_line in stripped_comments.splitlines():
@@ -91,7 +129,8 @@ def is_trigger_comment(body: str) -> bool:
                 in_fence = False
                 fence_char = ""
             continue
-        if re.fullmatch(r"/local-review(?:\s+.*)?", s, flags=re.IGNORECASE):
+        low = s.lower()
+        if low == "/local-review" or low.startswith(("/local-review ", "/local-review\t")):
             return True
     return False
 
@@ -174,9 +213,13 @@ def _parse_http_response(raw_stdout: str) -> tuple[int, dict[str, str], str]:
         return status, headers, body
 
 
-def _run_gh_api(args: list[str], stdin_data: str | None = None) -> subprocess.CompletedProcess[str]:
+def _run_gh_api(args: list[str], stdin_data: str | None = None, *, hostname: str = "") -> subprocess.CompletedProcess[str]:
+    cmd = ["gh", "api"]
+    if hostname and hostname.lower() != "github.com":
+        cmd.extend(["--hostname", hostname])
+    cmd.extend(args)
     return subprocess.run(
-        ["gh", "api", *args],
+        cmd,
         input=stdin_data,
         capture_output=True,
         text=True,
@@ -184,14 +227,20 @@ def _run_gh_api(args: list[str], stdin_data: str | None = None) -> subprocess.Co
     )
 
 
-def gh_api_get(endpoint: str, etag: str | None = None, *, retries: int = 3) -> tuple[int, dict[str, str], Any]:
+def gh_api_get(
+    endpoint: str,
+    etag: str | None = None,
+    *,
+    retries: int = 3,
+    hostname: str = "",
+) -> tuple[int, dict[str, str], Any]:
     args = ["-i", endpoint]
     if etag:
         args.extend(["-H", f"If-None-Match: {etag}"])
 
     last_err: GhError | None = None
     for attempt in range(retries):
-        proc = _run_gh_api(args)
+        proc = _run_gh_api(args, hostname=hostname)
         status, headers, body = _parse_http_response(proc.stdout)
         if status == 304 or (not status and "HTTP 304" in proc.stderr):
             return 304, headers, None
@@ -204,7 +253,6 @@ def gh_api_get(endpoint: str, etag: str | None = None, *, retries: int = 3) -> t
                 raise GhError(f"invalid JSON from gh api ({endpoint}): {e}", status=status, transient=False) from e
 
         if not status and proc.returncode == 0 and proc.stdout.strip():
-            # Fallback if headers weren't included for any reason
             try:
                 return 200, headers, json.loads(proc.stdout)
             except json.JSONDecodeError:
@@ -221,31 +269,51 @@ def gh_api_get(endpoint: str, etag: str | None = None, *, retries: int = 3) -> t
     raise last_err
 
 
-def gh_api_post(endpoint: str, payload: dict[str, Any], *, retries: int = 2) -> dict[str, Any]:
+def gh_api_post(endpoint: str, payload: dict[str, Any], *, hostname: str = "") -> dict[str, Any]:
     raw_in = json.dumps(payload)
-    last_err: GhError | None = None
-    for attempt in range(retries):
-        proc = _run_gh_api([endpoint, "-X", "POST", "--input", "-"], stdin_data=raw_in)
-        if proc.returncode == 0:
-            try:
-                out = json.loads(proc.stdout)
-                if isinstance(out, dict):
-                    return out
-            except json.JSONDecodeError as e:
-                raise GhError(f"invalid JSON from POST {endpoint}: {e}") from e
-            raise GhError(f"unexpected response type from POST {endpoint}")
-        msg = proc.stderr.strip() or proc.stdout.strip() or f"gh api POST failed (rc={proc.returncode})"
-        transient = _is_transient_error(None, msg)
-        last_err = GhError(msg, transient=transient)
-        if transient and attempt + 1 < retries:
-            time.sleep(2 ** attempt)
-            continue
-        raise last_err
-    assert last_err is not None
-    raise last_err
+    proc = _run_gh_api([endpoint, "-X", "POST", "--input", "-"], stdin_data=raw_in, hostname=hostname)
+    if proc.returncode == 0:
+        try:
+            out = json.loads(proc.stdout)
+            if isinstance(out, dict):
+                return out
+        except json.JSONDecodeError as e:
+            raise GhError(f"invalid JSON from POST {endpoint}: {e}") from e
+        raise GhError(f"unexpected response type from POST {endpoint}")
+    msg = proc.stderr.strip() or proc.stdout.strip() or f"gh api POST failed (rc={proc.returncode})"
+    transient = _is_transient_error(None, msg)
+    raise GhError(msg, transient=transient)
 
 
-def _next_link(headers: dict[str, str]) -> str | None:
+def post_comment_idempotent(
+    repo: str,
+    number: int,
+    body: str,
+    op_id: str,
+    *,
+    hostname: str = "",
+) -> dict[str, Any]:
+    endpoint = f"repos/{repo}/issues/{number}/comments"
+    try:
+        return gh_api_post(endpoint, {"body": body}, hostname=hostname)
+    except GhError as first_err:
+        if not first_err.transient:
+            raise
+        try:
+            _, _, _, comments = fetch_comments(repo, number, hostname=hostname)
+        except GhError as rec_err:
+            raise GhError(
+                f"ambiguous POST failure ({first_err.message}); reconciliation failed ({rec_err.message}) — check PR before retrying",
+                transient=False,
+            ) from rec_err
+        for c in reversed(comments):
+            env = parse_envelope(str(c.get("body") or ""))
+            if env and env[1].get("op_id") == op_id:
+                return c
+        return gh_api_post(endpoint, {"body": body}, hostname=hostname)
+
+
+def _next_link(headers: dict[str, str], *, expected_host: str = "") -> str | None:
     link = headers.get("link", "")
     if not link:
         return None
@@ -253,9 +321,18 @@ def _next_link(headers: dict[str, str]) -> str | None:
     if not m:
         return None
     url = m.group(1)
-    # Convert full https://api.github.com/... to relative endpoint for gh api
-    m_rel = re.match(r"^https?://[^/]+/(.+)$", url)
-    return m_rel.group(1) if m_rel else url
+    m_rel = re.match(r"^https?://([^/]+)/(.+)$", url)
+    if not m_rel:
+        return url
+    link_host = m_rel.group(1).lower()
+    rel_path = m_rel.group(2)
+    exp = (expected_host or "github.com").lower()
+    allowed_hosts = {"api.github.com", "github.com"} if exp == "github.com" else {exp, f"api.{exp}"}
+    if link_host not in allowed_hosts:
+        raise GhError(f"pagination link host '{link_host}' does not match expected host '{exp}'")
+    if exp != "github.com" and rel_path.startswith("api/v3/"):
+        rel_path = rel_path[len("api/v3/"):]
+    return rel_path
 
 
 def fetch_comments(
@@ -264,6 +341,7 @@ def fetch_comments(
     *,
     etag_url: str | None = None,
     etag: str | None = None,
+    hostname: str = "",
 ) -> tuple[bool, str | None, str | None, list[dict[str, Any]]]:
     """Fetch PR issue comments using ETag caching safely across single and multi-page PRs.
 
@@ -272,15 +350,11 @@ def fetch_comments(
     """
     base_url = f"repos/{repo}/issues/{number}/comments?per_page=100"
 
-    # Fast-path conditional check:
-    # - Single-page PR: etag_url == base_url -> 304 guarantees zero changes.
-    # - Multi-page PR: etag_url points to last known page -> 304 means no new tail comments;
-    #   if modified (200), fall through and fetch all pages from page 1 to stay consistent.
     if etag_url and etag:
-        status, headers, data = gh_api_get(etag_url, etag=etag)
+        status, headers, data = gh_api_get(etag_url, etag=etag, hostname=hostname)
         if status == 304:
             return False, etag_url, etag, []
-        if etag_url == base_url and isinstance(data, list) and not _next_link(headers):
+        if etag_url == base_url and isinstance(data, list) and not _next_link(headers, expected_host=hostname):
             return True, base_url, headers.get("etag"), data
 
     all_comments: list[dict[str, Any]] = []
@@ -288,18 +362,18 @@ def fetch_comments(
     last_url = base_url
     last_etag: str | None = None
     while cur_url:
-        _, headers, data = gh_api_get(cur_url)
+        _, headers, data = gh_api_get(cur_url, hostname=hostname)
         if isinstance(data, list):
             all_comments.extend(c for c in data if isinstance(c, dict))
         last_url = cur_url
         last_etag = headers.get("etag")
-        cur_url = _next_link(headers)
+        cur_url = _next_link(headers, expected_host=hostname)
     return True, last_url, last_etag, all_comments
 
 
-def get_viewer() -> str:
+def get_viewer(*, hostname: str = "") -> str:
     try:
-        _, _, data = gh_api_get("user", retries=1)
+        _, _, data = gh_api_get("user", retries=1, hostname=hostname)
         if isinstance(data, dict):
             return str(data.get("login") or "")
     except GhError:
@@ -310,10 +384,26 @@ def get_viewer() -> str:
 # --------------------------------------------------------------------------- #
 # PR & repo resolution + trust filtering
 # --------------------------------------------------------------------------- #
-def _repo_from_git(cwd: str | None = None) -> str:
+def validate_hostname(host: str | None) -> str:
+    if not host:
+        return ""
+    h = host.strip().rstrip("/").lower()
+    if not h or not HOSTNAME_RE.fullmatch(h):
+        raise GhError(f"invalid GitHub hostname: {host}")
+    return h
+
+
+def _gh_env(hostname: str) -> dict[str, str] | None:
+    if hostname and hostname.lower() != "github.com":
+        return {**os.environ, "GH_HOST": hostname}
+    return None
+
+
+def _repo_from_git(cwd: str | None = None, *, hostname: str = "") -> str:
     proc = subprocess.run(
         ["gh", "repo", "view", "--json", "nameWithOwner"],
         cwd=cwd,
+        env=_gh_env(hostname),
         capture_output=True,
         text=True,
         check=False,
@@ -328,39 +418,58 @@ def _repo_from_git(cwd: str | None = None) -> str:
     raise GhError("could not determine GitHub repository; pass --repo OWNER/REPO or a PR URL")
 
 
-def resolve_pr_target(pr_arg: str | None, repo_arg: str | None, *, cwd: str | None = None) -> tuple[str, int]:
+def resolve_pr_target(
+    pr_arg: str | None,
+    repo_arg: str | None,
+    *,
+    hostname: str | None = None,
+    cwd: str | None = None,
+) -> tuple[str, str, int]:
+    cli_host = validate_hostname(hostname)
+    default_host = cli_host or validate_hostname(os.environ.get("GH_HOST")) or "github.com"
+
     if pr_arg:
         s = pr_arg.strip()
         if m := PR_URL_RE.match(s):
-            return m.group(1), int(m.group(2))
+            url_host = validate_hostname(m.group(1))
+            if cli_host and url_host != cli_host:
+                raise GhError(f"PR URL host '{url_host}' conflicts with --hostname '{cli_host}'")
+            return url_host, m.group(2), int(m.group(3))
         if m := PR_REF_RE.match(s):
-            return m.group(1), int(m.group(2))
+            return default_host, m.group(1), int(m.group(2))
         s_num = s[1:] if s.startswith("#") else s
         if s_num.isdigit():
-            repo = repo_arg or _repo_from_git(cwd=cwd)
-            return repo, int(s_num)
+            repo = repo_arg or _repo_from_git(cwd=cwd, hostname=default_host)
+            return default_host, repo, int(s_num)
         raise GhError(f"unrecognized --pr format: {pr_arg}")
 
     args = ["gh", "pr", "view", "--json", "number,url"]
     if repo_arg:
-        args.extend(["-R", repo_arg])
-    proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=False)
+        target_repo = f"{default_host}/{repo_arg}" if default_host != "github.com" and "/" in repo_arg and repo_arg.count("/") == 1 else repo_arg
+        args.extend(["-R", target_repo])
+    proc = subprocess.run(args, cwd=cwd, env=_gh_env(cli_host), capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise GhError(proc.stderr.strip() or "no open PR found for current branch; pass --pr")
     data = json.loads(proc.stdout)
     url = str(data.get("url") or "")
     if m := PR_URL_RE.match(url):
-        return m.group(1), int(m.group(2))
-    repo = repo_arg or _repo_from_git(cwd=cwd)
-    return repo, int(data["number"])
+        url_host = validate_hostname(m.group(1))
+        if cli_host and url_host != cli_host:
+            raise GhError(f"PR URL host '{url_host}' conflicts with --hostname '{cli_host}'")
+        return url_host, m.group(2), int(m.group(3))
+    repo = repo_arg or _repo_from_git(cwd=cwd, hostname=default_host)
+    return default_host, repo, int(data["number"])
 
 
-def pr_summary(repo: str, pr: dict[str, Any], viewer: str = "") -> dict[str, Any]:
+def pr_summary(repo: str, pr: dict[str, Any], viewer: str = "", *, host: str = "github.com") -> dict[str, Any]:
     if pr.get("merged") or pr.get("merged_at"):
         state = "MERGED"
     else:
         state = str(pr.get("state") or "").upper()
+    head = pr.get("head") or {}
+    head_repo_obj = head.get("repo") or {}
     return {
+        "host": host or "github.com",
         "repo": repo,
         "number": int(pr["number"]),
         "url": pr.get("html_url", ""),
@@ -368,8 +477,11 @@ def pr_summary(repo: str, pr: dict[str, Any], viewer: str = "") -> dict[str, Any
         "author": str((pr.get("user") or {}).get("login") or ""),
         "base_ref": str((pr.get("base") or {}).get("ref") or ""),
         "base_sha": str((pr.get("base") or {}).get("sha") or ""),
-        "head_ref": str((pr.get("head") or {}).get("ref") or ""),
-        "head_sha": str((pr.get("head") or {}).get("sha") or ""),
+        "head_ref": str(head.get("ref") or ""),
+        "head_sha": str(head.get("sha") or ""),
+        "head_repo": str(head_repo_obj.get("full_name") or ""),
+        "head_clone_url": str(head_repo_obj.get("clone_url") or ""),
+        "head_ssh_url": str(head_repo_obj.get("ssh_url") or ""),
         "viewer": viewer,
     }
 
@@ -377,6 +489,7 @@ def pr_summary(repo: str, pr: dict[str, Any], viewer: str = "") -> dict[str, Any
 def is_trusted_comment(
     comment: dict[str, Any],
     *,
+    role: str = "author",
     pr_author: str,
     viewer: str,
     allow_users: set[str],
@@ -390,7 +503,7 @@ def is_trusted_comment(
         return login in allow
     if login in allow:
         return True
-    if pr_author and login == pr_author.lower():
+    if role in ("author", "trigger") and pr_author and login == pr_author.lower():
         return True
     if viewer and login == viewer.lower():
         return True
@@ -398,22 +511,40 @@ def is_trusted_comment(
     return assoc in TRUSTED_ASSOCIATIONS
 
 
+def author_matches_review(author_entry: dict[str, Any], review_entry: dict[str, Any]) -> bool:
+    if int(author_entry.get("comment_id") or 0) <= int(review_entry.get("comment_id") or 0):
+        return False
+    ap = author_entry.get("payload") or {}
+    rp = review_entry.get("payload") or {}
+    try:
+        in_reply_rev = int(ap.get("in_reply_to_rev"))
+        in_reply_cid = int(ap.get("in_reply_to_comment_id"))
+        rev = int(rp.get("rev"))
+    except (TypeError, ValueError):
+        return False
+    return in_reply_rev == rev and in_reply_cid == int(review_entry["comment_id"])
+
+
 def compute_turn(
     pr_state: str,
     latest_review: dict[str, Any] | None,
     latest_author: dict[str, Any] | None,
     latest_trigger: dict[str, Any] | None,
+    pr_head_sha: str = "",
 ) -> str:
     if pr_state != "OPEN":
         return "done"
     if latest_review is None:
         return "initial"
     rev_cid = int(latest_review["comment_id"])
-    author_newer = latest_author is not None and int(latest_author["comment_id"]) > rev_cid
+    author_newer = latest_author is not None and author_matches_review(latest_author, latest_review)
     trig_newer = latest_trigger is not None and int(latest_trigger["comment_id"]) > rev_cid
     if author_newer or trig_newer:
         return "reviewer"
     payload = latest_review.get("payload") or {}
+    reviewed_sha = str(payload.get("head_sha") or "")
+    if reviewed_sha and pr_head_sha and reviewed_sha != pr_head_sha:
+        return "reviewer"
     rev_turn = str(payload.get("turn") or "").lower()
     if rev_turn in ("author", "done", "human", "reviewer"):
         return rev_turn
@@ -437,18 +568,25 @@ def analyze_comments(
     latest_author: dict[str, Any] | None = None
     latest_trigger: dict[str, Any] | None = None
     untrusted_skipped = 0
+    stale_author_skipped = False
 
     for c in sorted(comments, key=lambda x: int(x.get("id") or 0)):
         body = str(c.get("body") or "")
-        env = parse_envelope(body)
-        trig = is_trigger_comment(body)
-        if not env and not trig:
+        # Cheap literal check BEFORE trusting/parsing so malformed untrusted comments never parse
+        if "local-review:" not in body and "/local-review" not in body.lower():
             continue
         cid = int(c.get("id") or 0)
         login = str((c.get("user") or {}).get("login") or "unknown")
-        if not is_trusted_comment(c, pr_author=pr_author, viewer=viewer, allow_users=allow_users, strict_users=strict_users):
+        if not is_trusted_comment(
+            c, role="author", pr_author=pr_author, viewer=viewer, allow_users=allow_users, strict_users=strict_users
+        ):
             untrusted_skipped += 1
             print(f"warning: ignoring untrusted local-review comment {cid} from {login}", file=sys.stderr)
+            continue
+
+        env = parse_envelope(body)
+        trig = is_trigger_comment(body)
+        if not env and not trig:
             continue
         meta = {
             "comment_id": cid,
@@ -458,11 +596,22 @@ def analyze_comments(
         }
         if env:
             kind, payload = env
-            entry = {**meta, "payload": payload}
             if kind == "review":
-                latest_review = entry
+                if not is_trusted_comment(
+                    c, role="review", pr_author=pr_author, viewer=viewer, allow_users=allow_users, strict_users=strict_users
+                ):
+                    untrusted_skipped += 1
+                    print(f"warning: ignoring unauthorized review verdict comment {cid} from {login}", file=sys.stderr)
+                else:
+                    latest_review = {**meta, "payload": payload}
+                    latest_author = None
+                    stale_author_skipped = False
             elif kind == "author":
-                latest_author = entry
+                cand = {**meta, "payload": payload}
+                if latest_review is None or author_matches_review(cand, latest_review):
+                    latest_author = cand
+                else:
+                    stale_author_skipped = True
         if trig:
             latest_trigger = {**meta, "body": body.strip()}
 
@@ -471,6 +620,7 @@ def analyze_comments(
         "latest_author": latest_author,
         "latest_trigger": latest_trigger,
         "untrusted_skipped": untrusted_skipped,
+        "stale_author_skipped": stale_author_skipped,
     }
 
 
@@ -492,19 +642,19 @@ def _write_or_print(obj: dict[str, Any], out_path: str | None) -> None:
 # Commands
 # --------------------------------------------------------------------------- #
 def cmd_resolve_pr(a: argparse.Namespace) -> int:
-    repo, number = resolve_pr_target(a.pr, a.repo)
-    _, _, pr = gh_api_get(f"repos/{repo}/pulls/{number}")
-    viewer = get_viewer()
-    _write_or_print(pr_summary(repo, pr, viewer), None)
+    host, repo, number = resolve_pr_target(a.pr, a.repo, hostname=getattr(a, "hostname", None))
+    _, _, pr = gh_api_get(f"repos/{repo}/pulls/{number}", hostname=host)
+    viewer = get_viewer(hostname=host)
+    _write_or_print(pr_summary(repo, pr, viewer, host=host), None)
     return 0
 
 
 def cmd_fetch_state(a: argparse.Namespace) -> int:
-    repo, number = resolve_pr_target(a.pr, a.repo)
-    _, _, pr = gh_api_get(f"repos/{repo}/pulls/{number}")
-    viewer = get_viewer()
-    pr_info = pr_summary(repo, pr, viewer)
-    _, _, _, comments = fetch_comments(repo, number)
+    host, repo, number = resolve_pr_target(a.pr, a.repo, hostname=getattr(a, "hostname", None))
+    _, _, pr = gh_api_get(f"repos/{repo}/pulls/{number}", hostname=host)
+    viewer = get_viewer(hostname=host)
+    pr_info = pr_summary(repo, pr, viewer, host=host)
+    _, _, _, comments = fetch_comments(repo, number, hostname=host)
     analyzed = analyze_comments(
         comments,
         pr_author=pr_info["author"],
@@ -512,7 +662,13 @@ def cmd_fetch_state(a: argparse.Namespace) -> int:
         allow_users=_allow_set(a.allow_users),
         strict_users=a.strict_users,
     )
-    turn = compute_turn(pr_info["state"], analyzed["latest_review"], analyzed["latest_author"], analyzed["latest_trigger"])
+    turn = compute_turn(
+        pr_info["state"],
+        analyzed["latest_review"],
+        analyzed["latest_author"],
+        analyzed["latest_trigger"],
+        pr_info["head_sha"],
+    )
     out = {
         "pr": pr_info,
         "latest_review": analyzed["latest_review"],
@@ -520,22 +676,27 @@ def cmd_fetch_state(a: argparse.Namespace) -> int:
         "latest_trigger": analyzed["latest_trigger"],
         "turn": turn,
         "untrusted_skipped": analyzed["untrusted_skipped"],
+        "stale_author_skipped": analyzed["stale_author_skipped"],
     }
     _write_or_print(out, a.out)
     return 0
 
 
 def cmd_post_review(a: argparse.Namespace) -> int:
-    repo, number = resolve_pr_target(a.pr, a.repo)
     report_text = Path(a.report).read_text(encoding="utf-8")
     state = json.loads(Path(a.state_json).read_text(encoding="utf-8"))
+    if not isinstance(state, dict):
+        sys.exit(f"{a.state_json}: expected a JSON object, got {type(state).__name__}")
     if state.get("kind") != "review":
-        sys.exit("state-json must have kind == 'review'")
+        sys.exit(f"{a.state_json}: state-json must have kind == 'review'")
     for req in ("rev", "verdict", "turn", "head_sha", "base_sha"):
         if req not in state:
-            sys.exit(f"state-json missing required field: {req}")
-    body = compose_comment(report_text, "review", state)
-    resp = gh_api_post(f"repos/{repo}/issues/{number}/comments", {"body": body})
+            sys.exit(f"{a.state_json}: missing required field: {req}")
+    host, repo, number = resolve_pr_target(a.pr, a.repo, hostname=getattr(a, "hostname", None))
+    op_id = uuid.uuid4().hex[:12]
+    payload = {**state, "op_id": op_id}
+    body = compose_comment(report_text, "review", payload)
+    resp = post_comment_idempotent(repo, number, body, op_id, hostname=host)
     _write_or_print({
         "comment_id": resp["id"],
         "html_url": resp.get("html_url", ""),
@@ -583,11 +744,13 @@ def _md_cell(text: str) -> str:
 
 
 def cmd_post_author(a: argparse.Namespace) -> int:
-    repo, number = resolve_pr_target(a.pr, a.repo)
     responses = _load_responses(Path(a.responses_json))
+    host, repo, number = resolve_pr_target(a.pr, a.repo, hostname=getattr(a, "hostname", None))
+    op_id = uuid.uuid4().hex[:12]
     payload = {
         "schema": 1,
         "kind": "author",
+        "op_id": op_id,
         "in_reply_to_rev": a.in_reply_to_rev,
         "in_reply_to_comment_id": a.in_reply_to_comment,
         "head_sha": a.head,
@@ -610,7 +773,7 @@ def cmd_post_author(a: argparse.Namespace) -> int:
             lines.append(f"| {r['id']} | `{r['action']}` | {c} | {details} |")
     md = "\n".join(lines)
     body = compose_comment(md, "author", payload)
-    resp = gh_api_post(f"repos/{repo}/issues/{number}/comments", {"body": body})
+    resp = post_comment_idempotent(repo, number, body, op_id, hostname=host)
     _write_or_print({
         "comment_id": resp["id"],
         "html_url": resp.get("html_url", ""),
@@ -619,6 +782,10 @@ def cmd_post_author(a: argparse.Namespace) -> int:
         "turn": "reviewer",
     }, None)
     return 0
+
+
+def _str_or_none(val: Any) -> str | None:
+    return val if isinstance(val, str) and val.strip() else None
 
 
 def _load_wait_state(path: Path | None) -> dict[str, Any]:
@@ -648,6 +815,7 @@ def _sync_author_head_lag(
     current_pr: dict[str, Any],
     etag_pr: str | None,
     *,
+    hostname: str = "",
     max_wait_s: float = 30.0,
 ) -> tuple[dict[str, Any], str | None]:
     if not expected_sha or current_pr.get("head_sha") == expected_sha:
@@ -656,10 +824,10 @@ def _sync_author_head_lag(
     pr_obj = current_pr
     while time.monotonic() < deadline:
         time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
-        _, new_etag, data = gh_api_get(f"repos/{repo}/pulls/{number}")
+        _, pr_hdrs, data = gh_api_get(f"repos/{repo}/pulls/{number}", hostname=hostname)
         if isinstance(data, dict):
-            pr_obj = pr_summary(repo, data, current_pr.get("viewer", ""))
-            etag_pr = new_etag
+            pr_obj = pr_summary(repo, data, current_pr.get("viewer", ""), host=hostname or current_pr.get("host", "github.com"))
+            etag_pr = pr_hdrs.get("etag")
             if pr_obj["head_sha"] == expected_sha or pr_obj["state"] != "OPEN":
                 return pr_obj, etag_pr
     print(
@@ -670,17 +838,17 @@ def _sync_author_head_lag(
 
 
 def cmd_wait(a: argparse.Namespace) -> int:
-    repo, number = resolve_pr_target(a.pr, a.repo)
-    viewer = get_viewer()
+    host, repo, number = resolve_pr_target(a.pr, a.repo, hostname=getattr(a, "hostname", None))
+    viewer = get_viewer(hostname=host)
     allow = _allow_set(a.allow_users)
     state_path = Path(a.state_file) if a.state_file else None
     ws = _load_wait_state(state_path)
 
     after_comment = a.after_comment if a.after_comment is not None else int(ws.get("after_comment") or 0)
-    after_sha = a.after_sha if a.after_sha is not None else ws.get("after_sha")
-    etag_pr: str | None = ws.get("etag_pr")
-    etag_comments_url: str | None = ws.get("etag_comments_url")
-    etag_comments: str | None = ws.get("etag_comments")
+    after_sha = a.after_sha if a.after_sha is not None else _str_or_none(ws.get("after_sha"))
+    etag_pr: str | None = _str_or_none(ws.get("etag_pr"))
+    etag_comments_url: str | None = _str_or_none(ws.get("etag_comments_url"))
+    etag_comments: str | None = _str_or_none(ws.get("etag_comments"))
 
     cached_pr: dict[str, Any] | None = None
     cached_comments: list[dict[str, Any]] | None = None
@@ -690,38 +858,41 @@ def cmd_wait(a: argparse.Namespace) -> int:
     pending_push_seen_at: float | None = None
     consecutive_errors = 0
 
+    def persist_state(ac: int, asha: str | None) -> None:
+        _save_wait_state(state_path, {
+            "after_comment": ac,
+            "after_sha": asha,
+            "etag_pr": etag_pr,
+            "etag_comments_url": etag_comments_url,
+            "etag_comments": etag_comments,
+        })
+
     while True:
         now = time.monotonic()
         try:
-            st_pr, new_etag_pr, pr_raw = gh_api_get(f"repos/{repo}/pulls/{number}", etag=etag_pr)
+            st_pr, pr_hdrs, pr_raw = gh_api_get(f"repos/{repo}/pulls/{number}", etag=etag_pr, hostname=host)
             if st_pr != 304 and isinstance(pr_raw, dict):
-                cached_pr = pr_summary(repo, pr_raw, viewer)
-                etag_pr = new_etag_pr
+                cached_pr = pr_summary(repo, pr_raw, viewer, host=host)
+                etag_pr = pr_hdrs.get("etag")
                 last_change = now
             elif cached_pr is None:
-                # Cached state file had an etag without local PR data; fetch unconditionally once.
-                _, etag_pr, pr_raw = gh_api_get(f"repos/{repo}/pulls/{number}")
+                _, pr_hdrs, pr_raw = gh_api_get(f"repos/{repo}/pulls/{number}", hostname=host)
                 assert isinstance(pr_raw, dict)
-                cached_pr = pr_summary(repo, pr_raw, viewer)
+                cached_pr = pr_summary(repo, pr_raw, viewer, host=host)
+                etag_pr = pr_hdrs.get("etag")
 
             if after_sha is None:
                 after_sha = cached_pr["head_sha"]
 
             if cached_pr["state"] != "OPEN":
                 ev = {"event": "pr_closed", "state": cached_pr["state"], "pr": cached_pr}
-                _save_wait_state(state_path, {
-                    "after_comment": after_comment,
-                    "after_sha": after_sha,
-                    "etag_pr": etag_pr,
-                    "etag_comments_url": etag_comments_url,
-                    "etag_comments": etag_comments,
-                })
+                persist_state(after_comment, after_sha)
                 _write_or_print(ev, a.out)
                 return 3
 
             if a.for_event != "push":
                 mod, new_curl, new_cetag, new_comments = fetch_comments(
-                    repo, number, etag_url=etag_comments_url, etag=etag_comments
+                    repo, number, etag_url=etag_comments_url, etag=etag_comments, hostname=host
                 )
                 if mod:
                     cached_comments = new_comments
@@ -729,8 +900,7 @@ def cmd_wait(a: argparse.Namespace) -> int:
                     etag_comments = new_cetag
                     last_change = now
                 elif cached_comments is None and etag_comments:
-                    # State file carried an ETag before this process populated cached_comments
-                    _, etag_comments_url, etag_comments, cached_comments = fetch_comments(repo, number)
+                    _, etag_comments_url, etag_comments, cached_comments = fetch_comments(repo, number, hostname=host)
 
             consecutive_errors = 0
         except GhError as e:
@@ -758,8 +928,16 @@ def cmd_wait(a: argparse.Namespace) -> int:
             lr = analyzed["latest_review"]
             if lr and int(lr["comment_id"]) > after_comment:
                 payload = lr["payload"]
-                turn = compute_turn(cached_pr["state"], lr, analyzed["latest_author"], analyzed["latest_trigger"])
+                turn = compute_turn(
+                    cached_pr["state"],
+                    lr,
+                    analyzed["latest_author"],
+                    analyzed["latest_trigger"],
+                    cached_pr["head_sha"],
+                )
                 verdict = str(payload.get("verdict") or "").lower()
+                reviewed_sha = str(payload.get("head_sha") or "")
+                sha_moved = bool(reviewed_sha and cached_pr["head_sha"] and reviewed_sha != cached_pr["head_sha"])
                 if turn == "author":
                     ev = {
                         "event": "review_ready",
@@ -770,16 +948,10 @@ def cmd_wait(a: argparse.Namespace) -> int:
                         "latest_review": lr,
                         "pr": cached_pr,
                     }
-                    _save_wait_state(state_path, {
-                        "after_comment": lr["comment_id"],
-                        "after_sha": cached_pr["head_sha"],
-                        "etag_pr": etag_pr,
-                        "etag_comments_url": etag_comments_url,
-                        "etag_comments": etag_comments,
-                    })
+                    persist_state(lr["comment_id"], cached_pr["head_sha"])
                     _write_or_print(ev, a.out)
                     return 0
-                if verdict == "ship" or turn in ("done", "human"):
+                if (verdict == "ship" or turn in ("done", "human")) and not sha_moved:
                     ev = {
                         "event": "terminal",
                         "turn": turn,
@@ -789,27 +961,31 @@ def cmd_wait(a: argparse.Namespace) -> int:
                         "latest_review": lr,
                         "pr": cached_pr,
                     }
-                    _save_wait_state(state_path, {
-                        "after_comment": lr["comment_id"],
-                        "after_sha": cached_pr["head_sha"],
-                        "etag_pr": etag_pr,
-                        "etag_comments_url": etag_comments_url,
-                        "etag_comments": etag_comments,
-                    })
+                    persist_state(lr["comment_id"], cached_pr["head_sha"])
                     _write_or_print(ev, a.out)
                     return 3
 
         if a.for_event in ("author", "any"):
             la = analyzed["latest_author"]
             lt = analyzed["latest_trigger"]
+            lr = analyzed["latest_review"]
             la_cid = int(la["comment_id"]) if la and int(la["comment_id"]) > after_comment else 0
+            if la_cid and lr is not None and not author_matches_review(la, lr):
+                la_cid = 0
             lt_cid = int(lt["comment_id"]) if lt and int(lt["comment_id"]) > after_comment else 0
             if la_cid >= lt_cid and la_cid > 0 and la is not None:
                 ap = la["payload"]
                 exp_sha = str(ap.get("head_sha") or "")
                 prev_sha = str(ap.get("prev_head_sha") or "")
                 if exp_sha and exp_sha != prev_sha and cached_pr["head_sha"] != exp_sha:
-                    cached_pr, etag_pr = _sync_author_head_lag(repo, number, exp_sha, cached_pr, etag_pr)
+                    cached_pr, etag_pr = _sync_author_head_lag(
+                        repo, number, exp_sha, cached_pr, etag_pr, hostname=host
+                    )
+                if cached_pr["state"] != "OPEN":
+                    ev = {"event": "pr_closed", "state": cached_pr["state"], "pr": cached_pr}
+                    persist_state(after_comment, cached_pr["head_sha"])
+                    _write_or_print(ev, a.out)
+                    return 3
                 ev = {
                     "event": "author_ready",
                     "comment_id": la_cid,
@@ -817,13 +993,7 @@ def cmd_wait(a: argparse.Namespace) -> int:
                     "latest_author": la,
                     "pr": cached_pr,
                 }
-                _save_wait_state(state_path, {
-                    "after_comment": la_cid,
-                    "after_sha": cached_pr["head_sha"],
-                    "etag_pr": etag_pr,
-                    "etag_comments_url": etag_comments_url,
-                    "etag_comments": etag_comments,
-                })
+                persist_state(la_cid, cached_pr["head_sha"])
                 _write_or_print(ev, a.out)
                 return 0
             if lt_cid > 0 and lt is not None:
@@ -834,13 +1004,7 @@ def cmd_wait(a: argparse.Namespace) -> int:
                     "latest_trigger": lt,
                     "pr": cached_pr,
                 }
-                _save_wait_state(state_path, {
-                    "after_comment": lt_cid,
-                    "after_sha": cached_pr["head_sha"],
-                    "etag_pr": etag_pr,
-                    "etag_comments_url": etag_comments_url,
-                    "etag_comments": etag_comments,
-                })
+                persist_state(lt_cid, cached_pr["head_sha"])
                 _write_or_print(ev, a.out)
                 return 0
 
@@ -858,13 +1022,7 @@ def cmd_wait(a: argparse.Namespace) -> int:
                         "prev_sha": after_sha,
                         "pr": cached_pr,
                     }
-                    _save_wait_state(state_path, {
-                        "after_comment": after_comment,
-                        "after_sha": cur_sha,
-                        "etag_pr": etag_pr,
-                        "etag_comments_url": etag_comments_url,
-                        "etag_comments": etag_comments,
-                    })
+                    persist_state(after_comment, cur_sha)
                     _write_or_print(ev, a.out)
                     return 0
             else:
@@ -879,13 +1037,7 @@ def cmd_wait(a: argparse.Namespace) -> int:
                 "elapsed_s": round(elapsed, 1),
                 "pr": cached_pr,
             }
-            _save_wait_state(state_path, {
-                "after_comment": after_comment,
-                "after_sha": after_sha,
-                "etag_pr": etag_pr,
-                "etag_comments_url": etag_comments_url,
-                "etag_comments": etag_comments,
-            })
+            persist_state(after_comment, after_sha)
             _write_or_print(ev, a.out)
             return 2
 
@@ -907,9 +1059,9 @@ def _run_git(repo_dir: str, args: list[str], *, check: bool = True) -> subproces
 
 def cmd_sync_head(a: argparse.Namespace) -> int:
     repo_dir = str(Path(a.repo_dir))
-    repo, number = resolve_pr_target(a.pr, a.repo, cwd=repo_dir)
-    _, _, pr = gh_api_get(f"repos/{repo}/pulls/{number}")
-    pr_info = pr_summary(repo, pr)
+    host, repo, number = resolve_pr_target(a.pr, a.repo, hostname=getattr(a, "hostname", None), cwd=repo_dir)
+    _, _, pr = gh_api_get(f"repos/{repo}/pulls/{number}", hostname=host)
+    pr_info = pr_summary(repo, pr, host=host)
 
     if a.allow_checkout:
         st = _run_git(repo_dir, ["status", "--porcelain"])
@@ -920,6 +1072,19 @@ def cmd_sync_head(a: argparse.Namespace) -> int:
     head_ref_local = f"refs/local-review/pr-{number}-head"
     _run_git(repo_dir, ["fetch", "--no-tags", a.remote, f"+refs/pull/{number}/head:{head_ref_local}"])
     head_oid = _run_git(repo_dir, ["rev-parse", head_ref_local]).stdout.strip()
+
+    if pr_info["head_sha"] and head_oid != pr_info["head_sha"]:
+        _, _, pr2 = gh_api_get(f"repos/{repo}/pulls/{number}", hostname=host)
+        pr2_info = pr_summary(repo, pr2, host=host)
+        if pr2_info["head_sha"] != pr_info["head_sha"]:
+            pr_info = pr2_info
+            _run_git(repo_dir, ["fetch", "--no-tags", a.remote, f"+refs/pull/{number}/head:{head_ref_local}"])
+            head_oid = _run_git(repo_dir, ["rev-parse", head_ref_local]).stdout.strip()
+        if pr_info["head_sha"] and head_oid != pr_info["head_sha"]:
+            raise GhError(
+                f"remote '{a.remote}' fetched PR #{number} head {head_oid[:10]} != expected API head {pr_info['head_sha'][:10]} "
+                "(wrong remote in fork checkout? pass --remote)"
+            )
 
     base_ref = pr_info["base_ref"]
     _run_git(repo_dir, ["fetch", "--no-tags", a.remote, base_ref])
@@ -936,6 +1101,7 @@ def cmd_sync_head(a: argparse.Namespace) -> int:
         _run_git(repo_dir, ["checkout", "--detach", head_oid])
 
     _write_or_print({
+        "host": host,
         "repo": repo,
         "number": number,
         "head_sha": head_oid,
@@ -958,6 +1124,7 @@ def build_parser() -> argparse.ArgumentParser:
     def add_pr_args(p: argparse.ArgumentParser) -> None:
         p.add_argument("--pr", help="PR number, URL, or owner/repo#num (default: current branch PR)")
         p.add_argument("--repo", help="GitHub repository OWNER/REPO")
+        p.add_argument("--hostname", help="GitHub hostname (default: github.com or PR URL host)")
 
     def add_trust_args(p: argparse.ArgumentParser) -> None:
         p.add_argument("--allow-users", help="Comma-separated additional trusted GitHub logins")

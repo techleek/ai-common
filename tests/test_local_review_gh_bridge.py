@@ -256,22 +256,59 @@ class GhBridgeTest(unittest.TestCase):
         self.assertEqual(rc_to, 2)
         self.assertEqual(json.loads(buf.getvalue())["event"], "timeout")
 
-        # 4) --for push settle debounce & --for author head-lag sync
-        push_ticks = iter([0.0, 0.0, 0.0, 0.5, 0.5, 2.5, 2.5])
+        # 4) --for push settle debounce (multi-SHA reset + timeout) & --for author head-lag sync
+        pr_pushed_2 = {**pr_open, "head": {"ref": "feat", "sha": "h2"}}
+        pr_pushed_3 = {**pr_open, "head": {"ref": "feat", "sha": "h3"}}
+        clock = {"t": 0.0}
+        push_poll = {"n": 0}
+
         def fake_push(cmd, **kw):
             ep = cmd[3]
             if ep == "user":
                 return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "revbot"}), "")
-            return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", pr_pushed), "")
+            push_poll["n"] += 1
+            obj = pr_pushed_2 if push_poll["n"] == 1 else pr_pushed_3
+            return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", obj), "")
 
-        with mock.patch("subprocess.run", side_effect=fake_push), mock.patch("time.monotonic", side_effect=lambda: next(push_ticks, 5.0)), mock.patch("time.sleep"):
+        def fake_sleep(secs):
+            clock["t"] += secs
+
+        with mock.patch("subprocess.run", side_effect=fake_push), mock.patch(
+            "time.monotonic", side_effect=lambda: clock["t"]
+        ), mock.patch("time.sleep", side_effect=fake_sleep):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc_p = gh_bridge.main([
                     "wait", "--pr", "o/r#9", "--for", "push", "--after-sha", "h1", "--settle", "2", "--interval", "1", "--timeout", "10"
                 ])
         self.assertEqual(rc_p, 0)
-        self.assertEqual(json.loads(buf.getvalue())["event"], "push_ready")
+        ev_p = json.loads(buf.getvalue())
+        self.assertEqual((ev_p["event"], ev_p["head_sha"]), ("push_ready", "h3"))
+        self.assertGreaterEqual(clock["t"], 3.0)
+
+        # Continuous new SHAs keep resetting debounce until timeout -> exit 2
+        clock_to = {"t": 0.0}
+        push_seq = {"n": 0}
+
+        def fake_push_reset(cmd, **kw):
+            ep = cmd[3]
+            if ep == "user":
+                return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "revbot"}), "")
+            push_seq["n"] += 1
+            return subprocess.CompletedProcess(
+                cmd, 0, _http_resp("HTTP/2.0 200 OK", {**pr_open, "head": {"ref": "feat", "sha": f"sha-{push_seq['n']}"}}), ""
+            )
+
+        with mock.patch("subprocess.run", side_effect=fake_push_reset), mock.patch(
+            "time.monotonic", side_effect=lambda: clock_to["t"]
+        ), mock.patch("time.sleep", side_effect=lambda s: clock_to.__setitem__("t", clock_to["t"] + s)):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_pto = gh_bridge.main([
+                    "wait", "--pr", "o/r#9", "--for", "push", "--after-sha", "h1", "--settle", "2", "--interval", "1", "--timeout", "3.5"
+                ])
+        self.assertEqual(rc_pto, 2)
+        self.assertEqual(json.loads(buf.getvalue())["event"], "timeout")
 
         # Author comment arrives before PR head ref updates, then PR head catches up
         author_msg = gh_bridge.compose_comment("fixed", "author", {
@@ -323,14 +360,26 @@ class GhBridgeTest(unittest.TestCase):
         self.assertEqual(json.loads(buf.getvalue())["comment_id"], 999)
         self.assertEqual(gh_bridge.parse_envelope(posted_bodies[-1])[0], "review")
 
-        # Missing note/evidence for disagree -> fails cleanly
+        # List-shaped --state-json fails fast before calling gh
+        bad_state = self.td / "bad_state.json"
+        bad_state.write_text(json.dumps([1, 2]))
+        with mock.patch("subprocess.run") as m_run:
+            with self.assertRaises(SystemExit) as cm_state:
+                gh_bridge.main(["post-review", "--pr", "o/r#5", "--report", str(rep), "--state-json", str(bad_state)])
+        self.assertIn("expected a JSON object", str(cm_state.exception))
+        m_run.assert_not_called()
+
+        # Missing note/evidence for disagree -> fails cleanly before calling gh
         bad_resp = self.td / "bad.json"
         bad_resp.write_text(json.dumps([{"id": "F1", "action": "disagree"}]))
-        with self.assertRaises(SystemExit):
-            gh_bridge.main([
-                "post-author", "--pr", "o/r#5", "--responses-json", str(bad_resp),
-                "--in-reply-to-rev", "1", "--in-reply-to-comment", "999", "--head", "h2",
-            ])
+        with mock.patch("subprocess.run") as m_run:
+            with self.assertRaises(SystemExit) as cm_resp:
+                gh_bridge.main([
+                    "post-author", "--pr", "o/r#5", "--responses-json", str(bad_resp),
+                    "--in-reply-to-rev", "1", "--in-reply-to-comment", "999", "--head", "h2",
+                ])
+        self.assertIn("requires a non-empty note or evidence", str(cm_resp.exception))
+        m_run.assert_not_called()
 
         good_resp = self.td / "good.json"
         good_resp.write_text(json.dumps([
@@ -368,10 +417,11 @@ class GhBridgeTest(unittest.TestCase):
         self.assertIn("uncommitted changes", err.getvalue())
 
         git_calls = []
+        clean_pr = {**pr_json, "head": {"ref": "feat", "sha": "deadbeef"}}
 
         def fake_clean(cmd, **kw):
             if cmd[0] == "gh":
-                return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", pr_json), "")
+                return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", clean_pr), "")
             git_calls.append(cmd[3:])
             sub = cmd[3]
             if sub == "status":
@@ -395,6 +445,35 @@ class GhBridgeTest(unittest.TestCase):
         self.assertEqual((res["head_sha"], res["merge_base"], res["checked_out"]), ("deadbeef", "prbase", True))
         self.assertIn("falling back to PR base_sha", err.getvalue())
         self.assertIn(["checkout", "--detach", "deadbeef"], git_calls)
+
+        # Persistent SHA mismatch between API head and fetched remote -> fails cleanly
+        with mock.patch("subprocess.run", side_effect=lambda cmd, **kw: (
+            subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", pr_json), "")
+            if cmd[0] == "gh"
+            else fake_clean(cmd, **kw)
+        )):
+            err_mm = io.StringIO()
+            with contextlib.redirect_stderr(err_mm):
+                rc_mm = gh_bridge.main(["sync-head", "--pr", "o/r#3", "--repo-dir", str(self.td)])
+        self.assertEqual(rc_mm, 1)
+        self.assertIn("!= expected API head", err_mm.getvalue())
+
+        # Race retry: first API call has stale sha, refresh returns deadbeef -> succeeds
+        gh_poll = {"n": 0}
+
+        def fake_race(cmd, **kw):
+            if cmd[0] == "gh":
+                gh_poll["n"] += 1
+                obj = pr_json if gh_poll["n"] == 1 else clean_pr
+                return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", obj), "")
+            return fake_clean(cmd, **kw)
+
+        with mock.patch("subprocess.run", side_effect=fake_race):
+            out_r = io.StringIO()
+            with contextlib.redirect_stdout(out_r), contextlib.redirect_stderr(io.StringIO()):
+                rc_r = gh_bridge.main(["sync-head", "--pr", "o/r#3", "--repo-dir", str(self.td)])
+        self.assertEqual(rc_r, 0)
+        self.assertEqual(json.loads(out_r.getvalue())["pr_head_sha"], "deadbeef")
 
     def test_wait_zero_comments_uses_etag_without_uncached_refetch(self):
         pr_open = {
@@ -442,11 +521,260 @@ class GhBridgeTest(unittest.TestCase):
             raise AssertionError(f"unexpected cmd: {cmd}")
 
         with mock.patch("subprocess.run", side_effect=fake_gh):
-            self.assertEqual(gh_bridge.resolve_pr_target(None, None), ("o/r", 77))
-            self.assertEqual(gh_bridge.resolve_pr_target("#42", "other/repo"), ("other/repo", 42))
-            self.assertEqual(gh_bridge.resolve_pr_target("#42", None), ("o/r", 42))
+            self.assertEqual(gh_bridge.resolve_pr_target(None, None), ("github.com", "o/r", 77))
+            self.assertEqual(gh_bridge.resolve_pr_target("#42", "other/repo"), ("github.com", "other/repo", 42))
+            self.assertEqual(gh_bridge.resolve_pr_target("#42", None), ("github.com", "o/r", 42))
+            self.assertEqual(
+                gh_bridge.resolve_pr_target("https://ghe.example.com/org/repo/pull/9", None),
+                ("ghe.example.com", "org/repo", 9),
+            )
+            self.assertEqual(
+                gh_bridge.resolve_pr_target("#42", "org/repo", hostname="ghe.example.com"),
+                ("ghe.example.com", "org/repo", 42),
+            )
+
         with self.assertRaises(gh_bridge.GhError):
             gh_bridge.resolve_pr_target("#nope", "o/r")
+        with self.assertRaises(gh_bridge.GhError) as cm_host:
+            gh_bridge.resolve_pr_target("https://ghe.example.com/org/repo/pull/9", None, hostname="github.com")
+        self.assertIn("conflicts with --hostname", str(cm_host.exception))
+
+        # GHE hostname forwarding in gh_api_get + cross-host pagination rejection in _next_link
+        seen_cmds = []
+        with mock.patch("subprocess.run", side_effect=lambda cmd, **kw: (
+            seen_cmds.append(cmd) or subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"id": 9}), "")
+        )):
+            gh_bridge.gh_api_get("repos/org/repo/pulls/9", hostname="ghe.example.com")
+        self.assertEqual(seen_cmds[0][:5], ["gh", "api", "--hostname", "ghe.example.com", "-i"])
+
+        with self.assertRaises(gh_bridge.GhError) as cm_link:
+            gh_bridge._next_link(
+                {"link": '<https://evil.example.com/repos/o/r/issues/1/comments?page=2>; rel="next"'},
+                expected_host="github.com",
+            )
+        self.assertIn("does not match expected host", str(cm_link.exception))
+
+    def test_pr_etag_string_reuse_across_304s_and_corrupt_wait_state(self):
+        pr_open = {
+            "number": 14, "html_url": "https://github.com/o/r/pull/14", "state": "open", "merged": False,
+            "user": {"login": "alice"}, "base": {"ref": "main", "sha": "b0"}, "head": {"ref": "feat", "sha": "h1"},
+        }
+        state_file = self.td / "wait_state.json"
+        state_file.write_text(json.dumps({"after_comment": 0, "etag_pr": {"bad": "dict"}}))
+        pr_calls = []
+
+        def fake_subproc(cmd, **kw):
+            ep = cmd[3]
+            if ep == "user":
+                return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "alice"}), "")
+            if ep == "repos/o/r/pulls/14":
+                pr_calls.append(cmd)
+                if 'If-None-Match: "pr-1"' in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, _http_resp("HTTP/2.0 304 Not Modified"), "gh: HTTP 304")
+                return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", pr_open, {"Etag": '"pr-1"'}), "")
+            return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", []), "")
+
+        clock = {"t": 0.0}
+        with mock.patch("subprocess.run", side_effect=fake_subproc), mock.patch(
+            "time.monotonic", side_effect=lambda: clock["t"]
+        ), mock.patch("time.sleep", side_effect=lambda s: clock.__setitem__("t", clock["t"] + s)):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = gh_bridge.main([
+                    "wait", "--pr", "o/r#14", "--for", "review", "--state-file", str(state_file),
+                    "--interval", "0.2", "--timeout", "0.5",
+                ])
+        self.assertEqual(rc, 2)
+        self.assertGreaterEqual(len(pr_calls), 3)
+        self.assertFalse(any("If-None-Match" in x for x in pr_calls[0]))
+        self.assertIn('If-None-Match: "pr-1"', pr_calls[1])
+        self.assertIn('If-None-Match: "pr-1"', pr_calls[2])
+        saved = json.loads(state_file.read_text())
+        self.assertEqual(saved["etag_pr"], '"pr-1"')
+
+    def test_linear_comment_scanning_and_untrusted_prefilter(self):
+        untrusted_big = "<!-- local-review:review:v1 " + ("-" * 200000)
+        comments = [{"id": 1, "user": {"login": "mallory"}, "author_association": "NONE", "body": untrusted_big}]
+        with mock.patch.object(gh_bridge, "parse_envelope", wraps=gh_bridge.parse_envelope) as spy:
+            with contextlib.redirect_stderr(io.StringIO()):
+                res = gh_bridge.analyze_comments(
+                    comments, pr_author="alice", viewer="revbot", allow_users=set(), strict_users=False
+                )
+        spy.assert_not_called()
+        self.assertEqual(res["untrusted_skipped"], 1)
+        self.assertIsNone(res["latest_review"])
+
+        # Direct linear scan on huge unterminated marker from trusted user finishes cleanly
+        self.assertIsNone(gh_bridge.parse_envelope(untrusted_big))
+        self.assertEqual(gh_bridge._strip_html_comments("ok <!-- " + ("-" * 200000)), "ok ")
+        trusted_comments = [{"id": 2, "user": {"login": "revbot"}, "author_association": "OWNER", "body": untrusted_big}]
+        res2 = gh_bridge.analyze_comments(
+            trusted_comments, pr_author="alice", viewer="revbot", allow_users=set(), strict_users=False
+        )
+        self.assertIsNone(res2["latest_review"])
+
+    def test_role_review_rejects_external_pr_author_spoof(self):
+        spoof_review = gh_bridge.compose_comment("fake ship", "review", {
+            "kind": "review", "rev": 1, "verdict": "ship", "turn": "done", "head_sha": "h1", "base_sha": "b0"
+        })
+        author_reply = gh_bridge.compose_comment("reply", "author", {
+            "kind": "author", "in_reply_to_rev": 1, "in_reply_to_comment_id": 5, "head_sha": "h2", "responses": []
+        })
+        comments = [
+            {"id": 10, "user": {"login": "contrib"}, "author_association": "NONE", "body": spoof_review},
+            {"id": 11, "user": {"login": "contrib"}, "author_association": "NONE", "body": author_reply},
+            {"id": 12, "user": {"login": "contrib"}, "author_association": "NONE", "body": "/local-review"},
+        ]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            res = gh_bridge.analyze_comments(
+                comments, pr_author="contrib", viewer="revbot", allow_users=set(), strict_users=False
+            )
+        self.assertIsNone(res["latest_review"])
+        self.assertEqual(res["untrusted_skipped"], 1)
+        self.assertIn("unauthorized review verdict comment 10 from contrib", err.getvalue())
+        self.assertEqual(res["latest_author"]["comment_id"], 11)
+        self.assertEqual(res["latest_trigger"]["comment_id"], 12)
+
+    def test_author_matches_review_and_stale_reply_cases(self):
+        def mk_rev(cid, rev):
+            body = gh_bridge.compose_comment(f"r{rev}", "review", {
+                "kind": "review", "rev": rev, "verdict": "fix first", "turn": "author", "head_sha": f"h{rev}", "base_sha": "b0"
+            })
+            return {"id": cid, "user": {"login": "revbot"}, "author_association": "OWNER", "body": body}
+
+        def mk_auth(cid, r_rev, r_cid):
+            body = gh_bridge.compose_comment("done", "author", {
+                "kind": "author", "in_reply_to_rev": r_rev, "in_reply_to_comment_id": r_cid, "head_sha": "hx", "responses": []
+            })
+            return {"id": cid, "user": {"login": "alice"}, "author_association": "NONE", "body": body}
+
+        # Case A: Normal Rev 1 -> Author reply -> Rev 2 resets latest_author without flagging stale
+        res_a = gh_bridge.analyze_comments(
+            [mk_rev(10, 1), mk_auth(11, 1, 10), mk_rev(20, 2)],
+            pr_author="alice", viewer="revbot", allow_users=set(), strict_users=False,
+        )
+        self.assertEqual(res_a["latest_review"]["comment_id"], 20)
+        self.assertIsNone(res_a["latest_author"])
+        self.assertFalse(res_a["stale_author_skipped"])
+
+        # Case B: Late Rev 1 reply after Rev 2 is skipped; /local-review trigger still yields reviewer turn
+        trig = {"id": 22, "user": {"login": "alice"}, "author_association": "NONE", "body": "/local-review"}
+        res_b = gh_bridge.analyze_comments(
+            [mk_rev(10, 1), mk_rev(20, 2), mk_auth(21, 1, 10), trig],
+            pr_author="alice", viewer="revbot", allow_users=set(), strict_users=False,
+        )
+        self.assertIsNone(res_b["latest_author"])
+        self.assertTrue(res_b["stale_author_skipped"])
+        self.assertEqual(
+            gh_bridge.compute_turn("OPEN", res_b["latest_review"], res_b["latest_author"], res_b["latest_trigger"], "h2"),
+            "reviewer",
+        )
+
+        # Case C: Valid Rev 2 reply followed by a late Rev 1 reply keeps valid Rev 2 reply intact
+        res_c = gh_bridge.analyze_comments(
+            [mk_rev(10, 1), mk_rev(20, 2), mk_auth(21, 2, 20), mk_auth(22, 1, 10)],
+            pr_author="alice", viewer="revbot", allow_users=set(), strict_users=False,
+        )
+        self.assertEqual(res_c["latest_author"]["comment_id"], 21)
+        self.assertTrue(res_c["stale_author_skipped"])
+
+    def test_unreviewed_push_invalidates_ship_in_fetch_state_and_wait(self):
+        pr_moved = {
+            "number": 31, "html_url": "https://github.com/o/r/pull/31", "state": "open", "merged": False,
+            "user": {"login": "alice"}, "base": {"ref": "main", "sha": "b0"}, "head": {"ref": "feat", "sha": "h2"},
+        }
+        ship_rev = gh_bridge.compose_comment("LGTM", "review", {
+            "kind": "review", "rev": 1, "verdict": "ship", "turn": "done", "head_sha": "h1", "base_sha": "b0"
+        })
+        comments = [{"id": 50, "user": {"login": "revbot"}, "author_association": "OWNER", "body": ship_rev}]
+
+        def fake_gh(cmd, **kw):
+            ep = cmd[3]
+            if ep == "user":
+                return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "alice"}), "")
+            if ep == "repos/o/r/pulls/31":
+                return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", pr_moved), "")
+            return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", comments), "")
+
+        out_fs = self.td / "fs.json"
+        with mock.patch("subprocess.run", side_effect=fake_gh):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_fs = gh_bridge.main(["fetch-state", "--pr", "o/r#31", "--out", str(out_fs)])
+        self.assertEqual(rc_fs, 0)
+        self.assertEqual(json.loads(out_fs.read_text())["turn"], "reviewer")
+
+        # wait --for review must NOT exit 3 (terminal) when PR moved past shipped sha
+        clock = {"t": 0.0}
+        with mock.patch("subprocess.run", side_effect=fake_gh), mock.patch(
+            "time.monotonic", side_effect=lambda: clock["t"]
+        ), mock.patch("time.sleep", side_effect=lambda s: clock.__setitem__("t", clock["t"] + s)):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_w = gh_bridge.main([
+                    "wait", "--pr", "o/r#31", "--for", "review", "--after-comment", "0", "--interval", "0.2", "--timeout", "0.5"
+                ])
+        self.assertEqual(rc_w, 2)
+
+    def test_pr_closed_during_author_head_lag_returns_exit_3(self):
+        pr_open = {
+            "number": 41, "html_url": "https://github.com/o/r/pull/41", "state": "open", "merged": False,
+            "user": {"login": "alice"}, "base": {"ref": "main", "sha": "b0"}, "head": {"ref": "feat", "sha": "h1"},
+        }
+        pr_merged = {**pr_open, "state": "closed", "merged": True}
+        author_msg = gh_bridge.compose_comment("fixed", "author", {
+            "kind": "author", "in_reply_to_rev": 1, "head_sha": "h2", "prev_head_sha": "h1", "responses": []
+        })
+        pr_n = {"n": 0}
+
+        def fake_subproc(cmd, **kw):
+            ep = cmd[3]
+            if ep == "user":
+                return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", {"login": "revbot"}), "")
+            if ep == "repos/o/r/pulls/41":
+                pr_n["n"] += 1
+                obj = pr_open if pr_n["n"] == 1 else pr_merged
+                return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/2.0 200 OK", obj), "")
+            return subprocess.CompletedProcess(
+                cmd, 0, _http_resp("HTTP/2.0 200 OK", [{"id": 88, "body": author_msg, "user": {"login": "alice"}}]), ""
+            )
+
+        with mock.patch("subprocess.run", side_effect=fake_subproc), mock.patch("time.sleep"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = gh_bridge.main(["wait", "--pr", "o/r#41", "--for", "author", "--after-comment", "10", "--timeout", "5"])
+        self.assertEqual(rc, 3)
+        self.assertEqual(json.loads(out.getvalue())["event"], "pr_closed")
+
+    def test_post_comment_idempotent_reconciliation(self):
+        env_body = gh_bridge.compose_comment("body", "review", {"kind": "review", "rev": 1, "op_id": "op123"})
+
+        # a) Transient POST failure where comment actually landed -> returns existing without second POST
+        with mock.patch.object(gh_bridge, "gh_api_post", side_effect=gh_bridge.GhError("timed out", transient=True)) as m_post, mock.patch.object(
+            gh_bridge, "fetch_comments", return_value=(True, "u", "e", [{"id": 501, "body": env_body}])
+        ):
+            res = gh_bridge.post_comment_idempotent("o/r", 1, env_body, "op123")
+        self.assertEqual(res["id"], 501)
+        self.assertEqual(m_post.call_count, 1)
+
+        # b) Transient POST failure where comment absent -> retries POST once and succeeds
+        with mock.patch.object(
+            gh_bridge, "gh_api_post", side_effect=[gh_bridge.GhError("timed out", transient=True), {"id": 502}]
+        ) as m_post2, mock.patch.object(
+            gh_bridge, "fetch_comments", return_value=(True, "u", "e", [])
+        ):
+            res2 = gh_bridge.post_comment_idempotent("o/r", 1, env_body, "op123")
+        self.assertEqual(res2["id"], 502)
+        self.assertEqual(m_post2.call_count, 2)
+
+        # c) Transient POST failure + failed reconciliation -> raises GhError without second POST
+        with mock.patch.object(
+            gh_bridge, "gh_api_post", side_effect=gh_bridge.GhError("timed out", transient=True)
+        ) as m_post3, mock.patch.object(
+            gh_bridge, "fetch_comments", side_effect=gh_bridge.GhError("api down", transient=True)
+        ):
+            with self.assertRaises(gh_bridge.GhError) as cm_rec:
+                gh_bridge.post_comment_idempotent("o/r", 1, env_body, "op123")
+        self.assertIn("reconciliation failed", str(cm_rec.exception))
+        self.assertEqual(m_post3.call_count, 1)
 
 
 if __name__ == "__main__":

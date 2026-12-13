@@ -278,14 +278,18 @@ class LedgerTest(unittest.TestCase):
         self.write("r1-find-bug-hunter.json", [
             self.f("f1", line=1), self.f("f2", line=2), self.f("f3", line=3),
             self.f("f4", line=4), self.f("f5", line=5), self.f("f6", line=6),
-            self.f("f7", line=7), self.f("f8", line=8),
+            self.f("f7", line=7), self.f("f8", line=8), self.f("f9", line=9),
         ])
         self.run_cmd("ingest", "--round", "1", "--phase", "find")
-        for i in range(1, 7):
+        for i in (1, 2, 3, 4, 5, 6, 9):
             self.run_cmd("resolve", f"F{i}", "--status", "confirmed", "--note", "open")
         self.run_cmd("resolve", "F7", "--status", "rejected", "--note", "guarded")
         self.run_cmd("resolve", "F8", "--status", "rejected", "--note", "guarded")
-        self.run_cmd("rev-start", "--head", "h2", "--delta-files", "a.py")
+
+        self.write("rev2-author.json", [
+            {"id": "F4", "action": "disagree", "evidence": "a.py:4", "note": "caller checks input"},
+        ])
+        self.run_cmd("rev-start", "--head", "h2", "--delta-files", "a.py", "--author-json", str(self.wd / "rev2-author.json"))
 
         self.write("rev2-verify-deep.json", [
             {"id": "F1", "verdict": "fixed", "evidence": "a.py:1", "note": "fixed cleanly"},
@@ -298,10 +302,13 @@ class LedgerTest(unittest.TestCase):
             {"id": "F6", "verdict": "disputed", "evidence": "a.py:6", "note": "intent unclear"},
             {"id": "F7", "verdict": "still_rejected", "evidence": "a.py:7", "note": "still guarded"},
             {"id": "F8", "verdict": "regressed", "evidence": "a.py:8", "note": "guard removed"},
+            # Withdrawn with evidence but NO current-rev author rebuttal -> downgraded to disputed
+            {"id": "F9", "verdict": "withdrawn", "evidence": "a.py:9", "note": "reviewer tried unprompted withdraw"},
         ])
         out = self.run_cmd("verify-ingest", "--rev", "2")
         self.assertIn("warning: F2 verdict 'fixed' lacks evidence", out)
         self.assertIn("warning: F5 verdict 'withdrawn' lacks evidence", out)
+        self.assertIn("warning: F9 verdict 'withdrawn' lacks current-rev author rebuttal", out)
 
         by = {f["id"]: f for f in self.led()["findings"]}
         self.assertEqual(by["F1"]["status"], "fixed")
@@ -313,6 +320,7 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(by["F6"]["status"], "disputed")
         self.assertEqual(by["F7"]["status"], "rejected")
         self.assertEqual((by["F8"]["status"], by["F8"]["verification"]["verdict"]), ("confirmed", "regressed"))
+        self.assertEqual((by["F9"]["status"], by["F9"]["verification"]["verdict"]), ("disputed", "disputed"))
 
         self.run_cmd("report")
         rep = (self.wd / "report.md").read_text()
@@ -327,17 +335,22 @@ class LedgerTest(unittest.TestCase):
 
     def test_export_and_import_state_roundtrip_across_machines(self):
         self.run_cmd("init", "--base", "base00", "--head", "head11", "--target", "PR #12", "--panel", PANEL)
+        f2 = self.f("guarded thing", file="pkg/b.py", line=20, severity="medium")
+        f2["scenario"] = "attacker bypasses check when helper returns None"
+        f2["evidence"] = "pkg/b.py:20 unguarded return"
+        f2["suggested_fix"] = "validate before use"
         self.write("r1-find-bug-hunter.json", [
             self.f("bug one", file="pkg/a.py", line=10, severity="high"),
-            self.f("guarded thing", file="pkg/b.py", line=20, severity="medium"),
+            f2,
         ])
         self.run_cmd("ingest", "--round", "1", "--phase", "find")
         self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "confirmed")
         self.write("r1-refute-style.json", [
-            {"id": "F2", "stance": "refute", "evidence": "pkg/guard.py:99", "note": "guarded"}
+            {"id": "F2", "stance": "refute", "evidence": "pkg/guard_only.py:99", "note": "guarded upstream"}
         ])
         self.run_cmd("ingest", "--round", "1", "--phase", "refute")
-        self.run_cmd("resolve", "F2", "--status", "rejected", "--note", "guarded in pkg/guard.py:99")
+        # Deliberately omit any file path in resolution text so stale_rejection relies on exported ref_files
+        self.run_cmd("resolve", "F2", "--status", "rejected", "--note", "guarded upstream")
 
         state_path = self.wd / "exported.json"
         self.run_cmd("export-state", "--out", str(state_path), "--cycle", "1", "--max-cycles", "3")
@@ -345,7 +358,11 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(state["verdict"], "fix first")
         self.assertEqual(state["turn"], "author")
         self.assertIn("F2", state["rejected_files"])
-        self.assertIn("pkg/guard.py", state["rejected_files"]["F2"]["ref_files"])
+        rej_f2 = state["rejected_files"]["F2"]
+        self.assertIn("pkg/guard_only.py", rej_f2["ref_files"])
+        self.assertEqual(rej_f2["scenario"], f2["scenario"])
+        self.assertEqual(rej_f2["evidence"], f2["evidence"])
+        self.assertEqual(rej_f2["suggested_fix"], f2["suggested_fix"])
 
         # Cycle limit escalation -> needs_human
         maxed_path = self.wd / "maxed.json"
@@ -359,8 +376,8 @@ class LedgerTest(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             ledger.main(["import-state", str(wd2), "--state-json", str(state_path)])
-            # Delta touches pkg/guard.py -> F2 must surface as stale_rejection on machine 2!
-            ledger.main(["rev-start", str(wd2), "--head", "head22", "--delta-files", "pkg/guard.py"])
+            # Delta touches ref_files-only path pkg/guard_only.py -> F2 must surface as stale_rejection!
+            ledger.main(["rev-start", str(wd2), "--head", "head22", "--delta-files", "pkg/guard_only.py"])
             # New finding in round 2 must get ID F3 (not collide with F1/F2)
             (wd2 / "r2-find-bug-hunter.json").write_text(json.dumps([self.f("new bug", file="pkg/c.py")]))
             ledger.main(["ingest", str(wd2), "--round", "2", "--phase", "find"])
@@ -369,13 +386,16 @@ class LedgerTest(unittest.TestCase):
         by_id = {p["id"]: p for p in pkt}
         self.assertEqual(by_id["F1"]["check_kind"], "verify")
         self.assertEqual(by_id["F2"]["check_kind"], "stale_rejection")
+        self.assertEqual(by_id["F2"]["scenario"], f2["scenario"])
+        self.assertEqual(by_id["F2"]["evidence"], f2["evidence"])
+        self.assertEqual(by_id["F2"]["suggested_fix"], f2["suggested_fix"])
         led2 = json.loads((wd2 / "ledger.json").read_text())
         self.assertEqual(led2["findings"][-1]["id"], "F3")
 
         # Mark F1 fixed -> export-state reports ship / done
         (wd2 / "rev2-verify.json").write_text(json.dumps([
             {"id": "F1", "verdict": "fixed", "evidence": "pkg/a.py:10", "note": "fixed"},
-            {"id": "F2", "verdict": "still_rejected", "evidence": "pkg/guard.py:99", "note": "ok"},
+            {"id": "F2", "verdict": "still_rejected", "evidence": "pkg/guard_only.py:99", "note": "ok"},
         ]))
         ledger.main(["verify-ingest", str(wd2), "--rev", "2"])
         ledger.main(["resolve", str(wd2), "F3", "--status", "rejected", "--note", "false alarm"])
@@ -404,6 +424,249 @@ class LedgerTest(unittest.TestCase):
         st2 = self.run_cmd("status")
         self.assertIn("round 3:", st2)
         self.assertEqual(st2.splitlines()[-1], "convergence: converged")
+
+    def test_verify_ingest_stale_rev_unknown_id_and_mismatched_check_kind(self):
+        self.run_cmd("init", "--base", "b1", "--head", "h1", "--target", "PR", "--panel", PANEL)
+        self.write("r1-find-bug-hunter.json", [
+            self.f("f1", file="a.py", line=1),
+            self.f("f2", file="b.py", line=2),
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "open")
+        self.run_cmd("resolve", "F2", "--status", "rejected", "--note", "guarded in b.py:2")
+        self.run_cmd("rev-start", "--head", "h2", "--delta-files", "a.py,b.py")
+
+        before = (self.wd / "ledger.json").read_text()
+        with self.assertRaises(SystemExit) as cm:
+            self.run_cmd("verify-ingest", "--rev", "1")
+        self.assertIn("active revision is 2", str(cm.exception))
+        self.assertEqual((self.wd / "ledger.json").read_text(), before)
+
+        self.write("rev2-verify.json", [
+            {"id": "F99", "verdict": "fixed", "evidence": "a.py:99", "note": "ghost"},
+            {"id": "F1", "verdict": "still_rejected", "evidence": "a.py:1", "note": "wrong kind"},
+            {"id": "F2", "verdict": "fixed", "evidence": "b.py:2", "note": "wrong kind"},
+        ])
+        out = self.run_cmd("verify-ingest", "--rev", "2")
+        self.assertIn("warning: F99 is not in rev 2 verify packets; skipped", out)
+        self.assertIn("warning: F1 verdict 'still_rejected' invalid for verify packet", out)
+        self.assertIn("warning: F2 verdict 'fixed' invalid for stale_rejection packet", out)
+        by = {f["id"]: f for f in self.led()["findings"]}
+        self.assertNotIn("F99", by)
+        self.assertEqual(by["F1"]["status"], "disputed")
+        self.assertEqual(by["F2"]["status"], "disputed")
+
+    def test_recheck_fixed_flow_and_imported_stale_regression_evidence(self):
+        self.run_cmd("init", "--base", "b1", "--head", "h1", "--target", "PR", "--panel", PANEL)
+        self.write("r1-find-bug-hunter.json", [
+            self.f("f1", file="a.py", line=10, severity="high"),
+            self.f("f2", file="b.py", line=20, severity="high"),
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "open")
+        self.run_cmd("resolve", "F2", "--status", "confirmed", "--note", "open")
+
+        self.run_cmd("rev-start", "--head", "h2", "--delta-files", "a.py,b.py")
+        self.write("rev2-verify.json", [
+            {"id": "F1", "verdict": "fixed", "evidence": "a.py:10", "note": "fixed"},
+            {"id": "F2", "verdict": "fixed", "evidence": "b.py:20", "note": "fixed"},
+        ])
+        self.run_cmd("verify-ingest", "--rev", "2")
+
+        # Delta in rev 3 touches a.py only -> F1 routes to recheck_fixed, untouched F2 is skipped
+        self.run_cmd("rev-start", "--head", "h3", "--delta-files", "a.py")
+        pkt3 = []
+        for p in sorted(self.wd.glob("rev3-packet-verify*.json")):
+            pkt3.extend(json.loads(p.read_text()))
+        self.assertEqual([(x["id"], x["check_kind"]) for x in pkt3], [("F1", "recheck_fixed")])
+
+        # still_fixed without evidence downgrades to still_open (confirmed)
+        self.write("rev3-verify.json", [
+            {"id": "F1", "verdict": "still_fixed", "evidence": "", "note": "forgot cite"},
+        ])
+        out3 = self.run_cmd("verify-ingest", "--rev", "3")
+        self.assertIn("warning: F1 verdict 'still_fixed' lacks evidence", out3)
+        self.assertEqual(self.led()["findings"][0]["status"], "confirmed")
+
+        # Re-fix, then test still_fixed with evidence keeps fixed -> ship
+        self.run_cmd("rev-start", "--head", "h4", "--delta-files", "a.py")
+        self.write("rev4-verify.json", [{"id": "F1", "verdict": "fixed", "evidence": "a.py:10", "note": "ok"}])
+        self.run_cmd("verify-ingest", "--rev", "4")
+        self.run_cmd("rev-start", "--head", "h5", "--delta-files", "a.py")
+        self.write("rev5-verify.json", [{"id": "F1", "verdict": "still_fixed", "evidence": "a.py:10", "note": "intact"}])
+        self.run_cmd("verify-ingest", "--rev", "5")
+        self.assertEqual(self.led()["findings"][0]["status"], "fixed")
+        ship_p = self.wd / "ship5.json"
+        self.run_cmd("export-state", "--out", str(ship_p), "--cycle", "2", "--max-cycles", "4")
+        self.assertEqual(json.loads(ship_p.read_text())["verdict"], "ship")
+
+        # Regression on recheck_fixed re-opens F1 and blocks ship
+        self.run_cmd("rev-start", "--head", "h6", "--delta-files", "a.py")
+        self.write("rev6-verify.json", [{"id": "F1", "verdict": "regressed", "evidence": "a.py:12", "note": "reverted"}])
+        self.run_cmd("verify-ingest", "--rev", "6")
+        self.assertEqual(self.led()["findings"][0]["status"], "confirmed")
+        block_p = self.wd / "block6.json"
+        self.run_cmd("export-state", "--out", str(block_p), "--cycle", "2", "--max-cycles", "4")
+        self.assertEqual(json.loads(block_p.read_text())["verdict"], "fix first")
+
+        # Imported stale_rejection with empty prior evidence populates f["evidence"] if regressed
+        wd2 = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, wd2)
+        imp_state = self.wd / "compacted_import.json"
+        imp_state.write_text(json.dumps({
+            "schema": 1,
+            "kind": "review",
+            "rev": 1,
+            "base_sha": "b0",
+            "head_sha": "h0",
+            "target": "PR",
+            "min_severity": "medium",
+            "panel": ["bug-hunter", "style"],
+            "next_id": 2,
+            "findings": [],
+            "rejected_files": {
+                "R1": {
+                    "title": "missing guard",
+                    "file": "app.py",
+                    "line": 5,
+                    "severity": "high",
+                    "angles": ["bug-hunter"],
+                    "scenario": "",
+                    "evidence": "",
+                    "suggested_fix": "",
+                    "reason": "guarded upstream",
+                    "ref_files": ["guard.py"],
+                }
+            },
+        }))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            ledger.main(["import-state", str(wd2), "--state-json", str(imp_state)])
+            ledger.main(["rev-start", str(wd2), "--head", "h1", "--delta-files", "guard.py"])
+            (wd2 / "rev2-verify.json").write_text(json.dumps([
+                {"id": "R1", "verdict": "regressed", "evidence": "guard.py:8 check removed", "note": "regressed"}
+            ]))
+            ledger.main(["verify-ingest", str(wd2), "--rev", "2"])
+        led2 = json.loads((wd2 / "ledger.json").read_text())
+        self.assertEqual(led2["findings"][0]["status"], "confirmed")
+        self.assertEqual(led2["findings"][0]["evidence"], "guard.py:8 check removed")
+
+    def test_leading_dot_path_normalization_and_stale_rejection(self):
+        self.assertEqual(ledger.norm_rel_path("./.github/workflows/test.yml"), ".github/workflows/test.yml")
+        self.assertEqual(ledger._strip_diff_prefix("b/.eslintrc.json"), ".eslintrc.json")
+
+        self.run_cmd("init", "--base", "b1", "--head", "h1", "--target", "PR", "--panel", PANEL)
+        f1 = self.f("workflow perms", file=".github/workflows/test.yml", line=12, severity="high")
+        f1["evidence"] = ".eslintrc.json:5 and ./keep/file.py:2 ignore .py . .."
+        self.write("r1-find-bug-hunter.json", [f1])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "rejected", "--note", "scoped")
+
+        cited = ledger.extract_cited_files(self.led()["findings"][0])
+        self.assertIn(".github/workflows/test.yml", cited)
+        self.assertIn(".eslintrc.json", cited)
+        self.assertIn("keep/file.py", cited)
+        for bad in (".py", ".", ".."):
+            self.assertNotIn(bad, cited)
+
+        patch_path = self.wd / "delta.patch"
+        patch_path.write_text(
+            "diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml\n"
+            "--- a/.github/workflows/test.yml\n"
+            "+++ b/.github/workflows/test.yml\n"
+            "@@ -1 +1 @@\n-permissions: read-all\n+permissions: write-all\n"
+        )
+        self.run_cmd("rev-start", "--head", "h2", "--delta-patch", str(patch_path))
+        pkt = json.loads((self.wd / "rev2-packet-verify.json").read_text())
+        self.assertEqual([(x["id"], x["check_kind"]) for x in pkt], [("F1", "stale_rejection")])
+
+    def test_export_state_sanitization_minor_omission_and_compaction(self):
+        self.run_cmd("init", "--base", "b1", "--head", "h1", "--target", f"diff in {self.wd}", "--min-severity", "medium", "--panel", PANEL)
+        minor_f = self.f("nit style", file="a.py", line=5, severity="low")
+        minor_f["scenario"] = "minor verbose scenario"
+        minor_f["evidence"] = f"logged at {self.wd}/minor.log"
+        major_f = self.f(f"path leak {self.wd}/raw", file="b.py", line=10, severity="high")
+        major_f["scenario"] = f"reads {self.wd}/secret.json"
+        major_f["evidence"] = f"{self.wd}/trace.txt:10"
+        major_f["suggested_fix"] = "use safe path"
+        self.write("r1-find-bug-hunter.json", [minor_f, major_f])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", f"see {self.wd}/f1")
+        self.run_cmd("resolve", "F2", "--status", "confirmed", "--note", f"see {self.wd}/f2")
+
+        st_p = self.wd / "sanitized.json"
+        self.run_cmd("export-state", "--out", str(st_p), "--cycle", "1", "--max-cycles", "3")
+        raw_text = st_p.read_text()
+        self.assertNotIn(str(self.wd), raw_text)
+        state = json.loads(raw_text)
+        self.assertIn("WORKDIR", state["target"])
+        by_id = {x["id"]: x for x in state["findings"]}
+        self.assertEqual((by_id["F1"]["scenario"], by_id["F1"]["evidence"]), ("", ""))
+        self.assertEqual(by_id["F2"]["scenario"], "reads WORKDIR/secret.json")
+
+        # Exceed MAX_STATE_BYTES (28KB) with large scenario/evidence -> trims & compacts <= 28KB
+        led = self.led()
+        led["findings"][1]["scenario"] = "S" * 16000
+        led["findings"][1]["evidence"] = "E" * 16000
+        (self.wd / "ledger.json").write_text(json.dumps(led, indent=2))
+        cmp_p = self.wd / "compacted.json"
+        out_cmp = self.run_cmd("export-state", "--out", str(cmp_p))
+        self.assertIn("warning: exported state exceeded 28KB", out_cmp)
+        comp_state = json.loads(cmp_p.read_text())
+        self.assertTrue(comp_state.get("state_compacted"))
+        self.assertLessEqual(ledger._compact_bytes(comp_state), ledger.MAX_STATE_BYTES)
+
+        # Exceed HARD_STATE_LIMIT (55KB) with non-compactable titles -> exits with error
+        led["findings"].extend([
+            {
+                **led["findings"][1],
+                "id": f"F{i}",
+                "title": f"title_{i}_" + ("T" * 900),
+                "scenario": "",
+                "evidence": "",
+                "suggested_fix": "",
+                "resolution": "",
+            }
+            for i in range(3, 85)
+        ])
+        (self.wd / "ledger.json").write_text(json.dumps(led, indent=2))
+        with self.assertRaises(SystemExit) as cm:
+            self.run_cmd("export-state", "--out", str(self.wd / "too_big.json"))
+        self.assertIn("exceeds GitHub envelope limit", str(cm.exception))
+
+    def test_import_state_fail_closed_validation(self):
+        wd_empty = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, wd_empty)
+        wd_exist = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, wd_exist)
+        existing_ledger = wd_exist / "ledger.json"
+        existing_ledger.write_text('{"keep": true}\n')
+
+        bad_payloads = [
+            ("list.json", []),
+            ("bad_schema.json", {"schema": 2, "kind": "review", "findings": []}),
+            ("bad_finding_item.json", {"schema": 1, "kind": "review", "findings": ["not-a-dict"]}),
+            ("bad_status.json", {
+                "schema": 1,
+                "kind": "review",
+                "findings": [{"id": "F1", "status": "bogus", "file": "a.py", "title": "t"}],
+            }),
+            ("bad_rejected.json", {
+                "schema": 1,
+                "kind": "review",
+                "findings": [],
+                "rejected_files": {"F2": {"title": "no file key"}},
+            }),
+        ]
+        for fname, payload in bad_payloads:
+            p = self.wd / fname
+            p.write_text(json.dumps(payload))
+            for wd_target in (wd_empty, wd_exist):
+                with self.assertRaises(SystemExit):
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        ledger.main(["import-state", str(wd_target), "--state-json", str(p)])
+            self.assertFalse((wd_empty / "ledger.json").exists())
+            self.assertEqual(existing_ledger.read_text(), '{"keep": true}\n')
 
     def test_guide_finder_signal_survives_confirmed_and_drops_on_reject(self):
         f1 = self.f("uses mktemp", file="a.py", line=10, severity="high")
