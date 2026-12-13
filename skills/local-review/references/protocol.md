@@ -59,6 +59,17 @@ finding ID or the concern the suggested fix collides with.
 `decision` is `uphold` | `amend` | `retract` | `unsure`. `amended` holds the changed
 fields (`severity`, `scenario`, `suggested_fix`, `title`, `line`).
 
+**Verifier** → `rev<R>-verify[-deep].json`, one entry per finding in its packet:
+
+```json
+[{"id": "F4", "verdict": "fixed",
+  "evidence": "store.py:18-24",
+  "note": "Increment moved inside self._lock block."}]
+```
+
+`verdict` is `fixed` | `partially_fixed` | `still_open` | `regressed` | `withdrawn` | `disputed` | `still_rejected`.
+`fixed` and `withdrawn` require non-empty `evidence` (otherwise `ledger.py verify-ingest` downgrades them to `still_open` / `disputed`). See `references/github-loop.md` for the follow-up and GitHub PR watch protocol.
+
 ## Probes
 
 Grep shows where code *is called*; it can't show what the code *does*. When a claim about

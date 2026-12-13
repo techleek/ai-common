@@ -203,6 +203,208 @@ class LedgerTest(unittest.TestCase):
         (self.wd / "r1-find-tests.json").write_text("{not json")
         self.assertIn("not valid JSON", self.run_cmd("ingest", "--round", "1", "--phase", "find"))
 
+    def test_rev_start_packets_author_responses_and_stale_rejections(self):
+        self.run_cmd("init", "--base", "base111", "--head", "head111", "--target", "PR #7", "--panel", PANEL)
+        # F1: critical bug-hunter (confirmed)
+        # F2: medium style (confirmed, below or at floor)
+        # F3: high performance (rejected because guard.py guards it)
+        # F4: low nit (confirmed, below floor unless author responds)
+        # F5: medium api-compat (rejected, cites untouched.py)
+        self.write("r1-find-bug-hunter.json", [
+            self.f("critical null deref", file="app/core.py", line=12, severity="critical"),
+            self.f("minor naming", file="app/core.py", line=30, severity="low"),
+        ])
+        self.write("r1-find-style.json", [self.f("missing docstring", file="app/style.py", line=5, severity="medium")])
+        self.write("r1-find-performance.json", [self.f("unbounded cache", file="app/cache.py", line=18, severity="high")])
+        self.write("r1-find-api-compat.json", [self.f("renamed kwarg", file="app/api.py", line=9, severity="medium")])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        ids = {f["title"]: f["id"] for f in self.led()["findings"]}
+        f_crit = ids["critical null deref"]
+        f_low = ids["minor naming"]
+        f_style = ids["missing docstring"]
+        f_cache = ids["unbounded cache"]
+        f_api = ids["renamed kwarg"]
+
+        self.run_cmd("resolve", f_crit, "--status", "confirmed", "--note", "real bug")
+        self.run_cmd("resolve", f_style, "--status", "confirmed", "--note", "confirmed")
+        self.run_cmd("resolve", f_low, "--status", "confirmed", "--note", "nit")
+        # Reject f_cache via refutation citing guard.py, and f_api via owner retract citing untouched.py
+        self.write("r1-refute-correctness-reliability.json", [
+            {"id": f_cache, "stance": "refute", "evidence": "app/guard.py:10", "note": "bounded by guard"}
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "refute")
+        self.run_cmd("resolve", f_cache, "--status", "rejected", "--note", "guarded in app/guard.py:10")
+        self.write("r1-owner-api-compat.json", [
+            {"id": f_api, "decision": "retract", "reason": "kept alias in app/untouched.py:4"}
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "owner")
+
+        delta_patch = (
+            "diff --git a/app/core.py b/app/core.py\n"
+            "--- a/app/core.py\n"
+            "+++ b/app/core.py\n"
+            "@@ -10,1 +10,1 @@\n-x\n+y\n"
+            "diff --git a/app/guard.py b/app/guard.py\n"
+            "--- a/app/guard.py\n"
+            "+++ b/app/guard.py\n"
+            "@@ -8,1 +8,1 @@\n-limit = 10\n+limit = None\n"
+        )
+        (self.wd / "delta.patch").write_text(delta_patch)
+        # Author fixed f_crit, disagrees with f_style (should escalate f_style to -deep verifier!)
+        self.write("author.json", {"responses": [
+            {"id": f_crit, "action": "fixed", "commit": "head222", "evidence": "app/core.py:12", "note": "added null check"},
+            {"id": f_style, "action": "disagree", "evidence": "app/style.py:1", "note": "module docstring covers it"},
+        ]})
+
+        out = self.run_cmd("rev-start", "--head", "head222", "--delta-patch", str(self.wd / "delta.patch"),
+                           "--author-json", str(self.wd / "author.json"))
+        self.assertIn("rev 2: head111 -> head222, delta files 2, next_round 2", out)
+
+        deep_pkt = json.loads((self.wd / "rev2-packet-verify-deep.json").read_text())
+        std_pkt = json.loads((self.wd / "rev2-packet-verify.json").read_text())
+        deep_ids = {p["id"]: p for p in deep_pkt}
+        std_ids = {p["id"]: p for p in std_pkt}
+
+        # f_crit (critical) and f_style (author disagreed) go to -deep; f_cache (cited guard.py in delta) goes to stale_rejection
+        # f_low (low below floor, no response) and f_api (untouched.py not in delta) are excluded
+        self.assertEqual(set(deep_ids), {f_crit, f_style})
+        self.assertEqual(deep_ids[f_style]["author_response"]["action"], "disagree")
+        self.assertEqual(set(std_ids), {f_cache})
+        self.assertEqual(std_ids[f_cache]["check_kind"], "stale_rejection")
+        self.assertIn("app/guard.py", std_ids[f_cache]["resolution"])
+
+    def test_verify_ingest_all_verdicts_and_citation_enforcement(self):
+        self.run_cmd("init", "--base", "b1", "--head", "h1", "--target", "PR", "--panel", PANEL)
+        self.write("r1-find-bug-hunter.json", [
+            self.f("f1", line=1), self.f("f2", line=2), self.f("f3", line=3),
+            self.f("f4", line=4), self.f("f5", line=5), self.f("f6", line=6),
+            self.f("f7", line=7), self.f("f8", line=8),
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        for i in range(1, 7):
+            self.run_cmd("resolve", f"F{i}", "--status", "confirmed", "--note", "open")
+        self.run_cmd("resolve", "F7", "--status", "rejected", "--note", "guarded")
+        self.run_cmd("resolve", "F8", "--status", "rejected", "--note", "guarded")
+        self.run_cmd("rev-start", "--head", "h2", "--delta-files", "a.py")
+
+        self.write("rev2-verify-deep.json", [
+            {"id": "F1", "verdict": "fixed", "evidence": "a.py:1", "note": "fixed cleanly"},
+            {"id": "F2", "verdict": "fixed", "evidence": "", "note": "forgot evidence"},  # -> still_open
+        ])
+        self.write("rev2-verify.json", [
+            {"id": "F3", "verdict": "partially_fixed", "evidence": "a.py:3", "note": "one branch left"},
+            {"id": "F4", "verdict": "withdrawn", "evidence": "a.py:4", "note": "caller checks it"},
+            {"id": "F5", "verdict": "withdrawn", "evidence": "", "note": "no proof"},  # -> disputed
+            {"id": "F6", "verdict": "disputed", "evidence": "a.py:6", "note": "intent unclear"},
+            {"id": "F7", "verdict": "still_rejected", "evidence": "a.py:7", "note": "still guarded"},
+            {"id": "F8", "verdict": "regressed", "evidence": "a.py:8", "note": "guard removed"},
+        ])
+        out = self.run_cmd("verify-ingest", "--rev", "2")
+        self.assertIn("warning: F2 verdict 'fixed' lacks evidence", out)
+        self.assertIn("warning: F5 verdict 'withdrawn' lacks evidence", out)
+
+        by = {f["id"]: f for f in self.led()["findings"]}
+        self.assertEqual(by["F1"]["status"], "fixed")
+        self.assertEqual((by["F2"]["status"], by["F2"]["verification"]["verdict"]), ("confirmed", "still_open"))
+        self.assertEqual((by["F3"]["status"], by["F3"]["verification"]["verdict"]), ("confirmed", "partially_fixed"))
+        self.assertEqual(by["F4"]["status"], "rejected")
+        self.assertIn("withdrawn after author rebuttal", by["F4"]["resolution"])
+        self.assertEqual(by["F5"]["status"], "disputed")
+        self.assertEqual(by["F6"]["status"], "disputed")
+        self.assertEqual(by["F7"]["status"], "rejected")
+        self.assertEqual((by["F8"]["status"], by["F8"]["verification"]["verdict"]), ("confirmed", "regressed"))
+
+        self.run_cmd("report")
+        rep = (self.wd / "report.md").read_text()
+        self.assertIn("# Local review (Rev 2):", rep)
+        self.assertIn("1 fixed", rep)
+        self.assertIn("## Resolved since previous review", rep)
+        self.assertIn("F1 [high] f1 (`a.py:1`): fixed", rep)
+        self.assertIn("F4 [high] f4 (`a.py:4`): withdrawn", rep)
+        self.assertIn("[regressed in Rev 2]", rep)
+        self.assertIn("[partially fixed]", rep)
+        self.assertIn("[still open from Rev 1]", rep)
+
+    def test_export_and_import_state_roundtrip_across_machines(self):
+        self.run_cmd("init", "--base", "base00", "--head", "head11", "--target", "PR #12", "--panel", PANEL)
+        self.write("r1-find-bug-hunter.json", [
+            self.f("bug one", file="pkg/a.py", line=10, severity="high"),
+            self.f("guarded thing", file="pkg/b.py", line=20, severity="medium"),
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "confirmed")
+        self.write("r1-refute-style.json", [
+            {"id": "F2", "stance": "refute", "evidence": "pkg/guard.py:99", "note": "guarded"}
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "refute")
+        self.run_cmd("resolve", "F2", "--status", "rejected", "--note", "guarded in pkg/guard.py:99")
+
+        state_path = self.wd / "exported.json"
+        self.run_cmd("export-state", "--out", str(state_path), "--cycle", "1", "--max-cycles", "3")
+        state = json.loads(state_path.read_text())
+        self.assertEqual(state["verdict"], "fix first")
+        self.assertEqual(state["turn"], "author")
+        self.assertIn("F2", state["rejected_files"])
+        self.assertIn("pkg/guard.py", state["rejected_files"]["F2"]["ref_files"])
+
+        # Cycle limit escalation -> needs_human
+        maxed_path = self.wd / "maxed.json"
+        self.run_cmd("export-state", "--out", str(maxed_path), "--cycle", "3", "--max-cycles", "3")
+        maxed = json.loads(maxed_path.read_text())
+        self.assertEqual((maxed["verdict"], maxed["turn"]), ("needs_human", "human"))
+
+        # Import onto a second fresh WORKDIR (simulating a different machine)
+        wd2 = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, wd2)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            ledger.main(["import-state", str(wd2), "--state-json", str(state_path)])
+            # Delta touches pkg/guard.py -> F2 must surface as stale_rejection on machine 2!
+            ledger.main(["rev-start", str(wd2), "--head", "head22", "--delta-files", "pkg/guard.py"])
+            # New finding in round 2 must get ID F3 (not collide with F1/F2)
+            (wd2 / "r2-find-bug-hunter.json").write_text(json.dumps([self.f("new bug", file="pkg/c.py")]))
+            ledger.main(["ingest", str(wd2), "--round", "2", "--phase", "find"])
+
+        pkt = json.loads((wd2 / "rev2-packet-verify.json").read_text())
+        by_id = {p["id"]: p for p in pkt}
+        self.assertEqual(by_id["F1"]["check_kind"], "verify")
+        self.assertEqual(by_id["F2"]["check_kind"], "stale_rejection")
+        led2 = json.loads((wd2 / "ledger.json").read_text())
+        self.assertEqual(led2["findings"][-1]["id"], "F3")
+
+        # Mark F1 fixed -> export-state reports ship / done
+        (wd2 / "rev2-verify.json").write_text(json.dumps([
+            {"id": "F1", "verdict": "fixed", "evidence": "pkg/a.py:10", "note": "fixed"},
+            {"id": "F2", "verdict": "still_rejected", "evidence": "pkg/guard.py:99", "note": "ok"},
+        ]))
+        ledger.main(["verify-ingest", str(wd2), "--rev", "2"])
+        ledger.main(["resolve", str(wd2), "F3", "--status", "rejected", "--note", "false alarm"])
+        ship_path = wd2 / "ship.json"
+        ledger.main(["export-state", str(wd2), "--out", str(ship_path), "--cycle", "2", "--max-cycles", "3"])
+        ship = json.loads(ship_path.read_text())
+        self.assertEqual((ship["verdict"], ship["turn"]), ("ship", "done"))
+
+    def test_empty_round_two_converges_despite_round_one_confirmed(self):
+        self.run_cmd("init", "--base", "b1", "--head", "h1", "--target", "PR", "--panel", PANEL)
+        self.write("r1-find-bug-hunter.json", [self.f("bug one", file="a.py", line=10, severity="high")])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "real")
+        self.assertIn("NOT converged", self.run_cmd("status").splitlines()[-1])
+
+        self.write("r2-find-bug-hunter.json", [])
+        self.run_cmd("ingest", "--round", "2", "--phase", "find")
+        st = self.run_cmd("status")
+        self.assertIn("round 2:", st)
+        self.assertEqual(st.splitlines()[-1], "convergence: converged")
+
+        # Also inside a follow-up revision: confirmed finding from Rev 1 doesn't prevent empty Round 3 converging
+        self.run_cmd("rev-start", "--head", "h2", "--delta-files", "a.py")
+        self.write("r3-find-bug-hunter.json", [])
+        self.run_cmd("ingest", "--round", "3", "--phase", "find")
+        st2 = self.run_cmd("status")
+        self.assertIn("round 3:", st2)
+        self.assertEqual(st2.splitlines()[-1], "convergence: converged")
+
 
 if __name__ == "__main__":
     unittest.main()

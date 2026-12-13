@@ -1,6 +1,6 @@
 ---
 name: local-review
-description: Adversarial multi-agent code review of local changes. Fresh finder subagents each attack the diff from one angle (concurrency, correctness/reliability, bug hunting, security, performance, API/compat, tests, maintainability/prose, style/best practice). Routed refuter subagents from other angles try to knock each finding down, angle owners are called in only for contested findings, and a planner resolves competing advice and runs incremental rounds until the findings converge. Use whenever the user asks for /local-review, a "deep", "thorough", "adversarial" or "multi-angle" review, wants a diff, branch, commit range, PR or files reviewed before pushing or merging, or wants findings cross-checked rather than a quick skim. Works in Claude Code and other agent tools; degrades to sequential passes where subagents aren't available.
+description: Adversarial multi-agent code review of local changes. Fresh finder subagents each attack the diff from one angle (concurrency, correctness/reliability, bug hunting, security, performance, API/compat, tests, maintainability/prose, style/best practice). Routed refuter subagents from other angles try to knock each finding down, angle owners are called in only for contested findings, and a planner resolves competing advice and runs incremental rounds until the findings converge. Supports incremental follow-up reviews after new commits and GitHub PR watch loops with address-feedback. Use whenever the user asks for /local-review, a "deep", "thorough", "adversarial" or "multi-angle" review, wants a diff, branch, commit range, PR or files reviewed before pushing or merging, or wants findings cross-checked rather than a quick skim. Works in Claude Code and other agent tools; degrades to sequential passes where subagents aren't available.
 ---
 
 # Local review: adversarial, multi-angle, convergent
@@ -48,7 +48,7 @@ support, file access, missing Python).
 
 ## Invocation
 
-`/local-review [target] [--angles a,b,...] [--rounds N] [--quick] [--min-severity low|medium|high] [--budget low|normal|high]`
+`/local-review [target] [--angles a,b,...] [--rounds N] [--quick] [--min-severity low|medium|high] [--budget low|normal|high] [--followup [WORKDIR]] [--watch] [--pr <N|URL>] [--max-cycles N] [--wait-for author|push|any] [--allow-users u1,u2]`
 
 - **target**: nothing (default) = uncommitted changes, including untracked files, plus
   the commits on this branch since it left the default branch. Otherwise a commit range
@@ -59,6 +59,14 @@ support, file access, missing Python).
 - `--rounds`: maximum number of rounds. Default 3.
 - `--min-severity`: the threshold for full refutation and for convergence. Default `medium`.
 - `--budget`: shifts the model tiers (`references/runtime.md`). Default `normal`.
+- `--followup [WORKDIR]`: incremental follow-up review reusing `WORKDIR` (or PR comment state)
+  to verify open findings, check author rebuttals/stale rejections, and hunt bugs only in `prev_head..HEAD`.
+- `--watch`, `--pr <N|URL>`, `--max-cycles N`, `--wait-for author|push|any`, `--allow-users u1,u2`:
+  GitHub PR sync and cross-machine author↔reviewer watch loop (`--watch` auto-detects the current branch's PR when `--pr` is omitted; pass `--pr <N|URL>` to target any PR; `--max-cycles` defaults to 3).
+
+**When `--followup`, `--pr`, or `--watch` is passed**, read `references/github-loop.md` first and
+follow it using `scripts/gh_bridge.py` and `scripts/ledger.py`. For normal local reviews, continue
+with Step 0 below.
 
 `SKILL_DIR` below means the directory this file is in. Its location depends on
 the tool, e.g. `~/.claude/skills/local-review` or `~/.agents/skills/local-review`.

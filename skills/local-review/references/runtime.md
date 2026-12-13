@@ -13,6 +13,8 @@ Spend capability where judgment is hard, and save it where the task is narrow.
 | Refuter | standard | medium | Checking a specific cited claim is narrower than finding one |
 | Refuter of a `-deep` packet (critical findings; concurrency or security findings ≥ high) | **deep** | high | A wrong refutation of a serious bug costs the most; everything else is a narrow check |
 | Arbiter | **deep** | high | Settles what owners and refuters couldn't; keeps that work out of the planner's context |
+| Verifier | standard | medium | Checking whether an explicit fix or rebuttal resolves a cited finding is narrower than open-ended finding |
+| Verifier (`-deep` packet) | **deep** | high | Re-checking critical findings, high concurrency/security items, or `disagree` author rebuttals |
 | Low-severity batch judge | fast | low | Nits and low items; cheap to be wrong |
 | Owner | **deep** | high | Contested findings are, by definition, the hard ones |
 
@@ -21,9 +23,12 @@ may go over to finish a probe or a proof it has started, and says so in its repl
 - Finder: about 40 tool calls. Stop when the checklist for your angle is covered; don't
   re-read the whole repo.
 - Refuter: about 5 tool calls per finding. You verify one cited claim; you don't re-review the code.
+- Verifier: about 5–8 tool calls per finding.
 - Owner: about 8 tool calls per finding.
 - Sibling hunt (round ≥ 2): **one** finder, from the angle that found the original, at the
   finding's tier, focused on the named pattern. Not one per angle.
+
+**Waiting on remote peers (`--watch`).** When watching a GitHub PR with `scripts/gh_bridge.py wait`, run it as a single blocking call (no prompt polling loops) and always pass `--state-file WORKDIR/wait.json` so timeouts resume with cached ETags and zero lost state. Size `--timeout` slightly below the active tool's shell command timeout (`540` with a 600s timeout in Claude Code, `540` in Antigravity where background tasks wake automatically on exit, or `110`–`240` in Codex CLI/IDE and OpenCode where shell timeouts are shorter). Handle its exit code: `0` = wake up, `2` = timeout (re-run wait if still within session budget), `3` = terminal `ship`/`needs_human`/closed PR (stop). This burns zero LLM tokens while waiting.
 
 **Why finders read code themselves.** Delegating code reading to cheaper helpers looks
 tempting, but in Claude Code subagents can't start subagents, and a finder that reasons over
@@ -67,6 +72,7 @@ whichever the user's session already uses, rather than mixing providers.
 | **Codex** (CLI/IDE) | Model picker or `codex --model gpt-6.2-sol`; effort via `model_reasoning_effort` (`low`/`medium`/`high`/`xhigh`) in `~/.codex/config.toml` or a profile |
 | **Antigravity** (agy) | Model selector plus Low/Medium/High thinking; subagent tiers `pro` / `flash` / `inherit` |
 | **Gemini CLI** | `--model` / `/model` with the Google names above |
+| **OpenCode** | Reads `~/.agents/skills/`; per-agent model/effort controls if configured, else inherits the session model |
 
 Effort per tier: deep → high, standard → medium, fast → low (see the role table).
 
@@ -83,6 +89,9 @@ Notes:
   deep → `pro` (Neon), standard → `inherit` when the session runs Hydrogen (else `pro`),
   fast → `flash`. Claude models in Antigravity may need an admin to enable
   them and use a separate quota. If one is refused, use the Gemini equivalent.
+- **OpenCode**: discovers shared skills from `~/.agents/skills/`. If your OpenCode setup
+  supports subagent model overrides, map deep/standard/fast from your provider; otherwise
+  workers inherit the active session model and still follow the role briefs.
 - **Any other tool**: use whatever per-agent model and reasoning-effort controls the
   spawn mechanism offers. If models can't be set per worker, everything inherits
   the session model. Keep the role briefs anyway, and add one line to the report
