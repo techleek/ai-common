@@ -107,6 +107,16 @@ def line(f: dict) -> str:
     return f"{f['id']} [{f['status']}/{f['severity']}] {f['file']}:{f.get('line', '?')} {f['title']} ({', '.join(f['angles'])})"
 
 
+def evidence_text(ev) -> str:
+    if ev is None:
+        return ""
+    if isinstance(ev, str):
+        return ev.strip()
+    if isinstance(ev, list):
+        return "; ".join(t for x in ev if (t := evidence_text(x)))
+    return str(ev).strip()
+
+
 def normalize_guide_signals(raw_guide) -> list[dict]:
     if not raw_guide:
         return []
@@ -160,6 +170,8 @@ def _signal_survives(f: dict, sig: dict) -> bool:
         return st == "confirmed"
     if src == "refute":
         if act in ("clarify", "dispute", "supersede"):
+            if owner_dec == "uphold":
+                return False
             if sig.get("stance") == "refute":
                 return st == "rejected" or owner_dec == "amend"
             if sig.get("stance") == "conflict":
@@ -169,8 +181,9 @@ def _signal_survives(f: dict, sig: dict) -> bool:
             return sig.get("stance") == "endorse" and st == "confirmed"
         return False
     if src == "owner":
+        sig_dec = sig.get("decision") or owner_dec
         if act in ("clarify", "dispute", "supersede"):
-            return owner_dec in ("retract", "amend", "uphold") and st in ("rejected", "confirmed")
+            return sig_dec in ("retract", "amend", "uphold") and st in ("rejected", "confirmed")
         if act in ("propose", "corroborate"):
             return st == "confirmed"
         return False
@@ -190,6 +203,8 @@ def sync_guide_proposals(led: dict) -> None:
     led.setdefault("next_guide_id", 1)
     proposals = led.setdefault("guide_proposals", [])
     groups: dict[str, dict] = {}
+    finding_survivors: list[tuple[dict, list[dict]]] = []
+    global_explicit_targets: set[str] = set()
 
     for f in led.get("findings", []):
         if f.get("status") == "merged":
@@ -198,17 +213,21 @@ def sync_guide_proposals(led: dict) -> None:
         for sig in f.get("guide_signals", []):
             if _signal_survives(f, sig):
                 surviving.append(sig)
+                if sig.get("target"):
+                    global_explicit_targets.add(sig["target"].upper())
+        finding_survivors.append((f, surviving))
 
-        # Auto-corroborate existing agent-context [F-NNN] citations on confirmed findings.
+    for f, surviving in finding_survivors:
+        # Auto-corroborate existing agent-context [F-NNN] citations on confirmed findings,
+        # unless any surviving explicit signal across findings already targets that F-NNN.
         if f.get("status") == "confirmed":
-            explicit_targets = {s["target"].upper() for s in surviving if s.get("target")}
             seen_fids: list[str] = []
-            for fid in CTX_FACT_RE.findall(f.get("evidence") or ""):
+            for fid in CTX_FACT_RE.findall(evidence_text(f.get("evidence"))):
                 fid_up = fid.upper()
                 if fid_up not in seen_fids:
                     seen_fids.append(fid_up)
             for fid_up in seen_fids:
-                if fid_up in explicit_targets:
+                if fid_up in global_explicit_targets:
                     continue
                 surviving.append({
                     "action": "corroborate",
@@ -329,7 +348,7 @@ def ingest_find(wd: Path, led: dict, rnd: int) -> None:
                     for s in normalize_guide_signals(raw.get("guide"))]
             f = {"title": raw["title"].strip(), "file": raw["file"], "line": raw.get("line"),
                  "severity": sev(raw.get("severity")), "scenario": raw.get("scenario", ""),
-                 "evidence": raw.get("evidence", ""), "suggested_fix": raw.get("suggested_fix", "")}
+                 "evidence": evidence_text(raw.get("evidence")), "suggested_fix": raw.get("suggested_fix", "")}
             dup = next((g for g in led["findings"] if g["round_found"] == rnd and g["status"] != "merged"
                         and same_issue(f, g, angle, g["angles"])), None)
             if dup:
@@ -337,9 +356,9 @@ def ingest_find(wd: Path, led: dict, rnd: int) -> None:
                     dup["angles"].append(angle)
                 if SEV[f["severity"]] > SEV[dup["severity"]]:
                     dup["severity"] = f["severity"]
-                ev = (f.get("evidence") or "").strip()
+                ev = evidence_text(f.get("evidence"))
                 if ev:
-                    cur = (dup.get("evidence") or "").strip()
+                    cur = evidence_text(dup.get("evidence"))
                     dup["evidence"] = ev if not cur else (cur if ev in cur else f"{cur}; {ev}")
                 _append_unique_signals(dup.setdefault("guide_signals", []), sigs)
                 merged += 1
@@ -362,10 +381,11 @@ def ingest_refute(wd: Path, led: dict, rnd: int) -> None:
             if not f:
                 continue
             stance = (v.get("stance") or "abstain").lower()
-            if stance in ("refute", "endorse", "conflict") and not (v.get("evidence") or "").strip():
+            ev = evidence_text(v.get("evidence"))
+            if stance in ("refute", "endorse", "conflict") and not ev:
                 stance = "abstain"  # a stance without a citation does not count
             f["xref"].append({"by": judge, "stance": stance, "note": v.get("note", ""),
-                              "evidence": v.get("evidence", ""), "severity_adjust": v.get("severity_adjust"),
+                              "evidence": ev, "severity_adjust": v.get("severity_adjust"),
                               "conflicts_with": v.get("conflicts_with")})
             if stance != "abstain" and v.get("guide"):
                 sigs = [s | {"source": "refute", "by": judge, "stance": stance, "round": rnd}
@@ -547,9 +567,9 @@ def cmd_merge(a) -> None:
     if SEV[dup["severity"]] > SEV[keep["severity"]]:
         keep["severity"] = dup["severity"]
     keep["xref"] += dup["xref"]
-    ev = (dup.get("evidence") or "").strip()
+    ev = evidence_text(dup.get("evidence"))
     if ev:
-        cur = (keep.get("evidence") or "").strip()
+        cur = evidence_text(keep.get("evidence"))
         keep["evidence"] = ev if not cur else (cur if ev in cur else f"{cur}; {ev}")
     _append_unique_signals(keep.setdefault("guide_signals", []), dup.get("guide_signals", []))
     dup["status"], dup["resolution"] = "merged", a.into
@@ -564,6 +584,17 @@ def cmd_panel(a) -> None:
     led["panel"] = [p.strip() for p in a.set.split(",") if p.strip()]
     save(wd, led)
     print(f"panel: {', '.join(led['panel'])}")
+
+
+def _validate_guide_fields(action: str, scope: str, target: str, rule: str, *, verb: str) -> None:
+    if action not in GUIDE_ACTIONS:
+        sys.exit(f"guide {verb} invalid action {action!r}")
+    if scope not in GUIDE_SCOPES:
+        sys.exit(f"guide {verb} invalid scope {scope!r}")
+    if not target:
+        sys.exit(f"guide {verb} requires --target")
+    if action != "corroborate" and not rule:
+        sys.exit(f"guide {verb} --action {action} requires --rule")
 
 
 def cmd_guide(a) -> None:
@@ -588,11 +619,8 @@ def cmd_guide(a) -> None:
         target = (a.target or "").strip()
         if action == "propose" and not target:
             target = "style"
-        if not target:
-            sys.exit("guide add requires --target")
         rule = (a.rule or "").strip()
-        if action != "corroborate" and not rule:
-            sys.exit(f"guide add --action {action} requires --rule")
+        _validate_guide_fields(action, scope, target, rule, verb="add")
         fids = [x.strip() for x in (a.findings or "").split(",") if x.strip()]
         gid = f"G{led['next_guide_id']}"
         led["next_guide_id"] += 1
@@ -626,10 +654,15 @@ def cmd_guide(a) -> None:
         sys.exit(f"no guide proposal {a.id}")
 
     if a.guide_cmd == "edit":
+        cand = dict(g)
         for attr in ("action", "scope", "target", "title", "rule", "why", "evidence", "tradeoff"):
             val = getattr(a, attr, None)
             if val is not None:
-                g[attr] = val.strip().lower() if attr in ("action", "scope") else val.strip()
+                cand[attr] = val.strip().lower() if attr in ("action", "scope") else val.strip()
+        if cand["action"] == "propose" and not cand["target"]:
+            cand["target"] = "style"
+        _validate_guide_fields(cand["action"], cand["scope"], cand["target"], cand["rule"], verb="edit")
+        g.update(cand)
         g["manual_edit"] = True
         save(wd, led)
         print(guide_line(g))
@@ -703,7 +736,7 @@ def cmd_report(a) -> None:
                 f"*Found by:* {', '.join(f['angles'])}" + (f"; *endorsed by:* {', '.join(endorsed)}" if endorsed else "")
                 + ({"uphold": "; *upheld by owner over refutation*", "amend": "; *amended by owner after refutation*"}
                    .get((f.get("owner") or {}).get("decision"), "")),
-                "", f["scenario"], "", f"**Evidence:** {f['evidence']}", f"**Fix:** {f['suggested_fix']}", ""]
+                "", f["scenario"], "", f"**Evidence:** {evidence_text(f.get('evidence'))}", f"**Fix:** {f['suggested_fix']}", ""]
     if not major:
         out += ["None at medium or above.", ""]
     if minor:  # one line each: lows and nits are worth listing, not worth a page
@@ -719,36 +752,43 @@ def cmd_report(a) -> None:
     out += [f"- **{f['title']}** (`{f['file']}:{f.get('line', '?')}`): {f.get('resolution') or ''}" for f in disp] or ["None."]
     out += ["", "## Style & best-practice guide updates"]
     guides = [g for g in led.get("guide_proposals", []) if g["status"] == "proposed"]
-    if not guides:
+    applied = [g for g in led.get("guide_proposals", []) if g["status"] == "applied"]
+    if not guides and not applied:
         out += ["None."]
     else:
-        out += ["*Proposed from converged findings; nothing has been modified or submitted yet.*"]
-        for scope_key, heading in (("repo", "### Repo guide"), ("shared", "### Shared guide (`ai-common`)")):
-            scoped = [g for g in guides if g["scope"] == scope_key]
-            if not scoped:
-                continue
-            out += ["", heading]
-            for g in scoped:
-                parts = [f"- **{g['id']}** `[{g['action']} -> {g['target']}]`"]
-                if g.get("title"):
-                    parts.append(f"**{g['title']}**")
-                meta_bits = []
-                if g.get("finding_ids"):
-                    meta_bits.append(f"from {', '.join(g['finding_ids'])}")
-                if g.get("tradeoff"):
-                    meta_bits.append(f"trade-off: {g['tradeoff']}")
-                if meta_bits:
-                    parts.append(f"({'; '.join(meta_bits)})")
-                head = " ".join(parts)
-                body_bits = []
-                if g.get("rule"):
-                    body_bits.append(g["rule"].strip())
-                if g.get("why"):
-                    why_txt = g["why"].strip()
-                    if not why_txt.startswith("*Why:*"):
-                        why_txt = f"*Why:* {why_txt}"
-                    body_bits.append(why_txt)
-                out.append(f"{head}: {' '.join(body_bits)}" if body_bits else head)
+        if guides:
+            out += ["*Pending proposals from converged findings; the items listed below have not been modified or submitted yet.*"]
+            for scope_key, heading in (("repo", "### Repo guide"), ("shared", "### Shared guide (`ai-common`)")):
+                scoped = [g for g in guides if g["scope"] == scope_key]
+                if not scoped:
+                    continue
+                out += ["", heading]
+                for g in scoped:
+                    parts = [f"- **{g['id']}** `[{g['action']} -> {g['target']}]`"]
+                    if g.get("title"):
+                        parts.append(f"**{g['title']}**")
+                    meta_bits = []
+                    if g.get("finding_ids"):
+                        meta_bits.append(f"from {', '.join(g['finding_ids'])}")
+                    if g.get("tradeoff"):
+                        meta_bits.append(f"trade-off: {g['tradeoff']}")
+                    if meta_bits:
+                        parts.append(f"({'; '.join(meta_bits)})")
+                    head = " ".join(parts)
+                    body_bits = []
+                    if g.get("rule"):
+                        body_bits.append(g["rule"].strip())
+                    if g.get("why"):
+                        why_txt = g["why"].strip()
+                        if not why_txt.startswith("*Why:*"):
+                            why_txt = f"*Why:* {why_txt}"
+                        body_bits.append(why_txt)
+                    out.append(f"{head}: {' '.join(body_bits)}" if body_bits else head)
+        if applied:
+            out += ["", "### Already applied"] if guides else ["### Already applied"]
+            for g in applied:
+                note = f" ({g['applied_note']})" if g.get("applied_note") else ""
+                out.append(f"- **{g['id']}** `[{g['action']} -> {g['target']}]`{note}")
     out += ["", "## Rejected / retracted", f"<details><summary>{len(rej)} findings considered and dropped</summary>", ""]
     for f in rej:
         why = (f"retracted by owner: {f['owner']['reason']}" if f.get("owner") and f["owner"]["decision"] == "retract"

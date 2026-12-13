@@ -265,14 +265,16 @@ class LedgerTest(unittest.TestCase):
         self.write("r1-find-style.json", [f1])
         self.write("r1-find-concurrency.json", [f2, f3])
         self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        by_file = {f["file"]: f["id"] for f in self.led()["findings"]}
+        cli_id, store_id, net_id = by_file["cli.py"], by_file["store.py"], by_file["net.py"]
         self.run_cmd("route", "--round", "1")
 
-        # F1 refuted WITH citation and clarify -> owner retracts (stands -> survives)
-        # F2 refuted WITHOUT citation (abstain -> refuter guide ignored) + refuted WITH citation -> owner upholds unmodified (dropped)
-        # F3 refuted -> owner unsure (dropped until resolved)
+        # cli.py refuted WITH citation and clarify -> owner retracts (stands -> survives)
+        # store.py refuted WITHOUT citation (abstain -> refuter guide ignored) + refuted WITH citation -> owner upholds unmodified (dropped)
+        # net.py refuted -> owner unsure (dropped until resolved)
         self.write("r1-refute-correctness-reliability.json", [
             {
-                "id": "F1",
+                "id": cli_id,
                 "stance": "refute",
                 "evidence": "cli.py:12 --json stdout",
                 "note": "intentional CLI output",
@@ -284,14 +286,14 @@ class LedgerTest(unittest.TestCase):
                 },
             },
             {
-                "id": "F2",
+                "id": store_id,
                 "stance": "refute",
                 "evidence": "",  # uncited -> abstain! guide must be ignored
                 "note": "looks fine",
                 "guide": {"action": "dispute", "scope": "repo", "target": "F-009", "rule": "ignore me"},
             },
             {
-                "id": "F3",
+                "id": net_id,
                 "stance": "refute",
                 "evidence": "net.py:5",
                 "note": "maybe intended",
@@ -299,7 +301,7 @@ class LedgerTest(unittest.TestCase):
         ])
         self.write("r1-refute-bug-hunter.json", [
             {
-                "id": "F2",
+                "id": store_id,
                 "stance": "refute",
                 "evidence": "store.py:40",
                 "note": "thought lock covered it",
@@ -309,11 +311,11 @@ class LedgerTest(unittest.TestCase):
         self.run_cmd("ingest", "--round", "1", "--phase", "refute")
         self.run_cmd("triage", "--round", "1")
 
-        self.write("r1-owner-style.json", [{"id": "F1", "decision": "retract", "reason": "intentional stdout"}])
+        self.write("r1-owner-style.json", [{"id": cli_id, "decision": "retract", "reason": "intentional stdout"}])
         self.write("r1-owner-concurrency.json", [
-            {"id": "F2", "decision": "uphold", "reason": "lock is wrong line"},
+            {"id": store_id, "decision": "uphold", "reason": "lock is wrong line"},
             {
-                "id": "F3",
+                "id": net_id,
                 "decision": "unsure",
                 "reason": "needs product input",
                 "guide": {"action": "clarify", "scope": "repo", "target": "F-011", "rule": "wait until resolved"},
@@ -323,15 +325,17 @@ class LedgerTest(unittest.TestCase):
 
         proposed = [g for g in self.led()["guide_proposals"] if g["status"] == "proposed"]
         self.assertEqual([(g["action"], g["target"]) for g in proposed], [("clarify", "house.md#HOUSE-1")])
+        self.assertEqual(proposed[0]["finding_ids"], [cli_id])
 
         # Now test owner amend: refuter clarify on F4 stands when owner amends
         f4 = self.f("missing annotation", file="api.py", line=8, severity="medium")
         self.write("r2-find-style.json", [f4])
         self.run_cmd("ingest", "--round", "2", "--phase", "find")
+        api_id = next(f["id"] for f in self.led()["findings"] if f["file"] == "api.py")
         self.run_cmd("route", "--round", "2")
         self.write("r2-refute-correctness-reliability.json", [
             {
-                "id": "F4",
+                "id": api_id,
                 "stance": "refute",
                 "evidence": "api.py:8 private helper",
                 "note": "private function",
@@ -347,7 +351,7 @@ class LedgerTest(unittest.TestCase):
         self.run_cmd("triage", "--round", "2")
         self.write("r2-owner-style.json", [
             {
-                "id": "F4",
+                "id": api_id,
                 "decision": "amend",
                 "reason": "scope to exported functions",
                 "amended": {"severity": "low"},
@@ -450,6 +454,108 @@ class LedgerTest(unittest.TestCase):
         self.run_cmd("guide", "mark-applied", "G1", "--note", "ctx #42")
         self.assertNotIn("G1", self.run_cmd("guide", "list"))
         self.assertIn("G1 [applied", self.run_cmd("guide", "list", "--all"))
+
+        # Partial approval report scopes pending line and shows Already applied
+        self.run_cmd("report")
+        partial_rep = (self.wd / "report.md").read_text()
+        self.assertIn("the items listed below have not been modified", partial_rep)
+        self.assertIn("### Already applied", partial_rep)
+        self.assertIn("**G1** `[propose -> concurrency]` (ctx #42)", partial_rep)
+        self.assertIn("**G2** `[propose -> python]`", partial_rep)
+
+        # Full approval report does not deny changes or fall back to None.
+        self.run_cmd("guide", "mark-applied", "G2", "--note", "PR #99")
+        self.run_cmd("report")
+        full_rep = (self.wd / "report.md").read_text()
+        self.assertNotIn("have not been modified", full_rep)
+        self.assertIn("### Already applied", full_rep)
+        self.assertIn("**G2** `[propose -> python]` (PR #99)", full_rep)
+
+    def test_guide_edit_validates_action_requirements(self):
+        self.run_cmd("guide", "add", "--action", "corroborate", "--scope", "repo",
+                     "--target", "F-006", "--title", "Corroborate F-006")
+        with self.assertRaises(SystemExit):
+            self.run_cmd("guide", "edit", "G1", "--action", "supersede")
+        g1 = self.led()["guide_proposals"][0]
+        self.assertEqual(g1["action"], "corroborate")
+        self.assertFalse(g1["manual_edit"])
+
+    def test_array_evidence_normalizes_cleanly(self):
+        f1 = self.f("array evidence", file="a.py", line=10, severity="high")
+        f1["evidence"] = ["a.py:10", "violates F-006"]
+        f2 = self.f("array evidence dup", file="a.py", line=10, severity="high")
+        f2["evidence"] = ["a.py:10", "second ref"]
+        self.write("r1-find-style.json", [f1])
+        self.write("r1-find-bug-hunter.json", [f2])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "ok")
+        self.run_cmd("report")
+        proposals = [g for g in self.led()["guide_proposals"] if g["status"] == "proposed"]
+        self.assertEqual([(g["action"], g["target"]) for g in proposals], [("corroborate", "F-006")])
+
+    def test_explicit_dispute_suppresses_auto_corroborate_across_findings(self):
+        f1 = self.f("cites F-006", file="a.py", line=10, severity="medium")
+        f1["evidence"] = "a.py:10 per F-006"
+        f2 = self.f("disputes F-006", file="b.py", line=20, severity="medium")
+        f2["evidence"] = "b.py:20"
+        f2["guide"] = {"action": "dispute", "scope": "repo", "target": "F-006", "rule": "F-006 is obsolete"}
+        self.write("r1-find-quality.json", [f1, f2])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "ok")
+        self.run_cmd("resolve", "F2", "--status", "confirmed", "--note", "ok")
+        proposals = [g for g in self.led()["guide_proposals"] if g["status"] == "proposed"]
+        self.assertEqual([(g["action"], g["target"]) for g in proposals], [("dispute", "F-006")])
+
+    def test_conflict_signal_dropped_when_owner_upholds_unmodified(self):
+        f1 = self.f("cache check", file="store.py", line=12, severity="high")
+        self.write("r1-find-concurrency.json", [f1])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("route", "--round", "1")
+        self.write("r1-refute-correctness-reliability.json", [
+            {"id": "F1", "stance": "refute", "evidence": "store.py:12", "note": "guarded"},
+        ])
+        self.write("r1-refute-bug-hunter.json", [
+            {
+                "id": "F1",
+                "stance": "conflict",
+                "evidence": "store.py:15",
+                "note": "lock hurts throughput",
+                "conflicts_with": "performance",
+                "guide": {"action": "dispute", "scope": "repo", "target": "F-012", "rule": "drop on uphold"},
+            },
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "refute")
+        self.run_cmd("triage", "--round", "1")
+        self.write("r1-owner-concurrency.json", [{"id": "F1", "decision": "uphold", "reason": "lock is missing"}])
+        self.run_cmd("ingest", "--round", "1", "--phase", "owner")
+        self.assertEqual([g for g in self.led()["guide_proposals"] if g["status"] == "proposed"], [])
+
+    def test_merge_preserves_copied_owner_clarification(self):
+        f1 = self.f("independent confirm", file="x.py", line=10, severity="high")
+        f2 = self.f("owner amended dup", file="y.py", line=20, severity="high")
+        self.write("r1-find-bug-hunter.json", [f1])
+        self.write("r1-find-style.json", [f2])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("route", "--round", "1")
+        self.write("r1-refute-correctness-reliability.json", [
+            {"id": "F1", "stance": "endorse", "evidence": "x.py:10"},
+            {"id": "F2", "stance": "refute", "evidence": "y.py:20", "note": "edge case"},
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "refute")
+        self.run_cmd("triage", "--round", "1")
+        self.write("r1-owner-style.json", [
+            {
+                "id": "F2",
+                "decision": "amend",
+                "reason": "narrow scope",
+                "amended": {"severity": "medium"},
+                "guide": {"action": "clarify", "scope": "repo", "target": "house.md#HOUSE-1", "rule": "Only apply to lib code"},
+            }
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "owner")
+        self.run_cmd("merge", "F2", "--into", "F1")
+        proposals = [g for g in self.led()["guide_proposals"] if g["status"] == "proposed"]
+        self.assertEqual([(g["action"], g["target"]) for g in proposals], [("clarify", "house.md#HOUSE-1")])
 
 
 if __name__ == "__main__":

@@ -371,6 +371,268 @@ class GuideTest(unittest.TestCase):
         self.assertIn("### GO-1 Check errors", (wt / "skills/local-review/references/style/go.md").read_text())
         self.assertTrue(all(p["status"] == "applied" for p in ledger.load(self.wd)["guide_proposals"]))
 
+    def test_empty_ids_apply_nothing(self):
+        _, log_path = self.setup_ctx_repo()
+        self.init_ledger()
+        self.add_proposal(action="propose", scope="repo", target="style", title="R1", rule="Rule one")
+        self.add_proposal(action="propose", scope="repo", target="house", title="R2", rule="Rule two")
+
+        for empty_arg in ("", " , "):
+            rc_p, _, err_p = self.run_guide(
+                "plan", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir),
+                "--ids", empty_arg,
+            )
+            self.assertNotEqual(rc_p, 0)
+            self.assertIn("empty", err_p)
+
+            rc_a, _, err_a = self.run_guide(
+                "apply", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir),
+                "--ids", empty_arg, "--scope", "repo", "--execute",
+            )
+            self.assertNotEqual(rc_a, 0)
+            self.assertIn("empty", err_a)
+
+        self.assertFalse(log_path.exists())
+        self.assertFalse((self.repo / ".agents" / "review" / "style" / "house.md").exists())
+        self.assertTrue(all(p["status"] == "proposed" for p in ledger.load(self.wd)["guide_proposals"]))
+
+        # Unknown ID in selection fails before executing anything
+        rc_miss, _, err_miss = self.run_guide(
+            "apply", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir),
+            "--ids", "G1,G99", "--execute",
+        )
+        self.assertNotEqual(rc_miss, 0)
+        self.assertIn("G99", err_miss)
+        self.assertFalse(log_path.exists())
+
+        # Single-ID selection applies only G1, leaving G2 proposed
+        rc_one, _, _ = self.run_guide(
+            "apply", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir),
+            "--ids", "G1", "--execute",
+        )
+        self.assertEqual(rc_one, 0)
+        self.assertEqual(len(json.loads(log_path.read_text())), 1)
+        by_gid = {p["id"]: p["status"] for p in ledger.load(self.wd)["guide_proposals"]}
+        self.assertEqual(by_gid, {"G1": "applied", "G2": "proposed"})
+
+    def test_batch_preflight_blocks_stale_target_and_checkpoints_partial_failures(self):
+        house = self.repo / ".agents" / "review" / "style" / "house.md"
+        house.parent.mkdir(parents=True)
+        house.write_text("# House\n\n### HOUSE-1 Log properly\nUse logging.\n")
+        self.init_ledger()
+        self.add_proposal(action="propose", scope="repo", target="house", title="R2", rule="Return int")
+        self.add_proposal(action="clarify", scope="repo", target="house.md#HOUSE-7", rule="Missing rule")
+
+        rc_p, plan_out, _ = self.run_guide(
+            "plan", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir), "--json",
+        )
+        self.assertEqual(rc_p, 0)
+        plan = json.loads(plan_out)
+        self.assertIn("Rule HOUSE-7 not found", plan["items"][1]["blocked"])
+
+        # Refused before writing G1!
+        rc_a, _, err_a = self.run_guide(
+            "apply", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir), "--execute",
+        )
+        self.assertNotEqual(rc_a, 0)
+        self.assertIn("HOUSE-7", err_a)
+        self.assertNotIn("HOUSE-2", house.read_text())
+
+        # Now test runtime failure on second item checkpoints first item so retry does not duplicate HOUSE-2
+        self.run_ledger("guide", "drop", "G2", "--reason", "stale")
+        self.add_proposal(action="propose", scope="repo", target="house", title="R3", rule="Third rule")
+        orig_apply = guide.apply_markdown_proposal
+        calls = {"n": 0}
+
+        def flaky_apply(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("disk full")
+            return orig_apply(*args, **kwargs)
+
+        with mock.patch.object(guide, "apply_markdown_proposal", side_effect=flaky_apply):
+            rc_mid, _, err_mid = self.run_guide(
+                "apply", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir), "--execute",
+            )
+        self.assertNotEqual(rc_mid, 0)
+        self.assertIn("disk full", err_mid)
+        by_gid = {p["id"]: p["status"] for p in ledger.load(self.wd)["guide_proposals"]}
+        self.assertEqual(by_gid["G1"], "applied")
+        self.assertEqual(by_gid["G3"], "proposed")
+
+        # Retrying applies only G3 (HOUSE-3), never duplicating HOUSE-2!
+        rc_retry, _, _ = self.run_guide(
+            "apply", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir), "--execute",
+        )
+        self.assertEqual(rc_retry, 0)
+        text = house.read_text()
+        self.assertEqual(text.count("### HOUSE-2"), 1)
+        self.assertEqual(text.count("### HOUSE-3"), 1)
+
+    def test_fenced_code_blocks_and_empty_supersede_validation(self):
+        house = self.repo / ".agents" / "review" / "style" / "house.md"
+        house.parent.mkdir(parents=True)
+        house.write_text(
+            "# House\n\n"
+            "### HOUSE-1 Shell example\n"
+            "Avoid unsafe commands.\n\n"
+            "```bash\n"
+            "# shell comment inside fence\n"
+            "### FAKE-9 Must not match heading\n"
+            "echo ok\n"
+            "```\n\n"
+            "### HOUSE-2 Next rule\n"
+            "Keep this intact.\n",
+            encoding="utf-8",
+        )
+        parsed = guide.parse_style_file(house)
+        self.assertEqual(parsed["ids"], ["HOUSE-1", "HOUSE-2"])
+
+        self.init_ledger()
+        self.add_proposal(
+            action="supersede", scope="repo", target="house.md#HOUSE-1",
+            title="Safe subprocesses", rule="Use argument lists without a shell", why="Prevent injection",
+        )
+        rc, _, _ = self.run_guide(
+            "apply", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir), "--execute",
+        )
+        self.assertEqual(rc, 0)
+        updated = house.read_text()
+        self.assertIn("### HOUSE-1 Safe subprocesses\nUse argument lists without a shell. *Why:* Prevent injection.", updated)
+        self.assertIn("### HOUSE-2 Next rule\nKeep this intact.", updated)
+        self.assertNotIn("```", updated)
+
+        # Malformed empty supersede in ledger is blocked in plan and rejected in apply_markdown_proposal
+        led = ledger.load(self.wd)
+        led["guide_proposals"].append({
+            "id": "G9", "status": "proposed", "action": "supersede", "scope": "repo",
+            "target": "house.md#HOUSE-2", "title": "Empty", "rule": "", "why": "",
+            "evidence": "", "finding_ids": [], "sources": ["planner"], "tradeoff": "",
+            "origin_key": "", "manual": True, "manual_edit": False, "manual_drop": False,
+            "drop_reason": "", "applied_note": "",
+        })
+        ledger.save(self.wd, led)
+        rc_p, plan_out, _ = self.run_guide(
+            "plan", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir), "--json",
+        )
+        self.assertEqual(rc_p, 0)
+        self.assertIn("non-empty rule/replacement", json.loads(plan_out)["items"][0]["blocked"])
+        with self.assertRaises(ValueError):
+            guide.apply_markdown_proposal(
+                house.parent,
+                {"action": "supersede", "scope": "repo", "target": "house.md#HOUSE-2", "title": "Empty", "rule": ""},
+            )
+        self.assertIn("Keep this intact.", house.read_text())
+
+    def test_numeric_slug_zero_padded_ids_and_permissions(self):
+        style_dir = self.repo / ".agents" / "review" / "style"
+        style_dir.mkdir(parents=True)
+        house = style_dir / "house.md"
+        house.write_text("# House\n\n### HOUSE-01 Zero padded\nOriginal rule.\n", encoding="utf-8")
+        house.chmod(0o644)
+
+        parsed = guide.parse_style_file(house)
+        self.assertEqual(parsed["ids"], ["HOUSE-01"])
+        self.assertEqual(parsed["next_id"], "HOUSE-2")
+
+        self.init_ledger()
+        self.add_proposal(action="clarify", scope="repo", target="HOUSE-01", rule="Clarified zero padded")
+        self.add_proposal(action="propose", scope="repo", target="3d", title="First 3D", rule="Check normals")
+        self.add_proposal(action="propose", scope="repo", target="3d", title="Second 3D", rule="Check winding")
+
+        old_umask = os.umask(0o077)
+        self.addCleanup(os.umask, old_umask)
+        rc, _, _ = self.run_guide(
+            "apply", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir), "--execute",
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(house.stat().st_mode & 0o777, 0o644)
+        self.assertIn("Clarification: Clarified zero padded.", house.read_text())
+        threed = (style_dir / "3d.md").read_text()
+        self.assertIn("### R3D-1 First 3D", threed)
+        self.assertIn("### R3D-2 Second 3D", threed)
+
+    def test_dot_paths_and_no_origin_secret_leak(self):
+        (self.repo / ".context" / "domains").mkdir(parents=True)
+        (self.repo / ".context" / "domains" / "skills.md").write_text("# skills\n")
+        (self.repo / ".github" / "workflows").mkdir(parents=True)
+        (self.repo / ".github" / "workflows" / "ci.yml").write_text("name: ci\n")
+
+        self.assertEqual(
+            guide.find_missing_repo_anchors("Check `.github/workflows/ci.yml` and `.github/workflows/nope.yml`", self.repo),
+            [".github/workflows/nope.yml"],
+        )
+        warnings = guide.check_shared_hygiene(
+            {"title": "Dot check", "rule": "Inspect .context/domains/skills.md and `.github/workflows/ci.yml`", "why": ""},
+            self.repo,
+        )
+        joined = " ".join(warnings)
+        self.assertIn(".context/domains/skills.md", joined)
+        self.assertIn(".github/workflows/ci.yml", joined)
+
+        ac_root = self.skill_dir.parent.parent
+        (ac_root / "scripts").mkdir(exist_ok=True)
+        (ac_root / "scripts" / "ai_skills.py").write_text("# stub\n")
+        subprocess.run(["git", "-C", str(ac_root), "init", "-q", "-b", "main"], check=True)
+        subprocess.run(
+            ["git", "-C", str(ac_root), "remote", "add", "origin", "https://user:secret_token_xyz@github.com/o/r.git"],
+            check=True,
+        )
+        self.init_ledger()
+        rc_i, out_i, _ = self.run_guide(
+            "inspect", "--repo", str(self.repo), "--skill-dir", str(self.skill_dir), "--json",
+        )
+        self.assertEqual(rc_i, 0)
+        self.assertNotIn("secret_token_xyz", out_i)
+        self.assertNotIn("remote", json.loads(out_i)["ai_common"])
+
+        rc_p, out_p, _ = self.run_guide(
+            "plan", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir), "--json",
+        )
+        self.assertEqual(rc_p, 0)
+        self.assertNotIn("secret_token_xyz", out_p)
+
+    def test_ctx_non_utf8_stderr_and_dryrun_noop_formatting(self):
+        ctx_path, log_path = self.setup_ctx_repo()
+        ctx_path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"lp = Path({str(log_path)!r})\n"
+            "calls = json.loads(lp.read_text()) if lp.exists() else []\n"
+            "calls.append(sys.argv[1:])\n"
+            "lp.write_text(json.dumps(calls))\n"
+            "sys.stderr.buffer.write(b'warn: \\xff\\xfe bad path\\n')\n"
+            "print('Proposed #7')\n",
+            encoding="utf-8",
+        )
+        ctx_path.chmod(0o755)
+        self.init_ledger()
+        self.add_proposal(action="propose", scope="repo", target="style", title="R1", rule="Rule one")
+        rc, _, _ = self.run_guide(
+            "apply", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir), "--execute",
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(ledger.load(self.wd)["guide_proposals"][0]["status"], "applied")
+
+        # Retrying does not duplicate G1
+        rc2, _, _ = self.run_guide(
+            "apply", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir), "--execute",
+        )
+        self.assertEqual(rc2, 0)
+        self.assertEqual(len(json.loads(log_path.read_text())), 1)
+
+        # Dry-run formats plain-Markdown corroborate as no-op (not edit)
+        (self.repo / ".agents" / "review" / "style").mkdir(parents=True)
+        (self.repo / ".agents" / "review" / "style" / "house.md").write_text("# House\n\n### HOUSE-1 Log\nUse log.\n")
+        self.add_proposal(action="corroborate", scope="repo", target="house.md#HOUSE-1")
+        rc_dry, dry_out, _ = self.run_guide(
+            "apply", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir), "--ids", "G2",
+        )
+        self.assertEqual(rc_dry, 0)
+        self.assertIn("no-op", dry_out)
+        self.assertNotIn(": edit ", dry_out)
+
 
 if __name__ == "__main__":
     unittest.main()

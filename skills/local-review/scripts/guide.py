@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,7 @@ from pathlib import Path
 
 RULE_HEADING_RE = re.compile(r"^###\s+([A-Z][A-Z0-9_]*)-(\d+)\b(.*)$")
 ANY_HEADING_RE = re.compile(r"^#{1,6}\s+")
+FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 CTX_FACT_LINE_RE = re.compile(r"^\s*-\s+\*\*\[(F-\d{3,})\]\*\*")
 CTX_FACT_ID_RE = re.compile(r"^F-\d{3,}$", re.IGNORECASE)
 CTX_FACT_TEXT_RE = re.compile(r"\bF-\d{3,}\b")
@@ -91,8 +93,34 @@ def _default_prefix(stem: str) -> str:
     low = stem.lower()
     if low in PREFIX_BY_STEM:
         return PREFIX_BY_STEM[low]
-    cleaned = re.sub(r"[^A-Za-z0-9]", "", stem.upper())[:8]
-    return cleaned or "RULE"
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", stem.upper())
+    if not cleaned:
+        return "RULE"
+    if cleaned[0].isdigit():
+        cleaned = f"R{cleaned}"
+    return cleaned[:8]
+
+
+def _fence_mask(lines: list[str]) -> list[bool]:
+    mask = [False] * len(lines)
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for i, line in enumerate(lines):
+        if not in_fence:
+            m = FENCE_OPEN_RE.match(line)
+            if m:
+                fence_str, info = m.group(1), m.group(2)
+                if not (fence_str[0] == "`" and "`" in info):
+                    in_fence = True
+                    fence_char = fence_str[0]
+                    fence_len = len(fence_str)
+                    mask[i] = True
+        else:
+            mask[i] = True
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+                in_fence = False
+    return mask
 
 
 def parse_style_file(path: Path) -> dict:
@@ -101,13 +129,17 @@ def parse_style_file(path: Path) -> dict:
     prefix_counts: dict[str, int] = {}
     max_num = 0
     if path.is_file():
-        for line in path.read_text(encoding="utf-8").splitlines():
+        lines = path.read_text(encoding="utf-8").splitlines()
+        in_fence = _fence_mask(lines)
+        for idx, line in enumerate(lines):
+            if in_fence[idx]:
+                continue
             m = RULE_HEADING_RE.match(line.strip())
             if not m:
                 continue
             pref, num_str, tail = m.group(1), m.group(2), m.group(3) or ""
             num = int(num_str)
-            rid = f"{pref}-{num}"
+            rid = f"{pref}-{num_str}"
             ids.append(rid)
             if "(retired)" in tail.lower():
                 retired_ids.append(rid)
@@ -158,20 +190,34 @@ def safe_resolve_under(root: Path, rel_name: str) -> Path:
 def atomic_write(path: Path, text: str) -> None:
     if path.is_symlink():
         raise ValueError(f"Refusing to write through symlink: {path}")
+    if path.exists():
+        mode = stat.S_IMODE(path.stat().st_mode)
+    else:
+        cur_umask = os.umask(0o022)
+        os.umask(cur_umask)
+        mode = 0o666 & ~cur_umask
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+        os.chmod(tmp, mode)
         tmp.replace(path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
 
 
-def _clean_candidate_path(raw: str) -> str | None:
-    token = raw.strip().strip(".,;:()[]{}\"'")
+def _strip_path_wrappers(raw: str) -> str:
+    tok = raw.strip().lstrip(",;:()[]{}\"'").rstrip(".,;:()[]{}\"'")
+    while tok.startswith("./"):
+        tok = tok[2:]
+    return tok
+
+
+def _clean_candidate_path(raw: str, *, skip_context_dir: bool = True) -> str | None:
+    token = _strip_path_wrappers(raw)
     if not token or " " in token or "\t" in token:
         return None
     if token.startswith(("http://", "https://", "git@", "/", "-", "<", "$")):
@@ -180,8 +226,10 @@ def _clean_candidate_path(raw: str) -> str | None:
         return None
     if token in {"owner/repo"}:
         return None
-    token = LINE_SUFFIX_RE.sub("", token).lstrip("./")
-    if not token or token.startswith(".context/"):
+    token = LINE_SUFFIX_RE.sub("", token)
+    while token.startswith("./"):
+        token = token[2:]
+    if not token or (skip_context_dir and token.startswith(".context/")):
         return None
     if token in KNOWN_ROOT_FILES:
         return token
@@ -196,7 +244,7 @@ def find_missing_repo_anchors(text: str, repo: Path) -> list[str]:
     anchors: list[str] = []
 
     def _add(raw: str) -> None:
-        cleaned = _clean_candidate_path(raw)
+        cleaned = _clean_candidate_path(raw, skip_context_dir=True)
         if cleaned and cleaned not in anchors:
             anchors.append(cleaned)
 
@@ -225,7 +273,9 @@ def check_shared_hygiene(proposal: dict, repo: Path) -> list[str]:
 
     repo_paths: list[str] = []
     for m in BACKTICK_TOKEN_RE.finditer(combined):
-        tok = LINE_SUFFIX_RE.sub("", m.group(1).strip().strip(".,;:()[]{}\"'")).lstrip("./")
+        tok = LINE_SUFFIX_RE.sub("", _strip_path_wrappers(m.group(1)))
+        while tok.startswith("./"):
+            tok = tok[2:]
         if not tok or " " in tok or tok.startswith(("http://", "https://", "/", "<", "$")):
             continue
         if "/" in tok and Path(tok).suffix.lower() in KNOWN_EXTENSIONS and (repo / tok).exists():
@@ -235,7 +285,7 @@ def check_shared_hygiene(proposal: dict, repo: Path) -> list[str]:
             if (repo / tok).is_file() and tok not in repo_paths:
                 repo_paths.append(tok)
     for m in BARE_PATH_RE.finditer(combined):
-        cleaned = _clean_candidate_path(m.group(1))
+        cleaned = _clean_candidate_path(m.group(1), skip_context_dir=False)
         if cleaned and "/" in cleaned and (repo / cleaned).exists() and cleaned not in repo_paths:
             repo_paths.append(cleaned)
     if repo_paths:
@@ -249,6 +299,8 @@ def _run_git_read(root: Path, *args: str) -> str:
             ["git", "-C", str(root), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         return proc.stdout.strip() if proc.returncode == 0 else ""
@@ -286,12 +338,10 @@ def _detect_ai_common(skill_dir: Path) -> dict | None:
         if (c / "scripts" / "ai_skills.py").is_file() and (c / ".git").exists():
             branch = _git_branch(c) or "unknown"
             dirty = bool(_run_git_read(c, "status", "--porcelain"))
-            remote = _run_git_read(c, "remote", "get-url", "origin")
             return {
                 "path": str(c),
                 "branch": branch,
                 "dirty": dirty,
-                "remote": remote,
             }
     return None
 
@@ -510,7 +560,10 @@ def _resolve_markdown_target(
 
 def _find_rule_section(lines: list[str], rule_id: str) -> tuple[int, int, str]:
     target_up = rule_id.upper()
+    in_fence = _fence_mask(lines)
     for i, line in enumerate(lines):
+        if in_fence[i]:
+            continue
         m = RULE_HEADING_RE.match(line.strip())
         if not m:
             continue
@@ -518,10 +571,31 @@ def _find_rule_section(lines: list[str], rule_id: str) -> tuple[int, int, str]:
         if rid != target_up:
             continue
         j = i + 1
-        while j < len(lines) and not ANY_HEADING_RE.match(lines[j]):
+        while j < len(lines) and (in_fence[j] or not ANY_HEADING_RE.match(lines[j])):
             j += 1
         return i, j, m.group(3) or ""
     raise ValueError(f"Rule {rule_id} not found")
+
+
+def _validate_markdown_target(
+    style_dir: Path,
+    proposal: dict,
+    *,
+    boundary: Path,
+    existing_file: Path | None = None,
+) -> tuple[Path, str | None]:
+    action = proposal["action"].lower()
+    target_path, rule_id = _resolve_markdown_target(style_dir, proposal, existing_file=existing_file)
+    _check_no_escaping_symlinks(target_path, boundary)
+    if action != "corroborate" and not (proposal.get("rule") or "").strip():
+        raise ValueError(f"Action {action!r} requires a non-empty rule/replacement")
+    if action in ("clarify", "supersede", "dispute"):
+        if not rule_id:
+            raise ValueError(f"Action {action!r} on Markdown requires a rule ID target (e.g. house.md#HOUSE-1)")
+        if not target_path.exists():
+            raise ValueError(f"Style guide file not found: {target_path}")
+        _find_rule_section(target_path.read_text(encoding="utf-8").splitlines(), rule_id)
+    return target_path, rule_id
 
 
 def apply_markdown_proposal(
@@ -532,7 +606,10 @@ def apply_markdown_proposal(
     retire_old: bool = False,
 ) -> tuple[Path, str]:
     action = proposal["action"].lower()
-    target_path, rule_id = _resolve_markdown_target(style_dir, proposal, existing_file=existing_file)
+    boundary = style_dir if existing_file is None else existing_file.parent
+    target_path, rule_id = _validate_markdown_target(
+        style_dir, proposal, boundary=boundary, existing_file=existing_file,
+    )
 
     if action == "corroborate":
         return target_path, "skipped (corroborate on plain Markdown is report-only)"
@@ -554,11 +631,6 @@ def apply_markdown_proposal(
         lines.extend(["", f"### {new_id} {heading_title}", body])
         atomic_write(target_path, "\n".join(lines) + "\n")
         return target_path, f"added {new_id} to {target_path.name}"
-
-    if not rule_id:
-        raise ValueError(f"Action {action!r} on Markdown requires a rule ID target (e.g. house.md#HOUSE-1)")
-    if not target_path.exists():
-        raise ValueError(f"Style guide file not found: {target_path}")
 
     lines = target_path.read_text(encoding="utf-8").splitlines()
     start_idx, end_idx, tail = _find_rule_section(lines, rule_id)
@@ -710,6 +782,15 @@ def _worktree_hint(info: dict) -> str:
     )
 
 
+def _parse_ids_arg(raw_ids: str | None) -> list[str] | None:
+    if raw_ids is None:
+        return None
+    parsed = [x.strip() for x in raw_ids.split(",") if x.strip()]
+    if not parsed:
+        raise ValueError("Explicit --ids selection is empty; pass one or more proposal IDs (e.g. --ids G1,G2) or omit --ids")
+    return parsed
+
+
 def build_plan(
     workdir: Path,
     repo: Path,
@@ -721,6 +802,14 @@ def build_plan(
     shared_root: Path | None = None,
     session: str = "",
 ) -> dict:
+    requested: list[str] = []
+    wanted_ids: set[str] | None = None
+    if ids is not None:
+        requested = list(dict.fromkeys(i.strip().upper() for i in ids if i.strip()))
+        if not requested:
+            raise ValueError("Explicit ids selection is empty; pass non-empty IDs or ids=None")
+        wanted_ids = set(requested)
+
     ledger = _load_ledger_mod()
     led = ledger.load(workdir)
     ledger.sync_guide_proposals(led)
@@ -728,16 +817,19 @@ def build_plan(
 
     info = inspect_env(repo, skill_dir)
     repo_path = Path(info["repo"])
-    wanted_ids = {i.strip().upper() for i in ids if i.strip()} if ids else None
     items: list[dict] = []
+    proposals = led.get("guide_proposals", [])
+    by_id_all = {p["id"].upper(): p for p in proposals}
+    selected_ids: set[str] = set()
 
-    for p in led.get("guide_proposals", []):
+    for p in proposals:
         if p.get("status") != "proposed":
             continue
         if wanted_ids is not None and p["id"].upper() not in wanted_ids:
             continue
         if scope != "all" and p.get("scope") != scope:
             continue
+        selected_ids.add(p["id"].upper())
 
         pscope = p.get("scope", "repo")
         target = (p.get("target") or "").strip()
@@ -780,6 +872,17 @@ def build_plan(
                 use_ctx = ctx_ready and (is_ctx_fact or (action == "propose" and not is_explicit_md))
 
             if use_ctx:
+                if action != "corroborate" and not (p.get("rule") or "").strip():
+                    items.append({
+                        "id": p["id"],
+                        "scope": pscope,
+                        "action": action,
+                        "target": target,
+                        "backend": "ctx",
+                        "blocked": f"action {action!r} requires a non-empty rule/replacement",
+                        "warnings": [],
+                    })
+                    continue
                 argv, text_checked = _build_ctx_argv(info["ctx"]["bin"], repo_path, p, session=session)
                 missing = find_missing_repo_anchors(text_checked + " " + p.get("evidence", ""), repo_path)
                 if missing:
@@ -809,8 +912,9 @@ def build_plan(
                 repo_style_dir = Path(info["repo_style_dir"])
                 docs_match = _find_docs_match(info, repo_path, target)
                 try:
-                    tpath, _ = _resolve_markdown_target(repo_style_dir, p, existing_file=docs_match)
-                    _check_no_escaping_symlinks(tpath, repo_path)
+                    tpath, _ = _validate_markdown_target(
+                        repo_style_dir, p, boundary=repo_path, existing_file=docs_match,
+                    )
                 except ValueError as exc:
                     items.append({
                         "id": p["id"],
@@ -851,8 +955,7 @@ def build_plan(
             sroot = shared_root.resolve()
             sstyle = sroot / "skills" / "local-review" / "references" / "style"
             try:
-                tpath, _ = _resolve_markdown_target(sstyle, p)
-                _check_no_escaping_symlinks(tpath, sroot)
+                tpath, _ = _validate_markdown_target(sstyle, p, boundary=sroot)
             except ValueError as exc:
                 items.append({
                     "id": p["id"],
@@ -877,7 +980,22 @@ def build_plan(
                 "warnings": warnings,
             })
 
-    return {"inspect": info, "items": items}
+    missing_ids: list[dict] = []
+    for rid in requested:
+        if rid in selected_ids:
+            continue
+        existing = by_id_all.get(rid)
+        if existing is None:
+            reason = "proposal ID not found"
+        elif existing.get("status") != "proposed":
+            reason = f"proposal status is {existing.get('status')!r}, not 'proposed'"
+        elif scope != "all" and existing.get("scope") != scope:
+            reason = f"proposal scope is {existing.get('scope')!r}, excluded by --scope {scope!r}"
+        else:
+            reason = "not eligible for selection"
+        missing_ids.append({"id": rid, "reason": reason})
+
+    return {"inspect": info, "items": items, "missing_ids": missing_ids}
 
 
 def _verify_shared_root_safe(shared_root: Path, *, allow_main: bool) -> None:
@@ -899,6 +1017,25 @@ def _verify_shared_root_safe(shared_root: Path, *, allow_main: bool) -> None:
             raise ValueError(f"Refusing to edit ~/.agents/ai-common directly on {branch!r}; use a worktree")
 
 
+def _format_plan_item_lines(it: dict) -> list[str]:
+    if it.get("blocked"):
+        lines = [f"- {it['id']} [{it['scope']}/{it['action']}] BLOCKED: {it['blocked']}"]
+    elif it.get("needs_shared_root"):
+        lines = [
+            f"- {it['id']} [shared/{it['action']}] target={it['target']} -> needs --shared-root worktree:",
+            f"  {it['worktree_hint']}",
+        ]
+    elif it["backend"] == "ctx":
+        lines = [f"- {it['id']} [repo/{it['action']}] via ctx: {it['command']}"]
+    elif it.get("noop"):
+        lines = [f"- {it['id']} [{it['scope']}/{it['action']}] via {it['backend']}: no-op ({it['target_path']})"]
+    else:
+        lines = [f"- {it['id']} [{it['scope']}/{it['action']}] via {it['backend']} -> {it['target_path']}"]
+    for w in it.get("warnings", []):
+        lines.append(f"  warning: {w}")
+    return lines
+
+
 def cmd_inspect(a: argparse.Namespace) -> int:
     info = inspect_env(Path(a.repo), Path(a.skill_dir))
     if a.json:
@@ -909,55 +1046,62 @@ def cmd_inspect(a: argparse.Namespace) -> int:
 
 
 def cmd_plan(a: argparse.Namespace) -> int:
-    ids = a.ids.split(",") if a.ids else None
-    sroot = Path(a.shared_root) if a.shared_root else None
-    plan = build_plan(
-        Path(a.workdir),
-        Path(a.repo),
-        Path(a.skill_dir),
-        ids=ids,
-        scope=a.scope,
-        backend=a.backend,
-        shared_root=sroot,
-        session=a.session,
-    )
+    try:
+        ids = _parse_ids_arg(a.ids)
+        sroot = Path(a.shared_root) if a.shared_root else None
+        plan = build_plan(
+            Path(a.workdir),
+            Path(a.repo),
+            Path(a.skill_dir),
+            ids=ids,
+            scope=a.scope,
+            backend=a.backend,
+            shared_root=sroot,
+            session=a.session,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     if a.json:
         print(json.dumps(plan, indent=2))
-        return 0
-    if not plan["items"]:
+        return 1 if plan["missing_ids"] else 0
+    if not plan["items"] and not plan["missing_ids"]:
         print("No matching proposed guide updates.")
         return 0
     for it in plan["items"]:
-        if it.get("blocked"):
-            print(f"- {it['id']} [{it['scope']}/{it['action']}] BLOCKED: {it['blocked']}")
-        elif it.get("needs_shared_root"):
-            print(f"- {it['id']} [shared/{it['action']}] target={it['target']} -> needs --shared-root worktree:")
-            print(f"  {it['worktree_hint']}")
-        elif it["backend"] == "ctx":
-            print(f"- {it['id']} [repo/{it['action']}] via ctx: {it['command']}")
-        elif it.get("noop"):
-            print(f"- {it['id']} [{it['scope']}/{it['action']}] via {it['backend']}: no-op ({it['target_path']})")
-        else:
-            print(f"- {it['id']} [{it['scope']}/{it['action']}] via {it['backend']} -> {it['target_path']}")
-        for w in it.get("warnings", []):
-            print(f"  warning: {w}")
+        for line in _format_plan_item_lines(it):
+            print(line)
+    if plan["missing_ids"]:
+        for m in plan["missing_ids"]:
+            print(f"- {m['id']} MISSING: {m['reason']}", file=sys.stderr)
+        return 1
     return 0
 
 
 def cmd_apply(a: argparse.Namespace) -> int:
     wd = Path(a.workdir)
-    ids = a.ids.split(",") if a.ids else None
-    sroot = Path(a.shared_root) if a.shared_root else None
-    plan = build_plan(
-        wd,
-        Path(a.repo),
-        Path(a.skill_dir),
-        ids=ids,
-        scope=a.scope,
-        backend=a.backend,
-        shared_root=sroot,
-        session=a.session,
-    )
+    try:
+        ids = _parse_ids_arg(a.ids)
+        sroot = Path(a.shared_root) if a.shared_root else None
+        plan = build_plan(
+            wd,
+            Path(a.repo),
+            Path(a.skill_dir),
+            ids=ids,
+            scope=a.scope,
+            backend=a.backend,
+            shared_root=sroot,
+            session=a.session,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if plan["missing_ids"]:
+        for m in plan["missing_ids"]:
+            print(f"error: requested proposal {m['id']} not selected ({m['reason']})", file=sys.stderr)
+        return 1
+
     items = plan["items"]
     if not items:
         print("No matching proposed guide updates.")
@@ -966,16 +1110,8 @@ def cmd_apply(a: argparse.Namespace) -> int:
     if not a.execute:
         print("Dry-run plan (pass --execute after user approval to apply):")
         for it in items:
-            if it.get("blocked"):
-                print(f"- {it['id']}: BLOCKED ({it['blocked']})")
-            elif it.get("needs_shared_root"):
-                print(f"- {it['id']}: needs --shared-root worktree ({it['worktree_hint']})")
-            elif it["backend"] == "ctx":
-                print(f"- {it['id']}: {it['command']}")
-            else:
-                print(f"- {it['id']}: edit {it['target_path']} ({it['action']})")
-            for w in it.get("warnings", []):
-                print(f"  warning: {w}")
+            for line in _format_plan_item_lines(it):
+                print(line)
         return 0
 
     for it in items:
@@ -1004,29 +1140,40 @@ def cmd_apply(a: argparse.Namespace) -> int:
     for it in items:
         prop = by_gid[it["id"]]
         if it["backend"] == "ctx":
-            proc = subprocess.run(it["argv"], capture_output=True, text=True, check=False)
+            proc = subprocess.run(
+                it["argv"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
             if proc.returncode != 0:
                 msg = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
                 print(f"error applying {it['id']} via ctx: {msg}", file=sys.stderr)
-                ledger.save(wd, led)
                 return proc.returncode or 1
             out_line = (proc.stdout.strip().splitlines() or ["applied via ctx"])[0]
             prop["status"] = "applied"
             prop["applied_note"] = f"ctx: {out_line}"
+            ledger.save(wd, led)
             print(f"applied {it['id']} via ctx: {out_line}")
         else:
             existing = Path(it["existing_file"]) if it.get("existing_file") else None
-            tpath, note = apply_markdown_proposal(
-                Path(it["style_dir"]),
-                prop,
-                existing_file=existing,
-                retire_old=a.retire_old,
-            )
+            try:
+                tpath, note = apply_markdown_proposal(
+                    Path(it["style_dir"]),
+                    prop,
+                    existing_file=existing,
+                    retire_old=a.retire_old,
+                )
+            except (ValueError, OSError) as exc:
+                print(f"error applying {it['id']}: {exc}", file=sys.stderr)
+                return 1
             prop["status"] = "applied"
             prop["applied_note"] = f"{it['backend']}: {note} ({tpath})"
+            ledger.save(wd, led)
             print(f"applied {it['id']}: {note} ({tpath})")
 
-    ledger.save(wd, led)
     return 0
 
 
@@ -1044,7 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("workdir")
         p.add_argument("--repo", required=True)
         p.add_argument("--skill-dir", required=True)
-        p.add_argument("--ids", default="")
+        p.add_argument("--ids", default=None)
         p.add_argument("--scope", choices=["repo", "shared", "all"], default="all")
         p.add_argument("--backend", choices=["auto", "ctx", "markdown"], default="auto")
         p.add_argument("--shared-root", default="")
