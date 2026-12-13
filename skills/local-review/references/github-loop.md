@@ -19,7 +19,7 @@ Shorthands:
 4. Check `turn` in `WORKDIR/gh-state.json`:
    - `done` (`MERGED`/`CLOSED` PR or latest review verdict `ship` with no newer comment or push): report the latest verdict and stop (unless user explicitly asked to force a fresh review).
    - `human` (`needs_human` with no newer comment/trigger/push): summarize the open disputes / cycle limit for the user and stop.
-   - `initial`: run `B sync-head --pr "$PR_TARGET" $HOST_FLAG --allow-checkout` BEFORE Step 0 so `HEAD` matches `pr.head_sha`, then run a normal Round-1 review (Steps 0–7), passing `--head <head_sha>` to `L init`, export state (`--cycle 1 --max-cycles M`), and post via `B post-review --pr "$PR_TARGET" $HOST_FLAG ...`. Set `cycle=1`; if `--watch` is on and `turn` becomes `"author"`, enter the Watch loop below.
+   - `initial`: run `B sync-head --pr "$PR_TARGET" $HOST_FLAG --allow-checkout` BEFORE Step 0 so `HEAD` matches `pr.head_sha`, then run a normal Round-1 review (Steps 0–7), passing `--head <head_sha>` to `L init`, export state (`--cycle 1 --max-cycles M`), and post via `B post-review --pr "$PR_TARGET" $HOST_FLAG ...`. Set `cycle=1`. If `--watch` is on, run `B fetch-state --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS --out WORKDIR/gh-state.json` after posting: if the author pushed mid-review (`pr.head_sha != state-rev1.json.head_sha`), proceed immediately to **Follow-up revision**; else if `turn == "author"`, enter the Watch loop below; else report the final verdict and stop.
    - `reviewer`: an author response or `/local-review` trigger arrived after the last review -> set `cycle = (latest_review.payload.cycle or 1) + 1` (single rule for every follow-up cycle) and proceed to **Follow-up revision** below.
    - `author`: if `pr.head_sha != latest_review.payload.head_sha` (author pushed without commenting), set `cycle = (latest_review.payload.cycle or 1) + 1` and proceed to **Follow-up revision**; otherwise set `cycle = latest_review.payload.cycle or 1` and, if `--watch` is on, enter the **Watch loop** immediately; else report that it's the author's turn and stop.
 
@@ -35,7 +35,7 @@ Shorthands:
    - Read `prev_head = ledger.head` and `old_base = ledger.base` from `WORKDIR/ledger.json` BEFORE calling `L rev-start` (since `rev-start` advances them).
    - If `merge_base != old_base` (author rebased): rebuild `WORKDIR/base/` (`rm -rf WORKDIR/base && mkdir -p WORKDIR/base && git archive <merge_base> | tar -x -C WORKDIR/base`), note the rebase in `WORKDIR/context.md`, and optionally record `git range-diff <old_base>..<prev_head> <merge_base>..<head_sha>` into `WORKDIR/context.md` if short.
    - Write `WORKDIR/rev<R>-delta.patch`:
-     - In PR mode: if `<prev_head>` is missing locally on this machine, try `git fetch origin <prev_head>` first; if unreachable (e.g. force-pushed/GC'd on another machine), fall back to `git diff <merge_base> <head_sha>` and note it in `WORKDIR/context.md`. Otherwise run `git diff <prev_head> <head_sha>` (two-dot tree diff handles amended or squashed commits cleanly).
+     - In PR mode: if `<prev_head>` is missing locally on this machine, try `git fetch <remote> <prev_head>` (defaulting `<remote>` to `origin` unless overridden via `--remote`) first; if unreachable (e.g. force-pushed/GC'd on another machine), fall back to `git diff <merge_base> <head_sha>` and note it in `WORKDIR/context.md`. Otherwise run `git diff <prev_head> <head_sha>` (two-dot tree diff handles amended or squashed commits cleanly).
      - In local non-PR `--followup`: if `prev_head` is empty (legacy ledger without `--head`), fall back to working-tree diff against `old_base` plus untracked files and note the full-diff fallback in `WORKDIR/context.md`; otherwise include committed changes (`git diff <prev_head> <head_sha>`), uncommitted working-tree changes against `prev_head` (`git diff <prev_head>` when `git status --porcelain` is non-empty, including at same `HEAD`), and untracked files.
    - Refresh `WORKDIR/diff.patch`: `git diff <merge_base> <head_sha>` (plus working-tree and untracked changes for local non-PR reviews).
    - Run the repo's targeted or fast test suite once on `HEAD` (keeping only `tail -15` in planner context) and note any change in `WORKDIR/context.md`.
@@ -61,13 +61,14 @@ Shorthands:
 ## Watch loop (`--watch`)
 
 Use `--max-cycles` (default `3`, counting each posted review as one cycle) to bound autonomous loops.
-While `cycle < max_cycles` and `turn == "author"`:
+When `--watch` is active, verify after each posted review via `B fetch-state --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS --out WORKDIR/gh-state.json` whether `pr.head_sha != state-rev<R>.json.head_sha`; if a newer commit landed mid-review and `cycle < max_cycles`, increment `cycle` and run another **Follow-up revision** instead of exiting on a stale `ship`/`needs_human` verdict.
+Otherwise, while `cycle < max_cycles` and `turn == "author"`:
 
 1. Run a single blocking wait command (never poll in your prompt), sizing `--timeout` slightly below your tool's shell command timeout (`540` for Claude Code / Antigravity, `110`–`240` for Codex / OpenCode):
    `B wait --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS --for <wait_for> --after-comment <last_review_comment_id> --after-sha <last_reviewed_head_sha> --timeout <secs> --state-file WORKDIR/wait.json --out WORKDIR/wake.json`
-   (default `--wait-for` is `any`, which wakes immediately on an author response comment / `/local-review` trigger, or after `--settle 20` seconds on a pushed commit).
+   (use `--wait-for author` when paired with `address-feedback --watch` so push-only settle timers don't wake before rebuttals are posted; `--wait-for any` wakes on author comments/triggers or `--settle 20` seconds after push-only updates).
 2. Handle the exit code:
    - **`2` (timeout):** if the session still wants to wait, call `B wait` again (saved ETag state resumes efficiently); otherwise inform the user and stop.
    - **`3` (PR closed/merged or terminal state):** read `WORKDIR/wake.json`, report to the user, and stop.
    - **`1` (permanent error):** report the error and stop.
-   - **`0` (woke up):** re-run `B fetch-state --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS --out WORKDIR/gh-state.json`, set `cycle = (latest_review.payload.cycle or 1) + 1` (single shared rule — do not double-increment), and run the **Follow-up revision** steps above. If the new `state-rev<R>.json` has `verdict` `ship` or `needs_human` (or `cycle >= max_cycles`), present the final verdict and stop.
+   - **`0` (woke up):** re-run `B fetch-state --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS --out WORKDIR/gh-state.json`, set `cycle = (latest_review.payload.cycle or 1) + 1` (single shared rule — do not double-increment), and run the **Follow-up revision** steps above. Then re-run `B fetch-state --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS --out WORKDIR/gh-state.json`: if `pr.head_sha == state-rev<R>.json.head_sha` and (`state-rev<R>.json.verdict` is `ship` or `needs_human`, or `cycle >= max_cycles`), present the final verdict and stop.

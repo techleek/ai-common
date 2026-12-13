@@ -30,10 +30,18 @@ Commands (each prints a short summary for the planner):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 SEVERITIES = ["nit", "low", "medium", "high", "critical"]
 SEV = {s: i for i, s in enumerate(SEVERITIES)}
@@ -72,14 +80,42 @@ CTX_FACT_RE = re.compile(r"\bF-\d{3,}\b")
 
 
 # --------------------------------------------------------------------------- #
+@contextlib.contextmanager
+def _ledger_lock(wd: Path):
+    wd.mkdir(parents=True, exist_ok=True)
+    lock_path = wd / ".ledger.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        if fcntl is not None:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def load(wd: Path) -> dict:
     return json.loads((wd / "ledger.json").read_text(encoding="utf-8"))
 
 
 def save(wd: Path, led: dict) -> None:
-    tmp = wd / "ledger.json.tmp"
-    tmp.write_text(json.dumps(led, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(wd / "ledger.json")
+    _atomic_write_text(wd / "ledger.json", json.dumps(led, indent=2) + "\n")
 
 
 def read_json_list(p: Path) -> list[dict]:
@@ -275,25 +311,27 @@ def _signal_survives(f: dict, sig: dict) -> bool:
     act = sig.get("action")
     owner_dec = (f.get("owner") or {}).get("decision")
     if src == "find":
-        return st == "confirmed"
+        return st in ("confirmed", "fixed")
     if src == "refute":
         if act in ("clarify", "dispute", "supersede"):
             if owner_dec == "uphold":
                 return False
             if sig.get("stance") == "refute":
-                return st == "rejected" or owner_dec == "amend"
+                return st == "rejected" or (owner_dec == "amend" and st in ("confirmed", "fixed"))
             if sig.get("stance") == "conflict":
-                return st in ("confirmed", "disputed")
+                return st in ("confirmed", "fixed", "disputed")
             return False
         if act in ("propose", "corroborate"):
-            return sig.get("stance") == "endorse" and st == "confirmed"
+            return sig.get("stance") == "endorse" and st in ("confirmed", "fixed")
         return False
     if src == "owner":
         sig_dec = sig.get("decision") or owner_dec
         if act in ("clarify", "dispute", "supersede"):
-            return sig_dec in ("retract", "amend", "uphold") and st in ("rejected", "confirmed")
+            return (sig_dec == "retract" and st == "rejected") or (
+                sig_dec in ("amend", "uphold") and st in ("confirmed", "fixed")
+            )
         if act in ("propose", "corroborate"):
-            return st == "confirmed"
+            return st in ("confirmed", "fixed")
         return False
     return False
 
@@ -326,9 +364,9 @@ def sync_guide_proposals(led: dict) -> None:
         finding_survivors.append((f, surviving))
 
     for f, surviving in finding_survivors:
-        # Auto-corroborate existing agent-context [F-NNN] citations on confirmed findings,
+        # Auto-corroborate existing agent-context [F-NNN] citations on confirmed/fixed findings,
         # unless any surviving explicit signal across findings already targets that F-NNN.
-        if f.get("status") == "confirmed":
+        if f.get("status") in ("confirmed", "fixed"):
             seen_fids: list[str] = []
             for fid in CTX_FACT_RE.findall(evidence_text(f.get("evidence"))):
                 fid_up = fid.upper()
@@ -421,14 +459,14 @@ def guide_line(g: dict) -> str:
 # --------------------------------------------------------------------------- #
 def cmd_init(a) -> None:
     wd = Path(a.workdir)
-    wd.mkdir(parents=True, exist_ok=True)
-    head = a.head or ""
-    led = {"base": a.base, "head": head, "target": a.target, "min_severity": sev(a.min_severity),
-           "panel": [p.strip() for p in a.panel.split(",") if p.strip()],
-           "revision": 1,
-           "revisions": [{"rev": 1, "base": a.base, "head": head, "prev_head": "", "delta_files": []}],
-           "next_id": 1, "next_guide_id": 1, "findings": [], "guide_proposals": [], "rounds": []}
-    save(wd, led)
+    with _ledger_lock(wd):
+        head = a.head or ""
+        led = {"base": a.base, "head": head, "target": a.target, "min_severity": sev(a.min_severity),
+               "panel": [p.strip() for p in a.panel.split(",") if p.strip()],
+               "revision": 1,
+               "revisions": [{"rev": 1, "base": a.base, "head": head, "prev_head": "", "delta_files": []}],
+               "next_id": 1, "next_guide_id": 1, "findings": [], "guide_proposals": [], "rounds": []}
+        save(wd, led)
     print(f"ledger initialised in {wd}; panel: {', '.join(led['panel'])}")
 
 
@@ -678,12 +716,20 @@ def cmd_merge(a) -> None:
     dup, keep = idx.get(a.id), idx.get(a.into)
     if not dup or not keep or dup is keep:
         sys.exit("merge needs two distinct existing finding IDs")
+    if dup.get("status") == "merged" or keep.get("status") == "merged":
+        sys.exit(f"cannot merge {a.id} into {a.into}: both findings must not already have status 'merged'")
     for ang in dup["angles"]:
         if ang not in keep["angles"]:
             keep["angles"].append(ang)
     if SEV[dup["severity"]] > SEV[keep["severity"]]:
         keep["severity"] = dup["severity"]
     keep["xref"] += dup["xref"]
+    refs = list(keep.get("ref_files") or [])
+    for rf in list(dup.get("ref_files") or []) + ([dup["file"]] if dup.get("file") else []):
+        if rf and rf not in refs:
+            refs.append(rf)
+    if refs:
+        keep["ref_files"] = refs
     ev = evidence_text(dup.get("evidence"))
     if ev:
         cur = evidence_text(keep.get("evidence"))
@@ -1038,8 +1084,15 @@ def cmd_verify_ingest(a: argparse.Namespace) -> None:
                     f["status"] = "fixed"
                 elif verdict in ("partially_fixed", "still_open", "regressed"):
                     f["status"] = "confirmed"
-                    if verdict == "regressed" and not evidence_text(f.get("evidence")) and evidence:
-                        f["evidence"] = evidence
+                    if verdict == "regressed":
+                        if not evidence_text(f.get("evidence")) and evidence:
+                            f["evidence"] = evidence
+                        if (
+                            check_kind == "stale_rejection"
+                            and isinstance(f.get("owner"), dict)
+                            and f["owner"].get("decision") == "retract"
+                        ):
+                            f["owner"] = None
                 elif verdict == "withdrawn":
                     f["status"] = "rejected"
                     f["resolution"] = f"withdrawn after author rebuttal: {note}" if note else "withdrawn after author rebuttal"
@@ -1166,7 +1219,7 @@ def cmd_export_state(a: argparse.Namespace) -> None:
                 s = s.replace(pref, "WORKDIR")
         return s
 
-    def clean_ref_files(f: dict, *, minor_active: bool = False) -> list[str]:
+    def clean_ref_files(f: dict) -> list[str]:
         def _keep(rf: str) -> str:
             if not rf or rf.startswith(("/", "~")) or any(rf == p or rf.startswith(p + "/") for p in wd_prefixes):
                 return ""
@@ -1175,10 +1228,71 @@ def cmd_export_state(a: argparse.Namespace) -> None:
                 return ""
             return c
 
-        if minor_active:
-            fp = _keep(norm_rel_path(str(f.get("file") or "")))
-            return [fp] if fp else []
         return sorted({c for rf in extract_cited_files(f) if (c := _keep(rf))})
+
+    def san_owner(ow: object) -> dict | None:
+        if not isinstance(ow, dict):
+            return None
+        return {
+            "decision": str(ow.get("decision") or ""),
+            "reason": san(ow.get("reason", "")),
+        }
+
+    def san_xref(xr: object) -> list[dict]:
+        if not isinstance(xr, list):
+            return []
+        out_xr: list[dict] = []
+        for x in xr:
+            if not isinstance(x, dict):
+                continue
+            out_xr.append({
+                "by": str(x.get("by") or ""),
+                "stance": str(x.get("stance") or ""),
+                "evidence": san(evidence_text(x.get("evidence"))),
+                "note": san(x.get("note", "")),
+            })
+        return out_xr
+
+    def san_signals(gs: object) -> list[dict]:
+        if not isinstance(gs, list):
+            return []
+        out_gs: list[dict] = []
+        for s in gs:
+            if not isinstance(s, dict):
+                continue
+            item_s = dict(s)
+            for key in ("title", "rule", "why", "evidence"):
+                if key in item_s and isinstance(item_s[key], str):
+                    item_s[key] = san(item_s[key])
+            out_gs.append(item_s)
+        return out_gs
+
+    def san_proposals(gps: object) -> list[dict]:
+        if not isinstance(gps, list):
+            return []
+        out_gp: list[dict] = []
+        for g in gps:
+            if not isinstance(g, dict):
+                continue
+            item_g = dict(g)
+            for key in ("title", "rule", "why", "evidence", "tradeoff", "drop_reason", "applied_note"):
+                if key in item_g and isinstance(item_g[key], str):
+                    item_g[key] = san(item_g[key])
+            out_gp.append(item_g)
+        return out_gp
+
+    def san_tradeoffs(trs: object) -> list[dict]:
+        if not isinstance(trs, list):
+            return []
+        out_tr: list[dict] = []
+        for t in trs:
+            if not isinstance(t, dict):
+                continue
+            item_t = dict(t)
+            if isinstance(item_t.get("note"), str):
+                item_t["note"] = san(item_t["note"])
+            out_tr.append(item_t)
+        return out_tr
 
     findings_out = []
     rejected_files = {}
@@ -1199,33 +1313,6 @@ def cmd_export_state(a: argparse.Namespace) -> None:
                 "ref_files": clean_ref_files(f),
             }
             continue
-        if f["status"] == "fixed":
-            ver = f.get("verification")
-            compact_ver = None
-            if isinstance(ver, dict):
-                compact_ver = {
-                    "rev": ver.get("rev"),
-                    "head": ver.get("head", ""),
-                    "verdict": ver.get("verdict", ""),
-                    "evidence": san(ver.get("evidence", "")),
-                    "note": san(ver.get("note", "")),
-                }
-            findings_out.append({
-                "id": f["id"],
-                "status": "fixed",
-                "severity": f["severity"],
-                "file": f["file"],
-                "line": f.get("line"),
-                "title": san(f["title"]),
-                "angles": f["angles"],
-                "round_found": f.get("round_found", 1),
-                "rev_found": f.get("rev_found", 1),
-                "ref_files": clean_ref_files(f),
-                "verification": compact_ver,
-            })
-            continue
-
-        is_minor = SEV[f["severity"]] < floor
         ver = f.get("verification")
         san_ver = None
         if isinstance(ver, dict):
@@ -1233,7 +1320,7 @@ def cmd_export_state(a: argparse.Namespace) -> None:
                 "rev": ver.get("rev"),
                 "head": ver.get("head", ""),
                 "verdict": ver.get("verdict", ""),
-                "evidence": "" if is_minor else san(ver.get("evidence", "")),
+                "evidence": san(ver.get("evidence", "")),
                 "note": san(ver.get("note", "")),
             }
         ar = f.get("author_response")
@@ -1243,7 +1330,7 @@ def cmd_export_state(a: argparse.Namespace) -> None:
                 "rev": ar.get("rev"),
                 "action": ar.get("action", ""),
                 "commit": ar.get("commit", ""),
-                "evidence": "" if is_minor else san(ar.get("evidence", "")),
+                "evidence": san(ar.get("evidence", "")),
                 "note": san(ar.get("note", "")),
             }
         findings_out.append({
@@ -1253,14 +1340,17 @@ def cmd_export_state(a: argparse.Namespace) -> None:
             "file": f["file"],
             "line": f.get("line"),
             "title": san(f["title"]),
-            "scenario": "" if is_minor else san(f.get("scenario", "")),
-            "evidence": "" if is_minor else san(evidence_text(f.get("evidence"))),
+            "scenario": san(f.get("scenario", "")),
+            "evidence": san(evidence_text(f.get("evidence"))),
             "suggested_fix": san(f.get("suggested_fix", "")),
             "angles": f["angles"],
             "round_found": f.get("round_found", 1),
             "rev_found": f.get("rev_found", 1),
             "resolution": san(f.get("resolution", "")),
-            "ref_files": clean_ref_files(f, minor_active=is_minor),
+            "ref_files": clean_ref_files(f),
+            "owner": san_owner(f.get("owner")),
+            "xref": san_xref(f.get("xref")),
+            "guide_signals": san_signals(f.get("guide_signals")),
             "verification": san_ver,
             "author_response": san_ar,
         })
@@ -1280,15 +1370,25 @@ def cmd_export_state(a: argparse.Namespace) -> None:
         "cycle": cycle,
         "max_cycles": a.max_cycles,
         "next_id": led["next_id"],
+        "next_guide_id": led.get("next_guide_id", 1),
         "findings": findings_out,
         "rejected_files": rejected_files,
+        "tradeoffs": san_tradeoffs(led.get("tradeoffs")),
+        "guide_proposals": san_proposals(led.get("guide_proposals")),
     }
 
     if _compact_bytes(state) > MAX_STATE_BYTES:
         for item in state["findings"]:
-            if item["status"] == "fixed" and isinstance(item.get("verification"), dict):
-                item["verification"]["note"] = _trunc(item["verification"].get("note", ""), 200)
-                item["verification"]["evidence"] = _trunc(item["verification"].get("evidence", ""), 200)
+            if item["status"] == "fixed":
+                if isinstance(item.get("verification"), dict):
+                    item["verification"]["note"] = _trunc(item["verification"].get("note", ""), 200)
+                    item["verification"]["evidence"] = _trunc(item["verification"].get("evidence", ""), 200)
+                for key in ("scenario", "evidence", "suggested_fix"):
+                    item[key] = _trunc(item.get(key, ""), 200)
+                for x in item.get("xref") or []:
+                    if isinstance(x, dict):
+                        x["note"] = _trunc(x.get("note", ""), 200)
+                        x["evidence"] = _trunc(x.get("evidence", ""), 200)
         for info in state["rejected_files"].values():
             for key in ("reason", "scenario", "evidence", "suggested_fix"):
                 info[key] = _trunc(info.get(key, ""), 200)
@@ -1297,11 +1397,13 @@ def cmd_export_state(a: argparse.Namespace) -> None:
         for item in state["findings"]:
             if item["status"] == "fixed":
                 item["verification"] = None
+                item["xref"] = []
         for info in state["rejected_files"].values():
             info["scenario"] = ""
             info["evidence"] = ""
             info["suggested_fix"] = ""
             info["reason"] = _trunc(info.get("reason", ""), 160)
+        state["guide_proposals"] = [g for g in state["guide_proposals"] if g.get("status") != "dropped"]
 
     if _compact_bytes(state) > MAX_STATE_BYTES:
         state["state_compacted"] = True
@@ -1310,6 +1412,9 @@ def cmd_export_state(a: argparse.Namespace) -> None:
             if item["status"] != "fixed":
                 for key in ("scenario", "evidence", "suggested_fix", "resolution"):
                     item[key] = _trunc(item.get(key, ""), 240)
+                for x in item.get("xref") or []:
+                    if isinstance(x, dict):
+                        x["note"] = _trunc(x.get("note", ""), 120)
 
     sz = _compact_bytes(state)
     if sz > HARD_STATE_LIMIT:
@@ -1317,7 +1422,7 @@ def cmd_export_state(a: argparse.Namespace) -> None:
 
     text = json.dumps(state, indent=2) + "\n"
     if a.out:
-        Path(a.out).write_text(text, encoding="utf-8")
+        _atomic_write_text(Path(a.out), text)
         print(f"state exported to {a.out} (rev {rev}, verdict={verdict}, turn={turn})")
     else:
         print(text, end="")
@@ -1342,6 +1447,14 @@ def _unwrap_state(raw: object, src: str = "state-json") -> dict:
     sys.exit(f"{src}: does not contain a valid local-review state payload")
 
 
+def _validate_dict_list(val: object, field_name: str, src: str) -> list[dict]:
+    if val is None:
+        return []
+    if not isinstance(val, list) or not all(isinstance(x, dict) for x in val):
+        sys.exit(f"{src}: '{field_name}' must be a JSON list of objects")
+    return [dict(x) for x in val]
+
+
 def cmd_import_state(a: argparse.Namespace) -> None:
     wd = Path(a.workdir)
     raw = json.loads(Path(a.state_json).read_text(encoding="utf-8"))
@@ -1363,6 +1476,13 @@ def cmd_import_state(a: argparse.Namespace) -> None:
         st = item["status"]
         if st not in ALLOWED_IMPORT_STATUSES:
             sys.exit(f"{a.state_json}: finding {item['id']} has unsupported status {st!r}")
+        owner_val = item.get("owner")
+        if owner_val is not None and not isinstance(owner_val, dict):
+            sys.exit(f"{a.state_json}: finding {item['id']} 'owner' must be an object or null")
+        xref_list = _validate_dict_list(item.get("xref"), f"finding {item['id']}.xref", str(a.state_json))
+        sig_list = _validate_dict_list(
+            item.get("guide_signals"), f"finding {item['id']}.guide_signals", str(a.state_json)
+        )
         findings.append({
             "id": item["id"],
             "status": st,
@@ -1376,11 +1496,12 @@ def cmd_import_state(a: argparse.Namespace) -> None:
             "angles": list(item.get("angles") or []),
             "round_found": int(item.get("round_found", 1)),
             "rev_found": int(item.get("rev_found", 1)),
-            "xref": [],
-            "owner": None,
+            "xref": xref_list,
+            "owner": dict(owner_val) if isinstance(owner_val, dict) else None,
             "resolution": item.get("resolution", ""),
             "judges": [],
             "ref_files": list(item.get("ref_files") or []),
+            "guide_signals": sig_list,
             "verification": item.get("verification"),
             "author_response": item.get("author_response"),
         })
@@ -1413,6 +1534,9 @@ def cmd_import_state(a: argparse.Namespace) -> None:
             "author_response": None,
         })
 
+    imported_tradeoffs = _validate_dict_list(state.get("tradeoffs"), "tradeoffs", str(a.state_json))
+    imported_proposals = _validate_dict_list(state.get("guide_proposals"), "guide_proposals", str(a.state_json))
+
     def id_key(f: dict) -> tuple[int, str]:
         m = re.fullmatch(r"F(\d+)", str(f["id"]))
         return (int(m.group(1)), str(f["id"])) if m else (10**9, str(f["id"]))
@@ -1420,6 +1544,11 @@ def cmd_import_state(a: argparse.Namespace) -> None:
     findings.sort(key=id_key)
     max_num = max([int(m.group(1)) for f in findings if (m := re.fullmatch(r"F(\d+)", str(f["id"])))], default=0)
     next_id = max(int(state.get("next_id", 1)), max_num + 1)
+    max_gnum = max(
+        [int(m.group(1)) for g in imported_proposals if (m := re.fullmatch(r"G(\d+)", str(g.get("id", ""))))],
+        default=0,
+    )
+    next_guide_id = max(int(state.get("next_guide_id", 1)), max_gnum + 1)
     max_rnd = max([f["round_found"] for f in findings] or [1])
     panel = list(state.get("panel") or [])
     rev = int(state.get("rev", 1))
@@ -1427,23 +1556,24 @@ def cmd_import_state(a: argparse.Namespace) -> None:
     head = state.get("head_sha", "")
     prev_head = state.get("prev_head_sha", "")
 
-    wd.mkdir(parents=True, exist_ok=True)
-    led = {
-        "base": base,
-        "head": head,
-        "target": state.get("target", ""),
-        "min_severity": sev(state.get("min_severity")),
-        "panel": panel,
-        "revision": rev,
-        "revisions": [{"rev": rev, "base": base, "head": head, "prev_head": prev_head, "delta_files": []}],
-        "next_id": next_id,
-        "next_guide_id": 1,
-        "findings": findings,
-        "guide_proposals": [],
-        "rounds": [{"n": max_rnd, "panel": list(panel), "finders": []}],
-    }
-    save(wd, led)
-    _clear_verify_artifacts(wd, min_rev=rev + 1)
+    with _ledger_lock(wd):
+        led = {
+            "base": base,
+            "head": head,
+            "target": state.get("target", ""),
+            "min_severity": sev(state.get("min_severity")),
+            "panel": panel,
+            "revision": rev,
+            "revisions": [{"rev": rev, "base": base, "head": head, "prev_head": prev_head, "delta_files": []}],
+            "next_id": next_id,
+            "next_guide_id": next_guide_id,
+            "findings": findings,
+            "tradeoffs": imported_tradeoffs,
+            "guide_proposals": imported_proposals,
+            "rounds": [{"n": max_rnd, "panel": list(panel), "finders": []}],
+        }
+        save(wd, led)
+        _clear_verify_artifacts(wd, min_rev=rev + 1)
     print(f"imported rev {rev} into {wd} ({len(findings)} findings, next_id=F{next_id})")
 
 
@@ -1644,8 +1774,10 @@ def cmd_report(a) -> None:
         out += ["None at medium or above.", ""]
     if minor:  # one line each: lows and nits are worth listing, not worth a page
         out += ["## Minor (low / nit)", ""]
-        out += [f"- [{f['severity']}] {f['title']} (`{f['file']}:{f.get('line', '?')}`). *Fix:* {f['suggested_fix']}"
-                for f in minor]
+        out += [
+            f"- {f['id'] + ' ' if rev > 1 else ''}[{f['severity']}] {f['title']} (`{f['file']}:{f.get('line', '?')}`). *Fix:* {f['suggested_fix']}"
+            for f in minor
+        ]
         out.append("")
     if rev > 1:
         withdrawn = [f for f in rej if (f.get("verification") or {}).get("verdict") == "withdrawn"]
@@ -1673,7 +1805,10 @@ def cmd_report(a) -> None:
     out += [f"- **{t['finding']}** vs {t.get('with') or t['by']}: {t['note']} **Recommendation:** _planner to fill_"
             for t in led.get("tradeoffs", []) if t["finding"] in live] or ["None."]
     out += ["", "## Disputed (needs your call)"]
-    out += [f"- **{f['title']}** (`{f['file']}:{f.get('line', '?')}`): {f.get('resolution') or ''}" for f in disp] or ["None."]
+    out += [
+        f"- {f['id'] + ': ' if rev > 1 else ''}**{f['title']}** (`{f['file']}:{f.get('line', '?')}`): {f.get('resolution') or ''}"
+        for f in disp
+    ] or ["None."]
     out += ["", "## Style & best-practice guide updates"]
     guides = [g for g in led.get("guide_proposals", []) if g["status"] == "proposed"]
     applied = [g for g in led.get("guide_proposals", []) if g["status"] == "applied"]
@@ -1729,8 +1864,11 @@ def cmd_report(a) -> None:
         out.append(f"- {f['id']}: judged by {', '.join(f['judges']) or '-'}" + (f"; owner: {f['owner']['decision']}" if f.get("owner") else ""))
     text = "\n".join(out) + "\n"
     dest = Path(a.out) if a.out else wd / "report.md"
-    dest.write_text(text, encoding="utf-8")
+    _atomic_write_text(dest, text)
     print(f"draft report written to {dest} (fill in trade-off recommendations and coverage notes)")
+
+
+LOCKED_MUTATING_CMDS = {"ingest", "route", "triage", "resolve", "merge", "panel", "rev-start", "verify-ingest", "guide"}
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1776,7 +1914,12 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("summary"); p.add_argument("workdir")
     p = sub.add_parser("report"); p.add_argument("workdir"); p.add_argument("--out")
     a = ap.parse_args(argv)
-    globals()[f"cmd_{a.cmd.replace('-', '_')}"](a)
+    fn = globals()[f"cmd_{a.cmd.replace('-', '_')}"]
+    if a.cmd in LOCKED_MUTATING_CMDS:
+        with _ledger_lock(Path(a.workdir)):
+            fn(a)
+    else:
+        fn(a)
 
 
 if __name__ == "__main__":

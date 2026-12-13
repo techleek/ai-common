@@ -601,7 +601,9 @@ class LedgerTest(unittest.TestCase):
         state = json.loads(raw_text)
         self.assertIn("WORKDIR", state["target"])
         by_id = {x["id"]: x for x in state["findings"]}
-        self.assertEqual((by_id["F1"]["scenario"], by_id["F1"]["evidence"]), ("", ""))
+        self.assertEqual(by_id["F1"]["scenario"], "minor verbose scenario")
+        self.assertEqual(by_id["F1"]["evidence"], "logged at WORKDIR/minor.log")
+        self.assertEqual(by_id["F1"]["ref_files"], ["a.py"])
         self.assertEqual(by_id["F2"]["scenario"], "reads WORKDIR/secret.json")
 
         # Exceed MAX_STATE_BYTES (28KB) with large scenario/evidence -> trims & compacts <= 28KB
@@ -939,6 +941,352 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual((ship4["verdict"], ship4["turn"]), ("ship", "done"))
         led2 = json.loads((wd2 / "ledger.json").read_text())
         self.assertEqual((led2["findings"][0]["verification"]["rev"], led2["findings"][0]["verification"]["head"]), (4, "H4"))
+
+    def test_fixed_finding_preserves_guide_proposals_and_corroborations(self):
+        self.run_cmd("init", "--base", "b1", "--head", "H1", "--target", "PR", "--panel", PANEL)
+        f1 = self.f("uses mktemp", file="a.py", line=10, severity="high")
+        f1["evidence"] = "violates [F-007] at a.py:10"
+        f1["guide"] = {
+            "action": "propose",
+            "scope": "shared",
+            "target": "python",
+            "title": "Avoid mktemp",
+            "rule": "Use mkstemp",
+        }
+        self.write("r1-find-bug-hunter.json", [f1])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "open")
+
+        props_r1 = self.led()["guide_proposals"]
+        self.assertEqual(len(props_r1), 2)
+        self.assertEqual(
+            {(p["action"], p["target"], p["status"]) for p in props_r1},
+            {("propose", "python", "proposed"), ("corroborate", "F-007", "proposed")},
+        )
+
+        # Rev 2 verifies F1 as fixed -> both explicit proposal and [F-007] corroboration must remain proposed
+        self.run_cmd("rev-start", "--head", "H2", "--delta-files", "a.py")
+        self.write("rev2-verify.json", [
+            {"id": "F1", "head": "H2", "verdict": "fixed", "evidence": "a.py:10", "note": "switched to mkstemp"},
+        ])
+        self.run_cmd("verify-ingest", "--rev", "2")
+        self.assertEqual(self.led()["findings"][0]["status"], "fixed")
+        props_r2 = self.led()["guide_proposals"]
+        self.assertEqual(len(props_r2), 2)
+        self.assertTrue(all(p["status"] == "proposed" for p in props_r2))
+
+        # export-state + import-state into fresh workdir preserves guide_proposals, next_guide_id, and guide_signals
+        st_p = self.wd / "roundtrip_guide.json"
+        self.run_cmd("export-state", "--out", str(st_p), "--cycle", "1", "--max-cycles", "3")
+        wd2 = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, wd2)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ledger.main(["import-state", str(wd2), "--state-json", str(st_p)])
+        led2 = json.loads((wd2 / "ledger.json").read_text())
+        self.assertEqual(led2["next_guide_id"], 3)
+        self.assertEqual(len(led2["guide_proposals"]), 2)
+        self.assertTrue(any(s.get("target") == "python" for s in led2["findings"][0]["guide_signals"]))
+
+    def test_withdrawn_rejects_stale_rev_rebuttal_and_recheck_reopens_on_still_open(self):
+        self.run_cmd("init", "--base", "b1", "--head", "H1", "--target", "PR", "--panel", PANEL)
+        self.write("r1-find-bug-hunter.json", [
+            self.f("bug one", file="a.py", line=10, severity="high"),
+            self.f("bug two", file="b.py", line=20, severity="high"),
+            self.f("bug three", file="c.py", line=30, severity="high"),
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "open")
+        self.run_cmd("resolve", "F2", "--status", "confirmed", "--note", "open")
+        self.run_cmd("resolve", "F3", "--status", "rejected", "--note", "looked safe")
+        led = self.led()
+        led["findings"][2]["owner"] = {"decision": "retract", "reason": "looked safe"}
+        (self.wd / "ledger.json").write_text(json.dumps(led, indent=2))
+
+        # Rev 2: F1 has disagree (deep packet), F2 has fixed (std packet)
+        self.write("rev2-author.json", [
+            {"id": "F1", "action": "disagree", "note": "intended"},
+            {"id": "F2", "action": "fixed", "commit": "H2", "evidence": "b.py:20"},
+        ])
+        self.run_cmd("rev-start", "--head", "H2", "--delta-files", "a.py,b.py", "--author-json", str(self.wd / "rev2-author.json"))
+        self.write("rev2-verify-deep.json", [
+            {"id": "F1", "head": "H2", "verdict": "still_open", "evidence": "a.py:10", "note": "still buggy"},
+        ])
+        self.write("rev2-verify.json", [
+            {"id": "F2", "head": "H2", "verdict": "fixed", "evidence": "b.py:20", "note": "patched"},
+        ])
+        self.run_cmd("verify-ingest", "--rev", "2")
+        self.assertEqual(self.led()["findings"][1]["status"], "fixed")
+
+        # Rev 3 (NO current-rev author-json): F1 withdrawn downgraded to disputed; F2 still_open reopens; F3 regressed clears retract owner
+        self.run_cmd("rev-start", "--head", "H3", "--delta-files", "a.py,b.py,c.py")
+        self.write("rev3-verify-deep.json", [
+            {"id": "F1", "head": "H3", "verdict": "withdrawn", "evidence": "a.py:10", "note": "reconsidering rev2"},
+        ])
+        self.write("rev3-verify.json", [
+            {"id": "F2", "head": "H3", "verdict": "still_open", "evidence": "b.py:20", "note": "reintroduced bug"},
+            {"id": "F3", "head": "H3", "verdict": "regressed", "evidence": "c.py:30", "note": "guard removed"},
+        ])
+        out3 = self.run_cmd("verify-ingest", "--rev", "3")
+        self.assertIn("lacks current-rev author rebuttal", out3)
+        by_fid = {x["id"]: x for x in self.led()["findings"]}
+        self.assertEqual(by_fid["F1"]["status"], "disputed")
+        self.assertEqual(by_fid["F2"]["status"], "confirmed")
+        self.assertEqual(by_fid["F3"]["status"], "confirmed")
+        self.assertIsNone(by_fid["F3"]["owner"])
+
+    def test_import_state_unwraps_gh_state_and_sorts_numeric_ids(self):
+        inner_state = {
+            "schema": 1,
+            "kind": "review",
+            "rev": 2,
+            "base_sha": "b1",
+            "head_sha": "h2",
+            "prev_head_sha": "h1",
+            "target": "PR",
+            "min_severity": "medium",
+            "panel": ["bug-hunter"],
+            "next_id": 5,
+            "next_guide_id": 2,
+            "findings": [
+                {
+                    "id": "F10", "status": "confirmed", "severity": "high", "file": "c.py", "line": 3, "title": "tenth",
+                    "owner": {"decision": "uphold", "reason": "real bug"},
+                    "xref": [{"by": "concurrency", "stance": "endorse", "evidence": "c.py:3", "note": "agreed"}],
+                    "guide_signals": [{"action": "propose", "scope": "repo", "target": "c", "rule": "do x"}],
+                },
+                {"id": "F2", "status": "confirmed", "severity": "high", "file": "b.py", "line": 2, "title": "second"},
+                {"id": "F1", "status": "fixed", "severity": "high", "file": "a.py", "line": 1, "title": "first"},
+            ],
+            "tradeoffs": [{"finding": "F10", "with": "perf", "note": "keep safe"}],
+            "guide_proposals": [{"id": "G3", "status": "proposed", "action": "propose", "scope": "repo", "target": "x", "rule": "r"}],
+        }
+
+        for wrapped in ({"payload": inner_state}, {"latest_review": {"payload": inner_state}}):
+            wd_ok = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, wd_ok)
+            st_p = self.wd / "wrapped.json"
+            st_p.write_text(json.dumps(wrapped))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                ledger.main(["import-state", str(wd_ok), "--state-json", str(st_p)])
+            led_ok = json.loads((wd_ok / "ledger.json").read_text())
+            self.assertEqual([x["id"] for x in led_ok["findings"]], ["F1", "F2", "F10"])
+            self.assertEqual((led_ok["next_id"], led_ok["next_guide_id"]), (11, 4))
+            self.assertEqual(led_ok["findings"][2]["owner"], {"decision": "uphold", "reason": "real bug"})
+            self.assertEqual(len(led_ok["findings"][2]["xref"]), 1)
+            self.assertEqual(len(led_ok["findings"][2]["guide_signals"]), 1)
+            self.assertEqual(led_ok["tradeoffs"], inner_state["tradeoffs"])
+            self.assertEqual(led_ok["guide_proposals"], inner_state["guide_proposals"])
+
+        # Fail-closed validation on malformed owner, xref, tradeoffs, guide_proposals
+        wd_guard = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, wd_guard)
+        guard_file = wd_guard / "ledger.json"
+        guard_file.write_text('{"keep": "intact"}\n')
+        bad_cases = [
+            {**inner_state, "findings": [{**inner_state["findings"][0], "owner": "bad-string"}]},
+            {**inner_state, "findings": [{**inner_state["findings"][0], "xref": ["not-a-dict"]}]},
+            {**inner_state, "tradeoffs": "not-a-list"},
+            {**inner_state, "guide_proposals": [123]},
+        ]
+        for idx_bad, payload in enumerate(bad_cases):
+            bp = self.wd / f"bad_imp_{idx_bad}.json"
+            bp.write_text(json.dumps(payload))
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                ledger.main(["import-state", str(wd_guard), "--state-json", str(bp)])
+            self.assertEqual(guard_file.read_text(), '{"keep": "intact"}\n')
+
+    def test_export_state_ships_with_minor_only_and_tier1_tier2_compaction(self):
+        # Case A: Minor-only confirmed findings still ship when below min_severity floor, while preserving sanitized minor text
+        self.run_cmd("init", "--base", "b1", "--head", "h1", "--target", "PR", "--min-severity", "medium", "--panel", PANEL)
+        minor_f = self.f("nit wording", file="m.py", line=3, severity="low")
+        minor_f["scenario"] = "minor detail"
+        minor_f["evidence"] = "m.py:3"
+        minor_f["suggested_fix"] = "reword"
+        self.write("r1-find-style.json", [minor_f])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "minor")
+        ship_p = self.wd / "minor_ship.json"
+        self.run_cmd("export-state", "--out", str(ship_p))
+        ship_st = json.loads(ship_p.read_text())
+        self.assertEqual((ship_st["verdict"], ship_st["turn"]), ("ship", "done"))
+        self.assertEqual(ship_st["findings"][0]["suggested_fix"], "reword")
+
+        # Case B: Tier 1 compaction trims fixed finding/verification verbose text without setting state_compacted or dropping verification dict
+        wd_t1 = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, wd_t1)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ledger.main(["init", str(wd_t1), "--base", "b1", "--head", "h1", "--target", "PR", "--panel", PANEL])
+            (wd_t1 / "r1-find-bug-hunter.json").write_text(json.dumps([
+                self.f("active bug", file="a.py", line=1, severity="high"),
+                self.f("fixed bug", file="b.py", line=2, severity="high"),
+            ]))
+            ledger.main(["ingest", str(wd_t1), "--round", "1", "--phase", "find"])
+            ledger.main(["resolve", str(wd_t1), "F1", "--status", "confirmed", "--note", "open"])
+            ledger.main(["resolve", str(wd_t1), "F2", "--status", "confirmed", "--note", "open"])
+        led1 = json.loads((wd_t1 / "ledger.json").read_text())
+        led1["findings"][0]["scenario"] = "active-" + ("A" * 300)
+        led1["findings"][1]["status"] = "fixed"
+        led1["findings"][1]["scenario"] = "S" * 16000
+        led1["findings"][1]["verification"] = {"rev": 2, "head": "h2", "verdict": "fixed", "evidence": "b.py:2", "note": "N" * 16000}
+        (wd_t1 / "ledger.json").write_text(json.dumps(led1, indent=2))
+        t1_out = wd_t1 / "t1.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ledger.main(["export-state", str(wd_t1), "--out", str(t1_out)])
+        st1 = json.loads(t1_out.read_text())
+        self.assertNotIn("state_compacted", st1)
+        self.assertLessEqual(ledger._compact_bytes(st1), ledger.MAX_STATE_BYTES)
+        by1 = {x["id"]: x for x in st1["findings"]}
+        self.assertEqual(len(by1["F1"]["scenario"]), 307)
+        self.assertIsInstance(by1["F2"]["verification"], dict)
+        self.assertLessEqual(len(by1["F2"]["verification"]["note"]), 200)
+
+        # Case C: Tier 2 drops fixed verification & xref, strips rejected details, and removes dropped guide proposals without Tier 3
+        wd_t2 = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, wd_t2)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ledger.main(["init", str(wd_t2), "--base", "b1", "--head", "h1", "--target", "PR", "--panel", PANEL])
+        led2 = json.loads((wd_t2 / "ledger.json").read_text())
+        xref_items = [
+            {"by": f"ang{j}", "stance": "endorse", "evidence": f"f{j}.py:1 " + ("E" * 170), "note": "N" * 190}
+            for j in range(3)
+        ]
+        for i in range(1, 16):
+            led2["findings"].append({
+                "id": f"F{i}", "status": "fixed", "severity": "high", "file": f"f{i}.py", "line": i, "title": f"fixed {i}",
+                "scenario": "S" * 150, "evidence": f"f{i}.py:{i} " + ("E" * 130), "suggested_fix": "F" * 150,
+                "angles": ["bug-hunter"], "round_found": 1, "rev_found": 1, "resolution": "done", "judges": [],
+                "xref": [dict(x) for x in xref_items], "owner": None, "guide_signals": [],
+                "verification": {"rev": 2, "head": "h2", "verdict": "fixed", "evidence": "V" * 190, "note": "M" * 190},
+                "author_response": None,
+            })
+        led2["findings"].append({
+            "id": "F16", "status": "rejected", "severity": "high", "file": "rej.py", "line": 9, "title": "rej",
+            "scenario": "RS" * 80, "evidence": "RE" * 80, "suggested_fix": "RF" * 80,
+            "angles": ["bug-hunter"], "round_found": 1, "rev_found": 1, "resolution": "RR" * 95, "judges": [],
+            "xref": [], "owner": None, "guide_signals": [], "verification": None, "author_response": None,
+        })
+        led2["next_id"] = 17
+        led2["guide_proposals"] = [
+            {"id": "G1", "status": "proposed", "action": "propose", "scope": "repo", "target": "t1", "rule": "keep"},
+            {"id": "G2", "status": "dropped", "action": "propose", "scope": "repo", "target": "t2", "rule": "drop"},
+        ]
+        led2["next_guide_id"] = 3
+        (wd_t2 / "ledger.json").write_text(json.dumps(led2, indent=2))
+        t2_out = wd_t2 / "t2.json"
+        err_t2 = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_t2):
+            ledger.main(["export-state", str(wd_t2), "--out", str(t2_out)])
+        self.assertEqual(err_t2.getvalue(), "")
+        st2 = json.loads(t2_out.read_text())
+        self.assertNotIn("state_compacted", st2)
+        self.assertLessEqual(ledger._compact_bytes(st2), ledger.MAX_STATE_BYTES)
+        self.assertIsNone(st2["findings"][0]["verification"])
+        self.assertEqual(st2["findings"][0]["xref"], [])
+        self.assertEqual(st2["rejected_files"]["F16"]["scenario"], "")
+        self.assertEqual(st2["rejected_files"]["F16"]["evidence"], "")
+        self.assertEqual(st2["rejected_files"]["F16"]["suggested_fix"], "")
+        self.assertEqual([g["id"] for g in st2["guide_proposals"]], ["G1"])
+
+    def test_parse_patch_files_dev_null_and_verify_ingest_metadata_errors(self):
+        patch_text = "\n".join([
+            "diff --git a/new.py b/new.py",
+            "new file mode 100644",
+            "--- /dev/null",
+            "+++ b/new.py",
+            "@@ -0,0 +1 @@",
+            "+x = 1",
+            "diff --git a/old.py b/old.py",
+            "deleted file mode 100644",
+            "--- a/old.py",
+            "+++ /dev/null",
+            "@@ -1 +0,0 @@",
+            "-y = 2",
+            "diff --git a/src.py b/dst.py",
+            "rename from src.py",
+            "rename to dst.py",
+            "--- a/tab.py\t2026-01-01",
+            "+++ b/tab.py\t2026-01-02",
+        ])
+        self.assertEqual(ledger.parse_patch_files(patch_text), ["dst.py", "new.py", "old.py", "src.py", "tab.py"])
+
+        self.run_cmd("init", "--base", "b1", "--head", "H1", "--target", "PR", "--panel", PANEL)
+        self.write("r1-find-bug-hunter.json", [
+            self.f("bug one", file="a.py", line=10, severity="high"),
+            self.f("bug two", file="b.py", line=20, severity="high"),
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "open")
+        self.run_cmd("resolve", "F2", "--status", "confirmed", "--note", "open")
+        self.run_cmd("rev-start", "--head", "H2", "--delta-files", "a.py,b.py")
+        before_ledger = (self.wd / "ledger.json").read_text()
+
+        # Wrong --rev vs active revision
+        with self.assertRaises(SystemExit) as cm_rev:
+            self.run_cmd("verify-ingest", "--rev", "9")
+        self.assertIn("active revision is 2", str(cm_rev.exception))
+
+        invalid_payloads = [
+            ({"rev": 9, "results": [{"id": "F1", "head": "H2", "verdict": "fixed", "evidence": "a.py:10"}]}, "has rev 9"),
+            ({"packet": "wrong.json", "results": [{"id": "F1", "head": "H2", "verdict": "fixed", "evidence": "a.py:10"}]}, "declares packet 'wrong.json'"),
+            ([{"id": "F1", "rev": 9, "head": "H2", "verdict": "fixed", "evidence": "a.py:10"}], "has rev 9"),
+            ([{"id": "F1", "packet": "wrong.json", "head": "H2", "verdict": "fixed", "evidence": "a.py:10"}], "declares packet 'wrong.json'"),
+            ([{"id": "F1", "verdict": "fixed", "evidence": "a.py:10"}], "missing 'head'"),
+            ([{"id": "F1", "head": "WRONG", "verdict": "fixed", "evidence": "a.py:10"}], "has head 'WRONG'"),
+            ([
+                {"id": "F1", "head": "H2", "verdict": "fixed", "evidence": "a.py:10"},
+                {"id": "F1", "head": "H2", "verdict": "fixed", "evidence": "a.py:10"},
+            ], "duplicate verdict for F1"),
+        ]
+        for payload, err_sub in invalid_payloads:
+            self.write("rev2-verify.json", payload)
+            with self.assertRaises(SystemExit) as cm_bad:
+                self.run_cmd("verify-ingest", "--rev", "2")
+            self.assertIn(err_sub, str(cm_bad.exception))
+            self.assertEqual((self.wd / "ledger.json").read_text(), before_ledger)
+
+    def test_merge_rejects_already_merged_and_preserves_ref_files_and_report_ids(self):
+        self.run_cmd("init", "--base", "b1", "--head", "H1", "--target", "PR", "--min-severity", "medium", "--panel", PANEL)
+        f2 = self.f("dup bug", file="b.py", line=20, severity="medium")
+        f2["evidence"] = "see helper.py:5"
+        self.write("r1-find-bug-hunter.json", [
+            self.f("main bug", file="a.py", line=10, severity="high"),
+            f2,
+            self.f("minor issue", file="c.py", line=30, severity="low"),
+            self.f("disputed issue", file="d.py", line=40, severity="high"),
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        led = self.led()
+        led["findings"][1]["ref_files"] = ["extra.py"]
+        (self.wd / "ledger.json").write_text(json.dumps(led, indent=2))
+
+        self.run_cmd("merge", "F2", "--into", "F1")
+        by_fid = {x["id"]: x for x in self.led()["findings"]}
+        self.assertEqual(by_fid["F2"]["status"], "merged")
+        self.assertTrue({"b.py", "extra.py"}.issubset(set(by_fid["F1"].get("ref_files") or [])))
+
+        for src_id, dst_id in (("F2", "F3"), ("F3", "F2")):
+            with self.assertRaises(SystemExit) as cm_m:
+                self.run_cmd("merge", src_id, "--into", dst_id)
+            self.assertIn("must not already have status 'merged'", str(cm_m.exception))
+
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "open")
+        self.run_cmd("resolve", "F3", "--status", "confirmed", "--note", "minor")
+        self.run_cmd("resolve", "F4", "--status", "disputed", "--note", "needs call")
+
+        # Report at rev == 1 omits F-IDs on Minor and Disputed bullets
+        self.run_cmd("report")
+        rep1 = (self.wd / "report.md").read_text()
+        self.assertIn("- [low] minor issue", rep1)
+        self.assertNotIn("- F3 [low]", rep1)
+        self.assertIn("- **disputed issue**", rep1)
+        self.assertNotIn("- F4: **", rep1)
+
+        # Report at rev > 1 prefixes F-IDs on Minor and Disputed bullets
+        self.run_cmd("rev-start", "--head", "H2", "--delta-files", "x.py")
+        self.run_cmd("report")
+        rep2 = (self.wd / "report.md").read_text()
+        self.assertIn("- F3 [low] minor issue", rep2)
+        self.assertIn("- F4: **disputed issue**", rep2)
 
     def test_guide_finder_signal_survives_confirmed_and_drops_on_reject(self):
         f1 = self.f("uses mktemp", file="a.py", line=10, severity="high")

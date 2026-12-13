@@ -33,8 +33,8 @@ See `references/protocol.md` for `responses.json` schema, `gh_bridge.py` flags, 
 4. Check the local git repository and enforce `HEAD == pr.head_sha`:
    - Resolve `<head_remote>` by matching `HEAD_REPO` + `PR_HOST` (or `HEAD_CLONE_URL` / `HEAD_SSH_URL`) against `git remote -v`. If no remote matches cleanly, stop and tell the user rather than pushing to the wrong remote.
    - Require a clean working tree (`git status --porcelain` empty); never overwrite uncommitted work.
-   - Verify the checked-out branch matches `HEAD_REF` (or switch only if the tree is clean), fetch `<head_remote>`, and compare `git rev-parse HEAD` against `pr.head_sha` from `WORKDIR/gh-state.json`.
-   - If `HEAD` is strictly behind `pr.head_sha` (`git merge-base --is-ancestor HEAD <pr.head_sha>`), run `git pull --ff-only <head_remote> <HEAD_REF>` and re-verify `git rev-parse HEAD == pr.head_sha`.
+   - Verify `HEAD_REF` does not start with `-` (stop if it does), confirm the checked-out branch matches `HEAD_REF` (or switch only if the tree is clean), fetch `<head_remote>`, and compare `git rev-parse HEAD` against `pr.head_sha` from `WORKDIR/gh-state.json`.
+   - If `HEAD` is strictly behind `pr.head_sha` (`git merge-base --is-ancestor HEAD <pr.head_sha>`), run `git pull --ff-only -- <head_remote> "refs/heads/$HEAD_REF"` and re-verify `git rev-parse HEAD == pr.head_sha`.
    - If `HEAD` is ahead or diverged (or dirty on another branch), **STOP** and ask the user (or isolate work in a clean git worktree checked out at `pr.head_sha`).
 5. Check `turn` in `WORKDIR/gh-state.json`:
    - `done`: PR is closed/merged or latest review verdict is `ship`. Report to the user and stop.
@@ -58,23 +58,22 @@ For each open finding (`status` `confirmed`, plus `disputed` if you can clarify 
   - `needs_user`: turns on product/API intent that only a human can decide — ask clearly in `note`.
 - Do **not** make harmful edits just to silence a finding; prefer structured `disagree` / `needs_user`.
 
-## Step 3: Implement, test, and push
+## Step 3: Implement, test, and commit
 
 1. Re-verify `git status --porcelain` is empty and `git rev-parse HEAD == pr.head_sha` before editing. Make minimal, focused edits for all items marked `fixed`, plus targeted regression tests.
 2. Run the repo's test suite and linters. **Never commit or push failing tests.**
 3. If every open item is `needs_user` (and no fixes were made), stop and ask the user instead of
    looping or posting an empty turn.
-4. If code changed, create an **additive** commit (avoid `--amend` or `--force` push so the reviewer
-   can diff cleanly and preserve history) and push explicitly to the verified PR head branch:
-   `git push <head_remote> HEAD:refs/heads/<HEAD_REF>` (stop if `<head_remote>` could not be verified in Step 1).
-   Record the commit SHA on each `fixed` item.
+4. If code changed, create an **additive** commit locally first (avoid `--amend` or `--force` push so the reviewer can diff cleanly and preserve history) and record the new commit SHA on each `fixed` item.
    If all items are pushback (`disagree` / `wontfix`), skip creating an empty commit (`head` stays `prev_head`).
 
-## Step 4: Post author response
+## Step 4: Prepare responses, push, and post author comment
 
-Write `WORKDIR/responses.json` (`[{"id", "action", "commit", "evidence", "note"}]`) and post using the pinned `PR_TARGET` and `HOST_FLAG`:
+Write `WORKDIR/responses.json` (`[{"id", "action", "commit", "evidence", "note"}]`) **before pushing**, then push (if code changed) and post the author response in a single chained command so the reviewer never wakes on push before rebuttals land:
 
 ```bash
+# If code changed (stop if <head_remote> or non-dash HEAD_REF could not be verified):
+git push -- <head_remote> "HEAD:refs/heads/$HEAD_REF" && \
 python3 SKILL_DIR/scripts/gh_bridge.py post-author \
   --pr "$PR_TARGET" $HOST_FLAG \
   --responses-json WORKDIR/responses.json \
@@ -85,6 +84,7 @@ python3 SKILL_DIR/scripts/gh_bridge.py post-author \
   --summary "<one-line summary of fixes / rebuttals>"
 ```
 
+(If all items are pushback without a commit, run the `post-author` command directly.)
 Save the returned `comment_id` and update `HEAD_SHA` to `<current HEAD SHA>`. If `--watch` is not set, report the posted comment URL and stop.
 
 ## Step 5: Watch for follow-up review (`--watch`)
@@ -106,7 +106,7 @@ Handle the exit code:
 - **`0` (`review_ready`):** repeat the full **Step 1** preflight:
   1. Re-run `B fetch-state --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS --out WORKDIR/gh-state.json`.
   2. Verify `turn == "author"`, PR `state == "OPEN"`, and `latest_review.comment_id` is newer than the review you already answered.
-  3. Re-check a clean working tree (`git status --porcelain` empty), fetch `<head_remote>`, and verify `git rev-parse HEAD == pr.head_sha` (fast-forward via `git pull --ff-only <head_remote> <HEAD_REF>` only if strictly behind; stop if ahead or diverged).
+  3. Re-check a clean working tree (`git status --porcelain` empty), confirm `HEAD_REF` does not start with `-`, fetch `<head_remote>`, and verify `git rev-parse HEAD == pr.head_sha` (fast-forward via `git pull --ff-only -- <head_remote> "refs/heads/$HEAD_REF"` only if strictly behind; stop if ahead or diverged).
   4. Update `cycle = latest_review.payload.cycle` (or `cycle + 1`); if `cycle >= max_cycles`, report remaining findings and stop; otherwise repeat from **Step 2**.
 - **`3` (`terminal` / `pr_closed`):** the reviewer returned `ship`, `needs_human`, or the PR closed/merged. Print the final verdict and stop.
 - **`2` (`timeout`):** re-run `B wait` if within the user's `--timeout` / session budget (saved ETag state avoids redundant API cost); otherwise tell the user and stop.
