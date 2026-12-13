@@ -891,18 +891,17 @@ def _save_wait_state(path: Path | None, state: dict[str, Any]) -> None:
         return
     lock_path = path.with_suffix(path.suffix + ".lock")
     with _file_lock(lock_path):
-        merged = dict(state)
         if path.is_file():
             try:
                 prev = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(prev, dict):
                     prev_ac = int(prev.get("after_comment") or 0)
-                    cur_ac = int(merged.get("after_comment") or 0)
+                    cur_ac = int(state.get("after_comment") or 0)
                     if prev_ac > cur_ac:
-                        merged["after_comment"] = prev_ac
+                        return
             except (OSError, json.JSONDecodeError, TypeError, ValueError):
                 pass
-        _atomic_write_text(path, json.dumps(merged, indent=2) + "\n")
+        _atomic_write_text(path, json.dumps(state, indent=2) + "\n")
 
 
 def _sync_author_head_lag(

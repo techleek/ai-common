@@ -1868,7 +1868,10 @@ def cmd_report(a) -> None:
     print(f"draft report written to {dest} (fill in trade-off recommendations and coverage notes)")
 
 
-LOCKED_MUTATING_CMDS = {"ingest", "route", "triage", "resolve", "merge", "panel", "rev-start", "verify-ingest", "guide"}
+LOCKED_MUTATING_CMDS = {
+    "ingest", "route", "triage", "resolve", "merge", "panel",
+    "rev-start", "verify-ingest", "guide", "status", "report",
+}
 
 
 def main(argv: list[str] | None = None) -> None:

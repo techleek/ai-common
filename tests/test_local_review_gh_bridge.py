@@ -1129,6 +1129,43 @@ class GhBridgeTest(unittest.TestCase):
         with_unclosed = "Prose with <!-- unclosed start\n<!-- another unclosed <!-- marker\n\n" + composed
         self.assertEqual(gh_bridge.parse_envelope(with_unclosed), ("review", payload))
 
+    def test_save_wait_state_does_not_clobber_newer_state(self):
+        state_file = self.td / "wait_state.json"
+        newer = {
+            "after_comment": 50,
+            "after_sha": "sha-new",
+            "etag_pr": '"pr-new"',
+            "etag_comments_url": "u2",
+            "etag_comments": '"c2"',
+            "page_etags": {"u2": '"c2"'},
+        }
+        stale = {
+            "after_comment": 20,
+            "after_sha": "sha-old",
+            "etag_pr": '"pr-old"',
+            "etag_comments_url": "u1",
+            "etag_comments": '"c1"',
+            "page_etags": {"u1": '"c1"'},
+        }
+        newest = {
+            "after_comment": 60,
+            "after_sha": "sha-60",
+            "etag_pr": '"pr-60"',
+            "etag_comments_url": "u3",
+            "etag_comments": '"c3"',
+            "page_etags": {"u3": '"c3"'},
+        }
+        gh_bridge._save_wait_state(state_file, newer)
+        self.assertEqual(json.loads(state_file.read_text()), newer)
+
+        # Older after_comment must not clobber after_sha, etag_pr, or page_etags
+        gh_bridge._save_wait_state(state_file, stale)
+        self.assertEqual(json.loads(state_file.read_text()), newer)
+
+        # Higher after_comment replaces the state cleanly
+        gh_bridge._save_wait_state(state_file, newest)
+        self.assertEqual(json.loads(state_file.read_text()), newest)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("ledger", ROOT / "skills/local-review/scripts/ledger.py")
@@ -1641,6 +1642,18 @@ class LedgerTest(unittest.TestCase):
         self.run_cmd("merge", "F2", "--into", "F1")
         proposals = [g for g in self.led()["guide_proposals"] if g["status"] == "proposed"]
         self.assertEqual([(g["action"], g["target"]) for g in proposals], [("clarify", "house.md#HOUSE-1")])
+
+    def test_status_and_report_acquire_ledger_lock(self):
+        self.assertTrue({"status", "report"}.issubset(ledger.LOCKED_MUTATING_CMDS))
+        self.seed()
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "lock check")
+        with mock.patch.object(ledger, "_ledger_lock", wraps=ledger._ledger_lock) as lock_spy:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                ledger.main(["status", str(self.wd)])
+                ledger.main(["report", str(self.wd)])
+        self.assertEqual(lock_spy.call_count, 2)
+        self.assertEqual(lock_spy.call_args_list[0].args[0], self.wd)
+        self.assertEqual(lock_spy.call_args_list[1].args[0], self.wd)
 
 
 if __name__ == "__main__":
