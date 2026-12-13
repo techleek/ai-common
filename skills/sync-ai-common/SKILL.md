@@ -19,37 +19,56 @@ Gemini CLI and Antigravity IDE/CLI get links when detected. Keep saved targets
 and skill selections unless the user asks to change them. Explicit `--target`
 flags replace the target list and can cause duplicates for hub readers.
 
-1. Locate `ai-skills` on PATH or in `$HOME/.local/bin`. Run `ai-skills status`
-   to identify the checkout. Without a launcher, look for `$AI_COMMON_HOME`,
-   then `$HOME/.agents/ai-common`, then a trusted persistent ai-common checkout
-   in the workspace. Verify it contains `skills/` and `scripts/ai_skills.py`.
-   If none exists, clone as described in step 2 first.
-   Use `python3 "$repo/scripts/ai_skills.py"` in place of `ai-skills` throughout
-   (Python 3.11+) when the launcher is missing. Set `repo` to the checkout
-   reported by `status`. Verify its origin is the intended repository
-   before making changes.
-2. **First install** (no `$HOME/.agents/ai-common.json`): if no checkout
-   exists, clone into an unused persistent location. For the default location run
-   ```sh
-   mkdir -p "$HOME/.agents"
-   git clone --branch main https://github.com/techleek/ai-common.git "$HOME/.agents/ai-common"
-   ```
-   Never overwrite an existing path or link skills to a temporary clone.
-   Run `ai-skills install` to select all by default, or supply the requested
-   `-s NAME` flags. A fresh clone needs no pull. For a pre-existing checkout,
-   apply the safeguards in step 3 before installing, then run update on clean main.
-3. **Refresh** an existing installation with `ai-skills update` on clean
-   `main`. This pulls and reconciles links, including newly detected tools.
-   Check `git -C "$repo" status --short --branch` first. For dirty, detached
-   or non-main checkouts, warn and leave the checkout untouched unless the
-   user requested local changes. To sync those changes use `ai-skills install`
-   without pulling, preserving any explicitly empty selection by skipping install
-   if the existing selection is empty. Never reset or switch branches.
-4. Run `ai-skills status` again. Report revision, targets, reachable skills,
-   conflicts, invalid or broken links and command failures. A pull warning
-   means only local skills were reconciled even if update exited successfully.
-   Leave foreign files and links alone. Mention that ephemeral environments
-   may lose links on teardown and clients may need a new session to reload.
+1. **Verify the source before running it.** Use Python 3.11+ and the intended
+   user's home. If `AI_SKILLS_HOME_DIR` points elsewhere, stop to clarify
+   the destination because the bootstrap script uses `HOME`. Set
+   `dest="$HOME/.agents/ai-common"`. A missing `$HOME/.agents/ai-common.json`
+   means first install. Stop on unreadable or invalid state.
+   - Check `AI_COMMON_HOME` first, then `$dest`. Validate each configured or
+     existing path as a trusted techleek/ai-common Git checkout with `skills/`,
+     `install.sh`, `bin/ai-skills` and `scripts/ai_skills.py`. Stop on an
+     invalid override, dangling link, conflicting checkouts or unexpected
+     origin. Never overwrite a foreign path, including `$HOME/.local/bin/ai-skills`.
+   - Use `$dest` when present. If absent on first install, use a verified
+     persistent source (`AI_COMMON_HOME` or a workspace checkout the user
+     wants linked), or clone main into the absent default path:
+     ```sh
+     mkdir -p "$HOME/.agents" &&
+       git clone --branch main https://github.com/techleek/ai-common.git "$dest"
+     ```
+     For existing state with a missing default checkout, stop and report the
+     missing path. Never link to a temporary clone.
+   - Set `repo` to the chosen absolute path. After verifying the override,
+     unset `AI_COMMON_HOME` for these commands so links use the logical
+     `$dest` path. On existing installs, run `"$dest/bin/ai-skills" status`
+     and confirm its checkout matches before changing anything.
+2. **Choose whether to pull.** Check `git -C "$repo" branch --show-current`
+   and `git -C "$repo" status --porcelain --untracked-files=no`. Stop on
+   inspection errors. For tracked changes, detached HEAD or a branch other
+   than main, leave links unchanged and explain that syncing would expose
+   local work unless the user explicitly requested that source. For requested
+   local work skip all pulls. Never reset or switch branches.
+3. **First install.** On pre-existing clean main, unless using local work,
+   run `git -C "$repo" pull --ff-only` before selecting skills. Stop and
+   report a failed pull. A fresh clone needs no pull. Use the bootstrap
+   script to create the launcher and configure automatic updates. In cloud
+   or ephemeral sessions prefix the command with `AI_SKILLS_NO_AUTOUPDATE=1`.
+   - Default checkout (including an existing link): `sh "$dest/install.sh"`.
+   - External source with absent destination:
+     `sh "$repo/install.sh" --source "$repo"`. This establishes the default
+     link before creating hub links. Never install directly from the source.
+   - Append one `-s NAME` per requested skill, otherwise install all.
+4. **Existing install.** Run `"$dest/bin/ai-skills" update` for clean main.
+   For explicitly requested local work use `"$dest/bin/ai-skills" install`
+   without arguments to reconcile without pulling. Skip that no-pull command
+   only if the existing state's `skills` is `[]`, since install would select all.
+5. **Verify.** Capture stderr and exit codes from each bootstrap, install or
+   update. Report conflicts even when `status` shows reachable files. A pull
+   warning from update means only local skills were reconciled. Run
+   `"$dest/bin/ai-skills" status` again and report revision, targets,
+   reachable skills, invalid or broken links and failures. Leave foreign files
+   and links alone. Ephemeral links may disappear on teardown and clients
+   may need a new session to reload.
 
 ## Antigravity cloud saved skills
 
