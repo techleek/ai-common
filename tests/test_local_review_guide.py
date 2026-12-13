@@ -633,6 +633,34 @@ class GuideTest(unittest.TestCase):
         self.assertIn("no-op", dry_out)
         self.assertNotIn(": edit ", dry_out)
 
+    def test_indented_headings_and_four_space_code_blocks(self):
+        house = self.repo / ".agents" / "review" / "style" / "house.md"
+        house.parent.mkdir(parents=True)
+        house.write_text(
+            "### HOUSE-1 First\n"
+            "old\n\n"
+            "    ### FAKE-9 indented code\n\n"
+            "  ### HOUSE-2 Second\n"
+            "keep me\n",
+            encoding="utf-8",
+        )
+        parsed = guide.parse_style_file(house)
+        self.assertEqual(parsed["ids"], ["HOUSE-1", "HOUSE-2"])
+
+        self.init_ledger()
+        self.add_proposal(
+            action="supersede", scope="repo", target="house.md#HOUSE-1",
+            title="First", rule="new",
+        )
+        rc, _, _ = self.run_guide(
+            "apply", str(self.wd), "--repo", str(self.repo), "--skill-dir", str(self.skill_dir), "--execute",
+        )
+        self.assertEqual(rc, 0)
+        updated = house.read_text(encoding="utf-8")
+        self.assertIn("### HOUSE-1 First\nnew.\n", updated)
+        self.assertIn("  ### HOUSE-2 Second\nkeep me\n", updated)
+        self.assertNotIn("FAKE-9", updated)
+
 
 if __name__ == "__main__":
     unittest.main()

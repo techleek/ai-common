@@ -28,8 +28,8 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-RULE_HEADING_RE = re.compile(r"^###\s+([A-Z][A-Z0-9_]*)-(\d+)\b(.*)$")
-ANY_HEADING_RE = re.compile(r"^#{1,6}\s+")
+RULE_HEADING_RE = re.compile(r"^[ ]{0,3}###[ \t]+([A-Z][A-Z0-9_]*)-(\d+)\b(.*)$")
+ANY_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ \t]+|$)")
 FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 CTX_FACT_LINE_RE = re.compile(r"^\s*-\s+\*\*\[(F-\d{3,})\]\*\*")
 CTX_FACT_ID_RE = re.compile(r"^F-\d{3,}$", re.IGNORECASE)
@@ -134,7 +134,7 @@ def parse_style_file(path: Path) -> dict:
         for idx, line in enumerate(lines):
             if in_fence[idx]:
                 continue
-            m = RULE_HEADING_RE.match(line.strip())
+            m = RULE_HEADING_RE.match(line)
             if not m:
                 continue
             pref, num_str, tail = m.group(1), m.group(2), m.group(3) or ""
@@ -564,7 +564,7 @@ def _find_rule_section(lines: list[str], rule_id: str) -> tuple[int, int, str]:
     for i, line in enumerate(lines):
         if in_fence[i]:
             continue
-        m = RULE_HEADING_RE.match(line.strip())
+        m = RULE_HEADING_RE.match(line)
         if not m:
             continue
         rid = f"{m.group(1)}-{m.group(2)}".upper()
