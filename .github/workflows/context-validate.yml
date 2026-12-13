@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -29,9 +31,9 @@ jobs:
             GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0="url.https://x-access-token:${AGENT_CONTEXT_TOKEN}@github.com/techleek/agent-context.git.insteadOf" \
             GIT_CONFIG_VALUE_0="https://github.com/techleek/agent-context.git" \
-            pip install "git+https://github.com/techleek/agent-context.git@9922df006ea637b8be1fcb84c062bb5a7a07b949"
+            pip install "git+https://github.com/techleek/agent-context.git@84bd5eb894d212249ab750a1d21ef19b93d4f367"
           else
-            pip install "git+https://github.com/techleek/agent-context.git@9922df006ea637b8be1fcb84c062bb5a7a07b949"
+            pip install "git+https://github.com/techleek/agent-context.git@84bd5eb894d212249ab750a1d21ef19b93d4f367"
           fi
 
       - name: Validate knowledge files, character budgets, and code anchors

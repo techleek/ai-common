@@ -5,9 +5,9 @@ Keeps judgment in the model and mechanics here, so the planner reads short
 summaries instead of every worker's output.
 
 Worker files the planner has workers write into WORKDIR (round N):
-    rN-find-<angle>[-<shard>].json     finders: list of findings
-    rN-refute-<judge>[-<k>].json       refuters: list of {id, stance, note, evidence, severity_adjust, conflicts_with}
-    rN-owner-<angle>.json              owners: list of {id, decision, reason, amended}
+    rN-find-<angle>[-<shard>].json     finders: list of findings (optional "guide" field)
+    rN-refute-<judge>[-<k>].json       refuters: list of {id, stance, note, evidence, severity_adjust, conflicts_with, guide?}
+    rN-owner-<angle>.json              owners: list of {id, decision, reason, amended, guide?}
 
 Commands (each prints a short summary for the planner):
     init         WORKDIR --base SHA --target TEXT --panel a,b,c [--min-severity medium] [--head SHA]
@@ -17,6 +17,7 @@ Commands (each prints a short summary for the planner):
     resolve      WORKDIR ID --status confirmed|rejected|disputed --note TEXT   (planner arbitration)
     merge        WORKDIR DUP_ID --into KEEP_ID                     (duplicate the script missed)
     panel        WORKDIR --set a,b,c                               (change panel for next round)
+    guide        WORKDIR list|add|edit|drop|mark-applied ...       (manage style/best-practice proposals)
     rev-start    WORKDIR --head SHA [--base SHA] [--delta-files ...] [--delta-patch PATH] [--author-json PATH]
     verify-ingest WORKDIR --rev R
     export-state WORKDIR [--out PATH] [--cycle N] [--max-cycles 3]
@@ -54,6 +55,7 @@ GENERALISTS = ["correctness-reliability", "bug-hunter"]
 LINE_WINDOW = 3
 VALID_VERDICTS = {
     "fixed",
+    "still_fixed",
     "partially_fixed",
     "still_open",
     "regressed",
@@ -62,8 +64,11 @@ VALID_VERDICTS = {
     "still_rejected",
 }
 PATH_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_./-]+\.[A-Za-z][A-Za-z0-9]{0,9})(?::\d+(?:-\d+)?)?(?![A-Za-z0-9_./-])"
+    r"(?<![A-Za-z0-9_./-])(\.?[A-Za-z0-9_./-]+\.[A-Za-z][A-Za-z0-9]{0,9})(?::\d+(?:-\d+)?)?(?![A-Za-z0-9_./-])"
 )
+GUIDE_ACTIONS = ("propose", "corroborate", "clarify", "dispute", "supersede")
+GUIDE_SCOPES = ("repo", "shared")
+CTX_FACT_RE = re.compile(r"\bF-\d{3,}\b")
 
 
 # --------------------------------------------------------------------------- #
@@ -200,6 +205,209 @@ def line(f: dict) -> str:
     return f"{f['id']} [{f['status']}/{f['severity']}] {f['file']}:{f.get('line', '?')} {f['title']} ({', '.join(f['angles'])})"
 
 
+def evidence_text(ev) -> str:
+    if ev is None:
+        return ""
+    if isinstance(ev, str):
+        return ev.strip()
+    if isinstance(ev, list):
+        return "; ".join(t for x in ev if (t := evidence_text(x)))
+    return str(ev).strip()
+
+
+def normalize_guide_signals(raw_guide) -> list[dict]:
+    if not raw_guide:
+        return []
+    items = raw_guide if isinstance(raw_guide, list) else [raw_guide]
+    out: list[dict] = []
+    for g in items:
+        if not isinstance(g, dict):
+            continue
+        action = str(g.get("action") or "").strip().lower()
+        if action not in GUIDE_ACTIONS:
+            continue
+        scope = str(g.get("scope") or "repo").strip().lower()
+        if scope not in GUIDE_SCOPES:
+            scope = "repo"
+        target = str(g.get("target") or "").strip()
+        if action == "propose" and not target:
+            target = "style"
+        elif action != "propose" and not target:
+            continue
+        title = str(g.get("title") or "").strip()
+        rule = str(g.get("rule") or g.get("message") or g.get("replacement") or "").strip()
+        if action != "corroborate" and not rule:
+            continue
+        why = str(g.get("why") or "").strip()
+        out.append({"action": action, "scope": scope, "target": target,
+                    "title": title, "rule": rule, "why": why})
+    return out
+
+
+def _append_unique_signals(dest: list[dict], sigs: list[dict]) -> None:
+    for s in sigs:
+        if s not in dest:
+            dest.append(s)
+
+
+def _sig_dedup_key(s: dict) -> tuple[str, str, str, str]:
+    if s["action"] == "corroborate":
+        return ("corroborate", s["scope"], s["target"].lower(), "")
+    norm_text = " ".join((s.get("title", "") + " " + s.get("rule", "")).lower().split())
+    return (s["action"], s["scope"], s["target"].lower(), norm_text)
+
+
+def _signal_survives(f: dict, sig: dict) -> bool:
+    st = f["status"]
+    if st == "merged":
+        return False
+    src = sig.get("source")
+    act = sig.get("action")
+    owner_dec = (f.get("owner") or {}).get("decision")
+    if src == "find":
+        return st == "confirmed"
+    if src == "refute":
+        if act in ("clarify", "dispute", "supersede"):
+            if owner_dec == "uphold":
+                return False
+            if sig.get("stance") == "refute":
+                return st == "rejected" or owner_dec == "amend"
+            if sig.get("stance") == "conflict":
+                return st in ("confirmed", "disputed")
+            return False
+        if act in ("propose", "corroborate"):
+            return sig.get("stance") == "endorse" and st == "confirmed"
+        return False
+    if src == "owner":
+        sig_dec = sig.get("decision") or owner_dec
+        if act in ("clarify", "dispute", "supersede"):
+            return sig_dec in ("retract", "amend", "uphold") and st in ("rejected", "confirmed")
+        if act in ("propose", "corroborate"):
+            return st == "confirmed"
+        return False
+    return False
+
+
+def _fid_sort_key(fid: str) -> tuple[int, str]:
+    m = re.fullmatch(r"F(\d+)", fid)
+    return (int(m.group(1)), fid) if m else (10**9, fid)
+
+
+def _finding_loc(f: dict) -> str:
+    return f"{f['file']}:{f['line']}" if f.get("line") is not None else f["file"]
+
+
+def sync_guide_proposals(led: dict) -> None:
+    led.setdefault("next_guide_id", 1)
+    proposals = led.setdefault("guide_proposals", [])
+    groups: dict[str, dict] = {}
+    finding_survivors: list[tuple[dict, list[dict]]] = []
+    global_explicit_targets: set[str] = set()
+
+    for f in led.get("findings", []):
+        if f.get("status") == "merged":
+            continue
+        surviving: list[dict] = []
+        for sig in f.get("guide_signals", []):
+            if _signal_survives(f, sig):
+                surviving.append(sig)
+                if sig.get("target"):
+                    global_explicit_targets.add(sig["target"].upper())
+        finding_survivors.append((f, surviving))
+
+    for f, surviving in finding_survivors:
+        # Auto-corroborate existing agent-context [F-NNN] citations on confirmed findings,
+        # unless any surviving explicit signal across findings already targets that F-NNN.
+        if f.get("status") == "confirmed":
+            seen_fids: list[str] = []
+            for fid in CTX_FACT_RE.findall(evidence_text(f.get("evidence"))):
+                fid_up = fid.upper()
+                if fid_up not in seen_fids:
+                    seen_fids.append(fid_up)
+            for fid_up in seen_fids:
+                if fid_up in global_explicit_targets:
+                    continue
+                surviving.append({
+                    "action": "corroborate",
+                    "scope": "repo",
+                    "target": fid_up,
+                    "title": "",
+                    "rule": f"Confirmed existing fact {fid_up} ({_finding_loc(f)})",
+                    "why": "",
+                    "source": "citation",
+                    "by": ",".join(f.get("angles") or ["review"]),
+                })
+
+        for sig in surviving:
+            okey = json.dumps(list(_sig_dedup_key(sig)), separators=(",", ":"))
+            grp = groups.setdefault(okey, {"rep": sig, "findings": [], "sources": set(), "has_explicit": False})
+            if sig.get("source") != "citation" and not grp["has_explicit"]:
+                grp["rep"] = sig
+                grp["has_explicit"] = True
+            if f not in grp["findings"]:
+                grp["findings"].append(f)
+            grp["sources"].add(f"{sig.get('source', 'review')}:{sig.get('by', '')}".rstrip(":"))
+
+    by_origin = {p.get("origin_key"): p for p in proposals if p.get("origin_key")}
+    active_origins = set(groups.keys())
+
+    for okey, grp in groups.items():
+        rep = grp["rep"]
+        fids = sorted({f["id"] for f in grp["findings"]}, key=_fid_sort_key)
+        srcs = sorted(grp["sources"])
+        ev = "; ".join(dict.fromkeys(_finding_loc(f) for f in grp["findings"]))
+        if okey in by_origin:
+            p = by_origin[okey]
+            p["finding_ids"] = fids
+            p["sources"] = srcs
+            if p.get("manual_drop") or p.get("status") == "applied":
+                continue
+            if not p.get("manual_edit"):
+                p["title"] = rep.get("title", "")
+                p["rule"] = rep.get("rule", "")
+                p["why"] = rep.get("why", "")
+                p["evidence"] = ev
+            if p.get("status") == "dropped":
+                p["status"] = "proposed"
+                p["drop_reason"] = ""
+        else:
+            gid = f"G{led['next_guide_id']}"
+            led["next_guide_id"] += 1
+            proposals.append({
+                "id": gid,
+                "status": "proposed",
+                "action": rep["action"],
+                "scope": rep["scope"],
+                "target": rep["target"],
+                "title": rep.get("title", ""),
+                "rule": rep.get("rule", ""),
+                "why": rep.get("why", ""),
+                "evidence": ev,
+                "finding_ids": fids,
+                "sources": srcs,
+                "tradeoff": "",
+                "origin_key": okey,
+                "manual": False,
+                "manual_edit": False,
+                "manual_drop": False,
+                "drop_reason": "",
+                "applied_note": "",
+            })
+
+    for p in proposals:
+        if not p.get("manual") and p.get("status") == "proposed" and p.get("origin_key") not in active_origins:
+            p["status"] = "dropped"
+            p["drop_reason"] = "source finding(s) no longer qualify"
+
+
+def guide_line(g: dict) -> str:
+    refs = f" (from {', '.join(g['finding_ids'])})" if g.get("finding_ids") else ""
+    summary = g.get("title") or g.get("rule") or g.get("target")
+    if len(summary) > 80:
+        summary = summary[:77] + "..."
+    return f"{g['id']} [{g['status']}|{g['scope']}|{g['action']}] target={g['target']}{refs}: {summary}"
+
+
 # --------------------------------------------------------------------------- #
 def cmd_init(a) -> None:
     wd = Path(a.workdir)
@@ -209,7 +417,7 @@ def cmd_init(a) -> None:
            "panel": [p.strip() for p in a.panel.split(",") if p.strip()],
            "revision": 1,
            "revisions": [{"rev": 1, "base": a.base, "head": head, "prev_head": "", "delta_files": []}],
-           "next_id": 1, "findings": [], "rounds": []}
+           "next_id": 1, "next_guide_id": 1, "findings": [], "guide_proposals": [], "rounds": []}
     save(wd, led)
     print(f"ledger initialised in {wd}; panel: {', '.join(led['panel'])}")
 
@@ -238,9 +446,11 @@ def ingest_find(wd: Path, led: dict, rnd: int) -> None:
             if not raw.get("file") or not raw.get("title"):
                 continue
             angle = raw.get("angle") or p.stem.split("-find-", 1)[1]
+            sigs = [s | {"source": "find", "by": angle, "round": rnd}
+                    for s in normalize_guide_signals(raw.get("guide"))]
             f = {"title": raw["title"].strip(), "file": raw["file"], "line": raw.get("line"),
                  "severity": sev(raw.get("severity")), "scenario": raw.get("scenario", ""),
-                 "evidence": raw.get("evidence", ""), "suggested_fix": raw.get("suggested_fix", "")}
+                 "evidence": evidence_text(raw.get("evidence")), "suggested_fix": raw.get("suggested_fix", "")}
             dup = next((g for g in led["findings"] if g["round_found"] == rnd and g["status"] != "merged"
                         and same_issue(f, g, angle, g["angles"])), None)
             if dup:
@@ -248,13 +458,20 @@ def ingest_find(wd: Path, led: dict, rnd: int) -> None:
                     dup["angles"].append(angle)
                 if SEV[f["severity"]] > SEV[dup["severity"]]:
                     dup["severity"] = f["severity"]
+                ev = evidence_text(f.get("evidence"))
+                if ev:
+                    cur = evidence_text(dup.get("evidence"))
+                    dup["evidence"] = ev if not cur else (cur if ev in cur else f"{cur}; {ev}")
+                _append_unique_signals(dup.setdefault("guide_signals", []), sigs)
                 merged += 1
                 continue
             f.update(id=f"F{led['next_id']}", round_found=rnd, rev_found=rev, angles=[angle], status="pending",
-                     xref=[], owner=None, resolution="", judges=[], verification=None, author_response=None)
+                     xref=[], owner=None, resolution="", judges=[], verification=None, author_response=None,
+                     guide_signals=sigs)
             led["next_id"] += 1
             led["findings"].append(f)
             new += 1
+    sync_guide_proposals(led)
     print(f"round {rnd}: {new} new findings, {merged} duplicates merged")
 
 
@@ -267,11 +484,16 @@ def ingest_refute(wd: Path, led: dict, rnd: int) -> None:
             if not f:
                 continue
             stance = (v.get("stance") or "abstain").lower()
-            if stance in ("refute", "endorse", "conflict") and not (v.get("evidence") or "").strip():
+            ev = evidence_text(v.get("evidence"))
+            if stance in ("refute", "endorse", "conflict") and not ev:
                 stance = "abstain"  # a stance without a citation does not count
             f["xref"].append({"by": judge, "stance": stance, "note": v.get("note", ""),
-                              "evidence": v.get("evidence", ""), "severity_adjust": v.get("severity_adjust"),
+                              "evidence": ev, "severity_adjust": v.get("severity_adjust"),
                               "conflicts_with": v.get("conflicts_with")})
+            if stance != "abstain" and v.get("guide"):
+                sigs = [s | {"source": "refute", "by": judge, "stance": stance, "round": rnd}
+                        for s in normalize_guide_signals(v.get("guide"))]
+                _append_unique_signals(f.setdefault("guide_signals", []), sigs)
             n += 1
     print(f"round {rnd}: {n} judgments recorded")
 
@@ -279,6 +501,7 @@ def ingest_refute(wd: Path, led: dict, rnd: int) -> None:
 def ingest_owner(wd: Path, led: dict, rnd: int) -> None:
     idx, counts = by_id(led), {}
     for p in sorted(wd.glob(f"r{rnd}-owner-*.json")):
+        owner_angle = p.stem.split("-owner-", 1)[1]
         for v in read_json_list(p):
             f = idx.get(str(v.get("id")))
             if not f:
@@ -289,8 +512,13 @@ def ingest_owner(wd: Path, led: dict, rnd: int) -> None:
                 for k in ("title", "severity", "scenario", "suggested_fix", "line"):
                     if k in v["amended"]:
                         f[k] = sev(v["amended"][k]) if k == "severity" else v["amended"][k]
+            if v.get("guide"):
+                sigs = [s | {"source": "owner", "by": owner_angle, "decision": d, "round": rnd}
+                        for s in normalize_guide_signals(v.get("guide"))]
+                _append_unique_signals(f.setdefault("guide_signals", []), sigs)
             f["status"] = {"retract": "rejected", "uphold": "confirmed", "amend": "confirmed"}.get(d, "disputed")
             counts[f["status"]] = counts.get(f["status"], 0) + 1
+    sync_guide_proposals(led)
     print(f"round {rnd}: owner decisions -> " + (", ".join(f"{k} {v}" for k, v in counts.items()) or "none"))
 
 
@@ -412,6 +640,7 @@ def cmd_triage(a) -> None:
         (wd / f"r{a.round}-packet-owner-{angle}.json").write_text(json.dumps(items, indent=2) + "\n")
     led.setdefault("tradeoffs", [])
     led["tradeoffs"] += [t for t in tradeoffs if t not in led["tradeoffs"]]
+    sync_guide_proposals(led)
     save(wd, led)
     print(f"round {a.round}: confirmed {counts['confirmed']}, rejected {counts['rejected']}, "
           f"to owners {counts['to_owner']} ({', '.join(f'{k}:{len(v)}' for k, v in owners.items()) or '-'}), "
@@ -427,6 +656,7 @@ def cmd_resolve(a) -> None:
     f["status"], f["resolution"] = a.status, a.note
     if a.severity:
         f["severity"] = sev(a.severity)
+    sync_guide_proposals(led)
     save(wd, led)
     print(line(f))
 
@@ -444,7 +674,13 @@ def cmd_merge(a) -> None:
     if SEV[dup["severity"]] > SEV[keep["severity"]]:
         keep["severity"] = dup["severity"]
     keep["xref"] += dup["xref"]
+    ev = evidence_text(dup.get("evidence"))
+    if ev:
+        cur = evidence_text(keep.get("evidence"))
+        keep["evidence"] = ev if not cur else (cur if ev in cur else f"{cur}; {ev}")
+    _append_unique_signals(keep.setdefault("guide_signals", []), dup.get("guide_signals", []))
     dup["status"], dup["resolution"] = "merged", a.into
+    sync_guide_proposals(led)
     save(wd, led)
     print(f"{a.id} merged into {a.into}: " + line(keep))
 
@@ -805,8 +1041,106 @@ def cmd_import_state(a) -> None:
     print(f"imported rev {rev} into {wd} ({len(findings)} findings, next_id=F{next_id})")
 
 
-def cmd_status(a) -> None:
-    led = load(Path(a.workdir))
+def _validate_guide_fields(action: str, scope: str, target: str, rule: str, *, verb: str) -> None:
+    if action not in GUIDE_ACTIONS:
+        sys.exit(f"guide {verb} invalid action {action!r}")
+    if scope not in GUIDE_SCOPES:
+        sys.exit(f"guide {verb} invalid scope {scope!r}")
+    if not target:
+        sys.exit(f"guide {verb} requires --target")
+    if action != "corroborate" and not rule:
+        sys.exit(f"guide {verb} --action {action} requires --rule")
+
+
+def cmd_guide(a: argparse.Namespace) -> None:
+    wd = Path(a.workdir)
+    led = load(wd)
+    led.setdefault("next_guide_id", 1)
+    proposals = led.setdefault("guide_proposals", [])
+    if a.guide_cmd == "list":
+        sync_guide_proposals(led)
+        save(wd, led)
+        items = proposals if a.all else [p for p in proposals if p["status"] == "proposed"]
+        if not items:
+            print("no guide proposals")
+            return
+        for g in items:
+            print(guide_line(g))
+        return
+
+    if a.guide_cmd == "add":
+        action = a.action.strip().lower()
+        scope = a.scope.strip().lower()
+        target = (a.target or "").strip()
+        if action == "propose" and not target:
+            target = "style"
+        rule = (a.rule or "").strip()
+        _validate_guide_fields(action, scope, target, rule, verb="add")
+        fids = [x.strip() for x in (a.findings or "").split(",") if x.strip()]
+        gid = f"G{led['next_guide_id']}"
+        led["next_guide_id"] += 1
+        g = {
+            "id": gid,
+            "status": "proposed",
+            "action": action,
+            "scope": scope,
+            "target": target,
+            "title": (a.title or "").strip(),
+            "rule": rule,
+            "why": (a.why or "").strip(),
+            "evidence": (a.evidence or "").strip(),
+            "finding_ids": fids,
+            "sources": ["planner"],
+            "tradeoff": (a.tradeoff or "").strip(),
+            "origin_key": "",
+            "manual": True,
+            "manual_edit": False,
+            "manual_drop": False,
+            "drop_reason": "",
+            "applied_note": "",
+        }
+        proposals.append(g)
+        save(wd, led)
+        print(guide_line(g))
+        return
+
+    g = next((p for p in proposals if p["id"] == a.id), None)
+    if not g:
+        sys.exit(f"no guide proposal {a.id}")
+
+    if a.guide_cmd == "edit":
+        cand = dict(g)
+        for attr in ("action", "scope", "target", "title", "rule", "why", "evidence", "tradeoff"):
+            val = getattr(a, attr, None)
+            if val is not None:
+                cand[attr] = val.strip().lower() if attr in ("action", "scope") else val.strip()
+        if cand["action"] == "propose" and not cand["target"]:
+            cand["target"] = "style"
+        _validate_guide_fields(cand["action"], cand["scope"], cand["target"], cand["rule"], verb="edit")
+        g.update(cand)
+        g["manual_edit"] = True
+        save(wd, led)
+        print(guide_line(g))
+    elif a.guide_cmd == "drop":
+        g["status"] = "dropped"
+        g["manual_drop"] = True
+        g["drop_reason"] = a.reason.strip()
+        save(wd, led)
+        print(guide_line(g))
+    elif a.guide_cmd == "mark-applied":
+        g["status"] = "applied"
+        g["applied_note"] = (a.note or "").strip()
+        save(wd, led)
+        print(guide_line(g))
+
+
+def cmd_status(a: argparse.Namespace) -> None:
+    wd = Path(a.workdir)
+    led = load(wd)
+    before = json.dumps(led.get("guide_proposals", []), sort_keys=True)
+    sync_guide_proposals(led)
+    if json.dumps(led.get("guide_proposals", []), sort_keys=True) != before:
+        save(wd, led)
     rev = led.get("revision", 1)
     rnd = a.round or max([r["n"] for r in led.get("rounds", [])] + [f["round_found"] for f in led["findings"]] or [0])
     by = {}
@@ -821,6 +1155,11 @@ def cmd_status(a) -> None:
     print(f"new confirmed >= {led['min_severity']} this round: {len(new_conf)}; open disputes >= {led['min_severity']}: {len(open_disp)}")
     for f in open_disp + by.get("pending", []):
         print("  " + line(f))
+    proposed_guides = [g for g in led.get("guide_proposals", []) if g["status"] == "proposed"]
+    if proposed_guides:
+        repo_n = sum(g["scope"] == "repo" for g in proposed_guides)
+        shared_n = sum(g["scope"] == "shared" for g in proposed_guides)
+        print(f"guide proposals: {len(proposed_guides)} surviving ({repo_n} repo, {shared_n} shared)")
     print("convergence: " + ("NOT converged (new confirmed findings or open disputes)" if new_conf or open_disp else "converged"))
 
 
@@ -848,6 +1187,8 @@ def cmd_report(a) -> None:
     wd = Path(a.workdir)
     led = load(wd)
     rev = led.get("revision", 1)
+    sync_guide_proposals(led)
+    save(wd, led)
     fs = sorted(led["findings"], key=lambda f: -SEV[f["severity"]])
     conf = [f for f in fs if f["status"] == "confirmed"]
     fixed = [f for f in fs if f["status"] == "fixed"]
@@ -883,7 +1224,7 @@ def cmd_report(a) -> None:
                 f"*Found by:* {', '.join(f['angles'])}" + (f"; *endorsed by:* {', '.join(endorsed)}" if endorsed else "")
                 + ({"uphold": "; *upheld by owner over refutation*", "amend": "; *amended by owner after refutation*"}
                    .get((f.get("owner") or {}).get("decision"), "")),
-                "", f["scenario"], "", f"**Evidence:** {f['evidence']}", f"**Fix:** {f['suggested_fix']}"]
+                "", f["scenario"], "", f"**Evidence:** {evidence_text(f.get('evidence'))}", f"**Fix:** {f['suggested_fix']}"]
         if rev > 1 and isinstance(f.get("verification"), dict):
             v = f["verification"]
             v_bits = [v.get("verdict", "")]
@@ -927,6 +1268,45 @@ def cmd_report(a) -> None:
             for t in led.get("tradeoffs", []) if t["finding"] in live] or ["None."]
     out += ["", "## Disputed (needs your call)"]
     out += [f"- **{f['title']}** (`{f['file']}:{f.get('line', '?')}`): {f.get('resolution') or ''}" for f in disp] or ["None."]
+    out += ["", "## Style & best-practice guide updates"]
+    guides = [g for g in led.get("guide_proposals", []) if g["status"] == "proposed"]
+    applied = [g for g in led.get("guide_proposals", []) if g["status"] == "applied"]
+    if not guides and not applied:
+        out += ["None."]
+    else:
+        if guides:
+            out += ["*Pending proposals from converged findings; the items listed below have not been modified or submitted yet.*"]
+            for scope_key, heading in (("repo", "### Repo guide"), ("shared", "### Shared guide (`ai-common`)")):
+                scoped = [g for g in guides if g["scope"] == scope_key]
+                if not scoped:
+                    continue
+                out += ["", heading]
+                for g in scoped:
+                    parts = [f"- **{g['id']}** `[{g['action']} -> {g['target']}]`"]
+                    if g.get("title"):
+                        parts.append(f"**{g['title']}**")
+                    meta_bits = []
+                    if g.get("finding_ids"):
+                        meta_bits.append(f"from {', '.join(g['finding_ids'])}")
+                    if g.get("tradeoff"):
+                        meta_bits.append(f"trade-off: {g['tradeoff']}")
+                    if meta_bits:
+                        parts.append(f"({'; '.join(meta_bits)})")
+                    head = " ".join(parts)
+                    body_bits = []
+                    if g.get("rule"):
+                        body_bits.append(g["rule"].strip())
+                    if g.get("why"):
+                        why_txt = g["why"].strip()
+                        if not why_txt.startswith("*Why:*"):
+                            why_txt = f"*Why:* {why_txt}"
+                        body_bits.append(why_txt)
+                    out.append(f"{head}: {' '.join(body_bits)}" if body_bits else head)
+        if applied:
+            out += ["", "### Already applied"] if guides else ["### Already applied"]
+            for g in applied:
+                note = f" ({g['applied_note']})" if g.get("applied_note") else ""
+                out.append(f"- **{g['id']}** `[{g['action']} -> {g['target']}]`{note}")
     out += ["", "## Rejected / retracted", f"<details><summary>{len(rej)} findings considered and dropped</summary>", ""]
     for f in rej:
         out.append(f"- {f['title']} (`{f['file']}:{f.get('line', '?')}`): {rejection_reason(f)}")
@@ -970,6 +1350,22 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("export-state"); p.add_argument("workdir"); p.add_argument("--out")
     p.add_argument("--cycle", type=int); p.add_argument("--max-cycles", type=int, default=3)
     p = sub.add_parser("import-state"); p.add_argument("workdir"); p.add_argument("--state-json", required=True)
+    pg = sub.add_parser("guide"); pg.add_argument("workdir")
+    gsub = pg.add_subparsers(dest="guide_cmd", required=True)
+    gp = gsub.add_parser("list"); gp.add_argument("--all", action="store_true")
+    gp = gsub.add_parser("add")
+    gp.add_argument("--action", choices=GUIDE_ACTIONS, required=True)
+    gp.add_argument("--scope", choices=GUIDE_SCOPES, default="repo")
+    gp.add_argument("--target", default="")
+    gp.add_argument("--title", default=""); gp.add_argument("--rule", default="")
+    gp.add_argument("--why", default=""); gp.add_argument("--evidence", default="")
+    gp.add_argument("--findings", default=""); gp.add_argument("--tradeoff", default="")
+    gp = gsub.add_parser("edit"); gp.add_argument("id")
+    gp.add_argument("--action", choices=GUIDE_ACTIONS); gp.add_argument("--scope", choices=GUIDE_SCOPES)
+    gp.add_argument("--target"); gp.add_argument("--title"); gp.add_argument("--rule")
+    gp.add_argument("--why"); gp.add_argument("--evidence"); gp.add_argument("--tradeoff")
+    gp = gsub.add_parser("drop"); gp.add_argument("id"); gp.add_argument("--reason", required=True)
+    gp = gsub.add_parser("mark-applied"); gp.add_argument("id"); gp.add_argument("--note", default="")
     p = sub.add_parser("status"); p.add_argument("workdir"); p.add_argument("--round", type=int)
     p = sub.add_parser("summary"); p.add_argument("workdir")
     p = sub.add_parser("report"); p.add_argument("workdir"); p.add_argument("--out")
