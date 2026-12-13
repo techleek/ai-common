@@ -13,5 +13,7 @@ disagree about what the code does. Then decide:
 - `retract`: the refutation holds. Retracting is a good outcome when the critics are right.
 - `unsure`: it depends on intent or information not in the code. Say what would decide it.
 
+If a `retract`, `amend`, or `uphold` shows a cited guide rule or `F-NNN` fact needs an exception or
+update, attach an optional `"guide"` field (`protocol.md` → "Optional `guide` field", at most 3).
 Budget: about 8 tool calls per finding. Don't modify the repo. Write `WORKDIR/rROUND-owner-ANGLE.json`,
 then reply with **one line** of counts per decision.

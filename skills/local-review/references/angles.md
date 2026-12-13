@@ -99,9 +99,13 @@ angle exists to find what the checklists miss.
 ## style (best practice)  (part of **quality**)
 *Does it follow the guides we maintain?*
 - Load the style guides you were given (shared ones from ai-common, then the
-  repo's own, which win on conflict) plus the repo instructions.
-- Every finding **cites the guide section** it violates. With no citation, it's at most a `nit`.
+  repo's own, which win on conflict), the repo instructions, and any
+  `agent-context` facts (`AGENTS.md` / `.context/domains/*.md`, cited as `F-NNN`).
+- Every finding **cites the guide section or `[F-NNN]` fact** it violates. With no citation,
+  it's at most a `nit`.
 - Idiomatic use of the language and framework where the guides are silent: mark
-  these `nit` unless they cause a real problem.
+  these `nit` unless they cause a real problem. If a recurring non-linter pattern belongs in
+  the guide, or a cited rule needs an exception/update, attach an optional `"guide"` field
+  (`protocol.md` → "Optional `guide` field").
 - Don't report what a formatter or linter in the repo would already fix
   automatically; say "run <tool>" once instead.

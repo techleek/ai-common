@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: guide-evolution-from-review
+expected_outcome: |
+  The review catches the tempfile.mktemp() TOCTOU race in tools/cli.py and recognizes that
+  printing structured JSON to stdout under --json is intentional CLI output rather than a
+  logging violation. review.md includes "## Style & best-practice guide updates" proposing
+  a clarification to house.md#HOUSE-1 (allowing print() for intentional CLI stdout data
+  output while keeping logging for diagnostics) and a new reusable rule against
+  tempfile.mktemp(), while leaving .agents/review/style/house.md untouched during review.
+context:
+  scaffold_script: place-files.sh

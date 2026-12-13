@@ -1,6 +1,6 @@
 ---
 name: local-review
-description: Adversarial multi-agent code review of local changes. Fresh finder subagents each attack the diff from one angle (concurrency, correctness/reliability, bug hunting, security, performance, API/compat, tests, maintainability/prose, style/best practice). Routed refuter subagents from other angles try to knock each finding down, angle owners are called in only for contested findings, and a planner resolves competing advice and runs incremental rounds until the findings converge. Use whenever the user asks for /local-review, a "deep", "thorough", "adversarial" or "multi-angle" review, wants a diff, branch, commit range, PR or files reviewed before pushing or merging, or wants findings cross-checked rather than a quick skim. Works in Claude Code and other agent tools; degrades to sequential passes where subagents aren't available.
+description: Adversarial multi-agent code review of local changes. Fresh finder subagents each attack the diff from one angle (concurrency, correctness/reliability, bug hunting, security, performance, API/compat, tests, maintainability/prose, style/best practice). Routed refuter subagents from other angles try to knock each finding down, angle owners are called in only for contested findings, and a planner resolves competing advice and runs incremental rounds until the findings converge. Use whenever the user asks for /local-review, a "deep", "thorough", "adversarial" or "multi-angle" review, wants a diff, branch, commit range, PR or files reviewed before pushing or merging, or wants findings cross-checked rather than a quick skim. Works in Claude Code and other agent tools; degrades to sequential passes where subagents aren't available. Converged findings also propose updates to repo and shared style/best-practice guides (agent-context or Markdown) for user approval.
 ---
 
 # Local review: adversarial, multi-angle, convergent
@@ -80,9 +80,11 @@ the tool, e.g. `~/.claude/skills/local-review` or `~/.agents/skills/local-review
      workers then compare with `git show <base>:<path>` instead;
    - `context.md`: the target, base SHA, repo root, the base copy's path, the command that runs
      the repo's code or tests (e.g. `.venv/bin/python`, `npm test --`), and paths to house rules
-     (`CLAUDE.md`, `AGENTS.md`, `CONTRIBUTING.md`) and style guides, both
-     `SKILL_DIR/references/style/*.md` for the languages in the diff and the repo's
-     own `.agents/review/style/*.md` or `docs/style*.md` (these win on conflict).
+     (`CLAUDE.md`, `AGENTS.md`, `CONTRIBUTING.md`), style guides (`SKILL_DIR/references/style/*.md`
+     for the languages in the diff and the repo's `.agents/review/style/*.md` or `docs/style*.md`,
+     which win on conflict), and any `.context/domains/*.md` facts (`agent-context`). Run
+     `python3 SKILL_DIR/scripts/guide.py inspect --repo <REPO> --skill-dir SKILL_DIR` to
+     discover these paths deterministically.
      **Write only facts you checked, each with the file it came from** (e.g. "default DB:
      SQLite, `transaction_mode=IMMEDIATE`, `relay/settings.py:296`"). Never describe the stack,
      the database or how tests run from a guess. Every finder starts from this file, so one
@@ -193,7 +195,11 @@ Then run `L ingest WORKDIR --round N --phase owner`.
    one-line reason. You'll write these into the report. If a trade-off is genuinely
    hard, spawn one owner per side with both findings and let them propose a
    reconciled fix.
-4. **Decide**: `status` reports whether the round converged. Run another round only if:
+4. **Guide updates** (when converging): run `L guide WORKDIR list`. If proposals exist
+   or a resolved trade-off / confirmed finding warrants a reusable non-linter rule, read
+   `references/guide-evolution.md` and curate with `L guide add|edit|drop` (deduplicate,
+   drop linter rules and one-offs; skip if nothing reusable emerged).
+5. **Decide**: `status` reports whether the round converged. Run another round only if:
    - new confirmed findings ≥ `--min-severity` appeared, which suggests their
      siblings exist (the same mistake at other call sites, the mirror function,
      the other branch);
@@ -219,10 +225,10 @@ re-argued unless new evidence appears.
 
 Run `L report WORKDIR --out <where the user asked, else WORKDIR/report.md>`. It
 drafts the verdict, the confirmed findings (with who found, endorsed or upheld
-them; low and nit findings as one line each, so they don't bury the important ones), disputed findings, rejected and retracted findings with reasons, and
+them; low and nit findings as one line each, so they don't bury the important ones), disputed findings, proposed style & best-practice guide updates (`G1`, `G2`, ...; read-only until approved), rejected and retracted findings with reasons, and
 coverage (who judged each finding).
 Don't print the draft and don't rewrite it whole. Edit it in place: add a short summary
 under the verdict, fill in the trade-off recommendations, and add a coverage note for anything
 not reviewed. Then show the user the report.
 
-Don't edit the user's code during the review. Probes write only under `WORKDIR/probes/`. Offer to fix the confirmed findings at the end.
+Don't edit the user's code or style guides during the review. Probes write only under `WORKDIR/probes/`. At the end, offer to fix confirmed findings and—when guide proposals exist—ask which proposals (`G1`, `G2`, ...) to submit or apply; only after user approval follow `references/guide-evolution.md` using `python3 SKILL_DIR/scripts/guide.py plan` and `apply --execute`.

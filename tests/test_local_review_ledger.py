@@ -203,6 +203,360 @@ class LedgerTest(unittest.TestCase):
         (self.wd / "r1-find-tests.json").write_text("{not json")
         self.assertIn("not valid JSON", self.run_cmd("ingest", "--round", "1", "--phase", "find"))
 
+    def test_guide_finder_signal_survives_confirmed_and_drops_on_reject(self):
+        f1 = self.f("uses mktemp", file="a.py", line=10, severity="high")
+        f1["guide"] = {
+            "action": "propose",
+            "scope": "shared",
+            "target": "python",
+            "title": "Avoid tempfile.mktemp",
+            "rule": "Use mkstemp() or TemporaryDirectory() instead of mktemp()",
+            "why": "mktemp has a TOCTOU race between name check and file creation",
+        }
+        f2 = self.f("bad helper", file="b.py", line=20, severity="high")
+        f2["guide"] = {
+            "action": "propose",
+            "scope": "repo",
+            "target": "style",
+            "title": "Dropped rule",
+            "rule": "Should disappear when finding is rejected",
+        }
+        f3 = self.f("minor nit", file="c.py", line=30, severity="nit")
+        f3["guide"] = {
+            "action": "propose",
+            "scope": "repo",
+            "target": "style",
+            "title": "Dropped lowsev rule",
+            "rule": "Should disappear when lowsev refuter rejects",
+        }
+        self.write("r1-find-bug-hunter.json", [f1, f2, f3])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.assertEqual(self.led()["guide_proposals"], [])  # pending findings don't emit proposals yet
+
+        self.run_cmd("route", "--round", "1")
+        self.write("r1-refute-correctness-reliability.json", [
+            {"id": "F1", "stance": "endorse", "evidence": "a.py:10"},
+            {"id": "F2", "stance": "refute", "evidence": "b.py:20", "note": "guarded"},
+        ])
+        self.write("r1-refute-lowsev.json", [
+            {"id": "F3", "stance": "refute", "evidence": "c.py:30", "note": "not a trap"},
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "refute")
+        self.run_cmd("triage", "--round", "1")
+
+        # F1 confirmed -> G1 surviving; F2 pending owner; F3 rejected in lowsev batch
+        props = self.led()["guide_proposals"]
+        self.assertEqual(len(props), 1)
+        self.assertEqual((props[0]["id"], props[0]["status"], props[0]["scope"]), ("G1", "proposed", "shared"))
+
+        # Owner retracts F2 -> F2's guide signal still doesn't survive
+        self.write("r1-owner-bug-hunter.json", [{"id": "F2", "decision": "retract", "reason": "false positive"}])
+        self.run_cmd("ingest", "--round", "1", "--phase", "owner")
+        self.assertEqual(len([g for g in self.led()["guide_proposals"] if g["status"] == "proposed"]), 1)
+
+        # If F1 is later resolved rejected by planner, G1 auto-drops
+        self.run_cmd("resolve", "F1", "--status", "rejected", "--note", "false alarm")
+        self.assertEqual(self.led()["guide_proposals"][0]["status"], "dropped")
+
+    def test_guide_refuter_and_owner_survival_gating(self):
+        f1 = self.f("print in CLI", file="cli.py", line=12, severity="medium")
+        f2 = self.f("wrong lock", file="store.py", line=40, severity="high")
+        f3 = self.f("uncertain timeout", file="net.py", line=5, severity="high")
+        self.write("r1-find-style.json", [f1])
+        self.write("r1-find-concurrency.json", [f2, f3])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        by_file = {f["file"]: f["id"] for f in self.led()["findings"]}
+        cli_id, store_id, net_id = by_file["cli.py"], by_file["store.py"], by_file["net.py"]
+        self.run_cmd("route", "--round", "1")
+
+        # cli.py refuted WITH citation and clarify -> owner retracts (stands -> survives)
+        # store.py refuted WITHOUT citation (abstain -> refuter guide ignored) + refuted WITH citation -> owner upholds unmodified (dropped)
+        # net.py refuted -> owner unsure (dropped until resolved)
+        self.write("r1-refute-correctness-reliability.json", [
+            {
+                "id": cli_id,
+                "stance": "refute",
+                "evidence": "cli.py:12 --json stdout",
+                "note": "intentional CLI output",
+                "guide": {
+                    "action": "clarify",
+                    "scope": "repo",
+                    "target": "house.md#HOUSE-1",
+                    "rule": "Structured CLI stdout (--json) uses print/sys.stdout; use logging for diagnostics.",
+                },
+            },
+            {
+                "id": store_id,
+                "stance": "refute",
+                "evidence": "",  # uncited -> abstain! guide must be ignored
+                "note": "looks fine",
+                "guide": {"action": "dispute", "scope": "repo", "target": "F-009", "rule": "ignore me"},
+            },
+            {
+                "id": net_id,
+                "stance": "refute",
+                "evidence": "net.py:5",
+                "note": "maybe intended",
+            },
+        ])
+        self.write("r1-refute-bug-hunter.json", [
+            {
+                "id": store_id,
+                "stance": "refute",
+                "evidence": "store.py:40",
+                "note": "thought lock covered it",
+                "guide": {"action": "clarify", "scope": "repo", "target": "F-010", "rule": "dropped on uphold"},
+            },
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "refute")
+        self.run_cmd("triage", "--round", "1")
+
+        self.write("r1-owner-style.json", [{"id": cli_id, "decision": "retract", "reason": "intentional stdout"}])
+        self.write("r1-owner-concurrency.json", [
+            {"id": store_id, "decision": "uphold", "reason": "lock is wrong line"},
+            {
+                "id": net_id,
+                "decision": "unsure",
+                "reason": "needs product input",
+                "guide": {"action": "clarify", "scope": "repo", "target": "F-011", "rule": "wait until resolved"},
+            },
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "owner")
+
+        proposed = [g for g in self.led()["guide_proposals"] if g["status"] == "proposed"]
+        self.assertEqual([(g["action"], g["target"]) for g in proposed], [("clarify", "house.md#HOUSE-1")])
+        self.assertEqual(proposed[0]["finding_ids"], [cli_id])
+
+        # Now test owner amend: refuter clarify on F4 stands when owner amends
+        f4 = self.f("missing annotation", file="api.py", line=8, severity="medium")
+        self.write("r2-find-style.json", [f4])
+        self.run_cmd("ingest", "--round", "2", "--phase", "find")
+        api_id = next(f["id"] for f in self.led()["findings"] if f["file"] == "api.py")
+        self.run_cmd("route", "--round", "2")
+        self.write("r2-refute-correctness-reliability.json", [
+            {
+                "id": api_id,
+                "stance": "refute",
+                "evidence": "api.py:8 private helper",
+                "note": "private function",
+                "guide": {
+                    "action": "clarify",
+                    "scope": "shared",
+                    "target": "python.md#PY-1",
+                    "rule": "Private _helpers do not require return annotations when trivial.",
+                },
+            }
+        ])
+        self.run_cmd("ingest", "--round", "2", "--phase", "refute")
+        self.run_cmd("triage", "--round", "2")
+        self.write("r2-owner-style.json", [
+            {
+                "id": api_id,
+                "decision": "amend",
+                "reason": "scope to exported functions",
+                "amended": {"severity": "low"},
+                "guide": {
+                    "action": "corroborate",
+                    "scope": "shared",
+                    "target": "python.md#PY-1",
+                },
+            }
+        ])
+        self.run_cmd("ingest", "--round", "2", "--phase", "owner")
+        proposed = [g for g in self.led()["guide_proposals"] if g["status"] == "proposed"]
+        targets = {(g["action"], g["target"]) for g in proposed}
+        self.assertIn(("clarify", "python.md#PY-1"), targets)
+        self.assertIn(("corroborate", "python.md#PY-1"), targets)
+
+    def test_guide_merge_preserves_signals_and_auto_corroborates_f_ids(self):
+        f1 = self.f("non-line frontmatter", file="skills/a/SKILL.md", line=3, severity="medium")
+        f1["evidence"] = "skills/a/SKILL.md:3 violates F-006"
+        f2 = self.f("dup finding without guide", file="skills/a/SKILL.md", line=3, severity="medium")
+        f2["guide"] = {"action": "propose", "scope": "repo", "target": "skills", "title": "Check SKILL.md", "rule": "Validate frontmatter"}
+        self.write("r1-find-style.json", [f1])
+        self.write("r1-find-bug-hunter.json", [f2])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        # Both merged into F1 by ingest; let's also add F2 elsewhere and merge via L merge
+        f3 = self.f("another F-006 hit", file="skills/b/SKILL.md", line=9, severity="medium")
+        f3["evidence"] = "skills/b/SKILL.md:9 also touches F-006 and review finding F1"
+        f4 = self.f("explicit dispute on F-007", file="scripts/x.py", line=15, severity="medium")
+        f4["evidence"] = "scripts/x.py:15 mentions F-007"
+        f4["guide"] = {"action": "dispute", "scope": "repo", "target": "F-007", "rule": "F-007 updated"}
+        f5 = self.f("merge target", file="scripts/y.py", line=2, severity="medium")
+        f5["guide"] = {"action": "propose", "scope": "repo", "target": "installer", "title": "Merged rule", "rule": "Keep links relative"}
+        self.write("r2-find-quality.json", [f3, f4, f5])
+        self.run_cmd("ingest", "--round", "2", "--phase", "find")
+        self.run_cmd("merge", "F4", "--into", "F2")
+
+        for fid in ("F1", "F2", "F3"):
+            self.run_cmd("resolve", fid, "--status", "confirmed", "--note", "verified")
+
+        proposals = [g for g in self.led()["guide_proposals"] if g["status"] == "proposed"]
+        # F-006 auto-corroborated once across F1 + F2; F1 (review ID) ignored;
+        # F-007 NOT auto-corroborated because explicit dispute targets F-007;
+        # merged F4's propose preserved on F2!
+        by_target = {(g["action"], g["target"]): g for g in proposals}
+        self.assertIn(("corroborate", "F-006"), by_target)
+        self.assertEqual(by_target[("corroborate", "F-006")]["finding_ids"], ["F1", "F2"])
+        self.assertNotIn(("corroborate", "F-007"), by_target)
+        self.assertIn(("dispute", "F-007"), by_target)
+        self.assertIn(("propose", "installer"), by_target)
+        self.assertNotIn(("corroborate", "F1"), by_target)
+
+    def test_guide_cli_status_and_report_sections(self):
+        # Empty report still includes the section with None.
+        self.run_cmd("report")
+        empty_rep = (self.wd / "report.md").read_text()
+        self.assertIn("## Style & best-practice guide updates\nNone.", empty_rep)
+
+        f1 = self.f("race on shared dict", file="svc/cache.py", line=14, severity="high")
+        f1["guide"] = {
+            "action": "propose",
+            "scope": "repo",
+            "target": "concurrency",
+            "title": "Guard cache dict",
+            "rule": "Wrap cache mutations in self._lock",
+            "why": "Avoid lost updates across worker threads",
+        }
+        self.write("r1-find-concurrency.json", [f1])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "ok")
+
+        out_list = self.run_cmd("guide", "list")
+        self.assertIn("G1 [proposed|repo|propose] target=concurrency (from F1): Guard cache dict", out_list)
+
+        self.run_cmd("guide", "edit", "G1", "--title", "Guard shared cache")
+        self.run_cmd("guide", "add", "--action", "propose", "--scope", "shared", "--target", "python",
+                     "--title", "Use mkstemp", "--rule", "Prefer mkstemp over mktemp",
+                     "--why", "Avoid temp race", "--tradeoff", "F1 vs performance")
+        self.run_cmd("guide", "add", "--action", "propose", "--scope", "repo", "--target", "style",
+                     "--title", "Drop me", "--rule", "Use ruff")
+        self.run_cmd("guide", "drop", "G3", "--reason", "linter already checks")
+
+        # Manual drop persists across re-sync; manual edit persists too
+        self.assertNotIn("G3", self.run_cmd("guide", "list"))
+        self.assertIn("G3 [dropped", self.run_cmd("guide", "list", "--all"))
+        self.assertIn("Guard shared cache", self.run_cmd("guide", "list"))
+
+        status_out = self.run_cmd("status")
+        self.assertIn("guide proposals: 2 surviving (1 repo, 1 shared)", status_out)
+        self.assertIn("converged", status_out.splitlines()[-1])
+
+        self.run_cmd("report")
+        rep = (self.wd / "report.md").read_text()
+        self.assertIn("## Style & best-practice guide updates", rep)
+        self.assertIn("### Repo guide", rep)
+        self.assertIn("### Shared guide (`ai-common`)", rep)
+        self.assertIn("**G1** `[propose -> concurrency]` **Guard shared cache**", rep)
+        self.assertIn("**G2** `[propose -> python]` **Use mkstemp** (trade-off: F1 vs performance)", rep)
+        self.assertNotIn("G3", rep)
+
+        self.run_cmd("guide", "mark-applied", "G1", "--note", "ctx #42")
+        self.assertNotIn("G1", self.run_cmd("guide", "list"))
+        self.assertIn("G1 [applied", self.run_cmd("guide", "list", "--all"))
+
+        # Partial approval report scopes pending line and shows Already applied
+        self.run_cmd("report")
+        partial_rep = (self.wd / "report.md").read_text()
+        self.assertIn("the items listed below have not been modified", partial_rep)
+        self.assertIn("### Already applied", partial_rep)
+        self.assertIn("**G1** `[propose -> concurrency]` (ctx #42)", partial_rep)
+        self.assertIn("**G2** `[propose -> python]`", partial_rep)
+
+        # Full approval report does not deny changes or fall back to None.
+        self.run_cmd("guide", "mark-applied", "G2", "--note", "PR #99")
+        self.run_cmd("report")
+        full_rep = (self.wd / "report.md").read_text()
+        self.assertNotIn("have not been modified", full_rep)
+        self.assertIn("### Already applied", full_rep)
+        self.assertIn("**G2** `[propose -> python]` (PR #99)", full_rep)
+
+    def test_guide_edit_validates_action_requirements(self):
+        self.run_cmd("guide", "add", "--action", "corroborate", "--scope", "repo",
+                     "--target", "F-006", "--title", "Corroborate F-006")
+        with self.assertRaises(SystemExit):
+            self.run_cmd("guide", "edit", "G1", "--action", "supersede")
+        g1 = self.led()["guide_proposals"][0]
+        self.assertEqual(g1["action"], "corroborate")
+        self.assertFalse(g1["manual_edit"])
+
+    def test_array_evidence_normalizes_cleanly(self):
+        f1 = self.f("array evidence", file="a.py", line=10, severity="high")
+        f1["evidence"] = ["a.py:10", "violates F-006"]
+        f2 = self.f("array evidence dup", file="a.py", line=10, severity="high")
+        f2["evidence"] = ["a.py:10", "second ref"]
+        self.write("r1-find-style.json", [f1])
+        self.write("r1-find-bug-hunter.json", [f2])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "ok")
+        self.run_cmd("report")
+        proposals = [g for g in self.led()["guide_proposals"] if g["status"] == "proposed"]
+        self.assertEqual([(g["action"], g["target"]) for g in proposals], [("corroborate", "F-006")])
+
+    def test_explicit_dispute_suppresses_auto_corroborate_across_findings(self):
+        f1 = self.f("cites F-006", file="a.py", line=10, severity="medium")
+        f1["evidence"] = "a.py:10 per F-006"
+        f2 = self.f("disputes F-006", file="b.py", line=20, severity="medium")
+        f2["evidence"] = "b.py:20"
+        f2["guide"] = {"action": "dispute", "scope": "repo", "target": "F-006", "rule": "F-006 is obsolete"}
+        self.write("r1-find-quality.json", [f1, f2])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "ok")
+        self.run_cmd("resolve", "F2", "--status", "confirmed", "--note", "ok")
+        proposals = [g for g in self.led()["guide_proposals"] if g["status"] == "proposed"]
+        self.assertEqual([(g["action"], g["target"]) for g in proposals], [("dispute", "F-006")])
+
+    def test_conflict_signal_dropped_when_owner_upholds_unmodified(self):
+        f1 = self.f("cache check", file="store.py", line=12, severity="high")
+        self.write("r1-find-concurrency.json", [f1])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("route", "--round", "1")
+        self.write("r1-refute-correctness-reliability.json", [
+            {"id": "F1", "stance": "refute", "evidence": "store.py:12", "note": "guarded"},
+        ])
+        self.write("r1-refute-bug-hunter.json", [
+            {
+                "id": "F1",
+                "stance": "conflict",
+                "evidence": "store.py:15",
+                "note": "lock hurts throughput",
+                "conflicts_with": "performance",
+                "guide": {"action": "dispute", "scope": "repo", "target": "F-012", "rule": "drop on uphold"},
+            },
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "refute")
+        self.run_cmd("triage", "--round", "1")
+        self.write("r1-owner-concurrency.json", [{"id": "F1", "decision": "uphold", "reason": "lock is missing"}])
+        self.run_cmd("ingest", "--round", "1", "--phase", "owner")
+        self.assertEqual([g for g in self.led()["guide_proposals"] if g["status"] == "proposed"], [])
+
+    def test_merge_preserves_copied_owner_clarification(self):
+        f1 = self.f("independent confirm", file="x.py", line=10, severity="high")
+        f2 = self.f("owner amended dup", file="y.py", line=20, severity="high")
+        self.write("r1-find-bug-hunter.json", [f1])
+        self.write("r1-find-style.json", [f2])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("route", "--round", "1")
+        self.write("r1-refute-correctness-reliability.json", [
+            {"id": "F1", "stance": "endorse", "evidence": "x.py:10"},
+            {"id": "F2", "stance": "refute", "evidence": "y.py:20", "note": "edge case"},
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "refute")
+        self.run_cmd("triage", "--round", "1")
+        self.write("r1-owner-style.json", [
+            {
+                "id": "F2",
+                "decision": "amend",
+                "reason": "narrow scope",
+                "amended": {"severity": "medium"},
+                "guide": {"action": "clarify", "scope": "repo", "target": "house.md#HOUSE-1", "rule": "Only apply to lib code"},
+            }
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "owner")
+        self.run_cmd("merge", "F2", "--into", "F1")
+        proposals = [g for g in self.led()["guide_proposals"] if g["status"] == "proposed"]
+        self.assertEqual([(g["action"], g["target"]) for g in proposals], [("clarify", "house.md#HOUSE-1")])
+
 
 if __name__ == "__main__":
     unittest.main()
