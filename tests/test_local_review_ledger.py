@@ -860,6 +860,86 @@ class LedgerTest(unittest.TestCase):
         st_d = json.loads(st_d_path.read_text())
         self.assertEqual((st_d["verdict"], st_d["turn"]), ("needs_human", "human"))
 
+    def test_interrupted_revision_carries_forward_unverified_checks(self):
+        # Exact reproducer for interrupted rev3 -> rev4 --delta-files README.md -> double interruption -> rev5
+        self.run_cmd("init", "--base", "b1", "--head", "H1", "--target", "PR", "--panel", PANEL)
+        f2 = self.f("guarded thing", file="b.py", line=5, severity="high")
+        f2["evidence"] = "guard.py:5 checks caller"
+        self.write("r1-find-bug-hunter.json", [
+            self.f("bug one", file="a.py", line=10, severity="high"),
+            f2,
+        ])
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "open")
+        self.run_cmd("resolve", "F2", "--status", "rejected", "--note", "guarded in guard.py:5")
+
+        # Rev 2 at H2: fix F1 cleanly
+        self.run_cmd("rev-start", "--head", "H2", "--delta-files", "a.py")
+        self.write("rev2-verify.json", [{"id": "F1", "head": "H2", "verdict": "fixed", "evidence": "a.py:10", "note": "fixed"}])
+        self.run_cmd("verify-ingest", "--rev", "2")
+
+        # Rev 3 at H3 touches a.py and guard.py -> schedules F1 (recheck_fixed) & F2 (stale_rejection); interrupt before verify-ingest
+        self.run_cmd("rev-start", "--head", "H3", "--delta-files", "a.py,guard.py")
+        with self.assertRaises(SystemExit) as cm_r3:
+            self.run_cmd("export-state", "--out", str(self.wd / "r3.json"), "--cycle", "2", "--max-cycles", "4")
+        self.assertIn("export-state rejected", str(cm_r3.exception))
+
+        # Rev 4 at H4 only touches unrelated README.md -> must carry F1 and F2 forward!
+        out4 = self.run_cmd("rev-start", "--head", "H4", "--delta-files", "README.md")
+        self.assertIn("carrying forward 2 unverified check(s) from rev 3: F1, F2", out4)
+        self.assertNotIn("nothing to verify", out4)
+        pkt4 = json.loads((self.wd / "rev4-packet-verify.json").read_text())
+        by_id4 = {p["id"]: p for p in pkt4}
+        self.assertEqual((by_id4["F1"]["check_kind"], by_id4["F1"]["carried_forward_from_rev"], by_id4["F1"]["head"]), ("recheck_fixed", 3, "H4"))
+        self.assertEqual((by_id4["F2"]["check_kind"], by_id4["F2"]["carried_forward_from_rev"], by_id4["F2"]["head"]), ("stale_rejection", 3, "H4"))
+        with self.assertRaises(SystemExit) as cm_r4:
+            self.run_cmd("export-state", "--out", str(self.wd / "r4.json"), "--cycle", "2", "--max-cycles", "4")
+        self.assertIn("export-state rejected", str(cm_r4.exception))
+
+        # Double interruption: Rev 5 at H5 touches docs.md -> still carries both forward; empty verify-ingest disputes both -> needs_human
+        out5 = self.run_cmd("rev-start", "--head", "H5", "--delta-files", "docs.md")
+        self.assertIn("carrying forward 2 unverified check(s) from rev 4: F1, F2", out5)
+        pkt5 = json.loads((self.wd / "rev5-packet-verify.json").read_text())
+        self.assertEqual(sorted(p["id"] for p in pkt5), ["F1", "F2"])
+        self.assertTrue(all(p["head"] == "H5" for p in pkt5))
+
+        self.run_cmd("verify-ingest", "--rev", "5")
+        st5_path = self.wd / "st5.json"
+        self.run_cmd("export-state", "--out", str(st5_path), "--cycle", "2", "--max-cycles", "4")
+        st5 = json.loads(st5_path.read_text())
+        self.assertEqual((st5["verdict"], st5["turn"]), ("needs_human", "human"))
+
+        # Completion after carry-forward: fresh workdir completes Rev 4 checks on H4 -> ship
+        wd2 = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, wd2)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ledger.main(["init", str(wd2), "--base", "b1", "--head", "H1", "--target", "PR", "--panel", PANEL])
+            (wd2 / "r1-find-bug-hunter.json").write_text(json.dumps([
+                self.f("bug one", file="a.py", line=10, severity="high"),
+                f2,
+            ]))
+            ledger.main(["ingest", str(wd2), "--round", "1", "--phase", "find"])
+            ledger.main(["resolve", str(wd2), "F1", "--status", "confirmed", "--note", "open"])
+            ledger.main(["resolve", str(wd2), "F2", "--status", "rejected", "--note", "guarded in guard.py:5"])
+            ledger.main(["rev-start", str(wd2), "--head", "H2", "--delta-files", "a.py"])
+            (wd2 / "rev2-verify.json").write_text(json.dumps([
+                {"id": "F1", "head": "H2", "verdict": "fixed", "evidence": "a.py:10", "note": "fixed"}
+            ]))
+            ledger.main(["verify-ingest", str(wd2), "--rev", "2"])
+            ledger.main(["rev-start", str(wd2), "--head", "H3", "--delta-files", "a.py,guard.py"])
+            ledger.main(["rev-start", str(wd2), "--head", "H4", "--delta-files", "README.md"])
+            (wd2 / "rev4-verify.json").write_text(json.dumps([
+                {"id": "F1", "head": "H4", "verdict": "still_fixed", "evidence": "a.py:10", "note": "verified on H4"},
+                {"id": "F2", "head": "H4", "verdict": "still_rejected", "evidence": "guard.py:5", "note": "guard intact on H4"},
+            ]))
+            ledger.main(["verify-ingest", str(wd2), "--rev", "4"])
+            ship4_path = wd2 / "ship4.json"
+            ledger.main(["export-state", str(wd2), "--out", str(ship4_path), "--cycle", "2", "--max-cycles", "4"])
+        ship4 = json.loads(ship4_path.read_text())
+        self.assertEqual((ship4["verdict"], ship4["turn"]), ("ship", "done"))
+        led2 = json.loads((wd2 / "ledger.json").read_text())
+        self.assertEqual((led2["findings"][0]["verification"]["rev"], led2["findings"][0]["verification"]["head"]), (4, "H4"))
+
     def test_guide_finder_signal_survives_confirmed_and_drops_on_reject(self):
         f1 = self.f("uses mktemp", file="a.py", line=10, severity="high")
         f1["guide"] = {

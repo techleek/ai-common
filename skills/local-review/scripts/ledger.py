@@ -725,6 +725,7 @@ def cmd_rev_start(a: argparse.Namespace) -> None:
     prev_rev = led.get("revision", 1)
     new_rev = prev_rev + 1
     prev_head = led.get("head", "")
+    prev_unverified = set(_unverified_targets(led))
     if a.base:
         led["base"] = a.base
     led["head"] = a.head
@@ -777,13 +778,13 @@ def cmd_rev_start(a: argparse.Namespace) -> None:
         if st in ("merged", "pending"):
             continue
         check_kind = None
-        if st == "confirmed" and (SEV[f["severity"]] >= floor or f["id"] in responded_ids):
+        if st == "confirmed" and (SEV[f["severity"]] >= floor or f["id"] in responded_ids or f["id"] in prev_unverified):
             check_kind = "verify"
         elif st == "disputed":
             check_kind = "verify"
-        elif st == "fixed" and (files_intersect(extract_cited_files(f), dfiles) or f["id"] in responded_ids):
+        elif st == "fixed" and (files_intersect(extract_cited_files(f), dfiles) or f["id"] in responded_ids or f["id"] in prev_unverified):
             check_kind = "recheck_fixed"
-        elif st == "rejected" and files_intersect(extract_cited_files(f), dfiles):
+        elif st == "rejected" and (files_intersect(extract_cited_files(f), dfiles) or f["id"] in prev_unverified):
             check_kind = "stale_rejection"
         if not check_kind:
             continue
@@ -809,7 +810,13 @@ def cmd_rev_start(a: argparse.Namespace) -> None:
             "author_response": f.get("author_response"),
             "previous_verification": f.get("verification"),
         }
+        if f["id"] in prev_unverified:
+            item["carried_forward_from_rev"] = prev_rev
         (deep_items if is_deep else std_items).append(item)
+
+    carried = sorted(item["id"] for item in deep_items + std_items if item["id"] in prev_unverified)
+    if carried:
+        rev_entry["carried_forward"] = carried
 
     rev_entry["verify_targets"] = {item["id"]: item["check_kind"] for item in deep_items + std_items}
     verify_packets: dict[str, list[str]] = {}
@@ -834,6 +841,8 @@ def cmd_rev_start(a: argparse.Namespace) -> None:
     ) + 1
     save(wd, led)
     print(f"rev {new_rev}: {prev_head[:10] or '-'} -> {a.head[:10]}, delta files {len(delta_list)}, next_round {next_round}")
+    if carried:
+        print(f"carrying forward {len(carried)} unverified check(s) from rev {prev_rev}: {', '.join(carried)}")
     print("packets:\n  " + "\n  ".join(out) if out else "nothing to verify")
     if out:
         print("write each verifier's output to the packet name with 'packet-verify' -> 'verify'")
@@ -1091,7 +1100,7 @@ def _unverified_targets(led: dict) -> list[str]:
     missing: list[str] = []
     for fid in sorted(vt):
         f = idx.get(str(fid))
-        if not f:
+        if not f or f.get("status") == "merged":
             continue
         ver = f.get("verification")
         if (
