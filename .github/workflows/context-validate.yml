@@ -29,9 +29,9 @@ jobs:
             GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0="url.https://x-access-token:${AGENT_CONTEXT_TOKEN}@github.com/techleek/agent-context.git.insteadOf" \
             GIT_CONFIG_VALUE_0="https://github.com/techleek/agent-context.git" \
-            pip install "git+https://github.com/techleek/agent-context.git@9922df006ea637b8be1fcb84c062bb5a7a07b949"
+            pip install "git+https://github.com/techleek/agent-context.git@546a1f69df1357b128890508dcca0e9fea945ff1"
           else
-            pip install "git+https://github.com/techleek/agent-context.git@9922df006ea637b8be1fcb84c062bb5a7a07b949"
+            pip install "git+https://github.com/techleek/agent-context.git@546a1f69df1357b128890508dcca0e9fea945ff1"
           fi
 
       - name: Validate knowledge files, character budgets, and code anchors
