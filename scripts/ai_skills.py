@@ -20,7 +20,7 @@ Links ai-skills did not create, and real directories, are never touched.
 Commands:
     install [--all | -s NAME ...] [--target T ...]   select skills and link them
     add -s NAME ...  /  remove -s NAME ...           change the selection
-    update [--quiet] [--max-age SECONDS]             git pull + relink (offline-safe)
+    update [--quiet] [--max-age SECONDS] [--strict]  git pull + relink (offline-safe; --strict fails on a failed pull)
     status                                           show skills, targets, link health
     autoupdate on|off                                Claude hook + OpenCode plugin + cron
     uninstall                                        remove all managed links and hooks
@@ -551,7 +551,8 @@ def cmd_update(args, state) -> int:
         state = load_state()
         if args.max_age and time.time() - state.get("last_update", 0) < args.max_age:
             return 0
-        pull(args.quiet)
+        if not pull(args.quiet) and args.strict:
+            return 1
         state["last_update"] = int(time.time())
         save_state(state)
         return reconcile(state, quiet=args.quiet)
@@ -635,6 +636,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("update")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--max-age", type=int, default=0, help="skip if last update is newer than this (s)")
+    p.add_argument("--strict", action="store_true",
+                   help="exit 1 without relinking or recording last_update if the pull fails")
     p = sub.add_parser("autoupdate")
     p.add_argument("mode", choices=["on", "off"])
     for name in ("status", "uninstall", "list", "validate"):
