@@ -1167,5 +1167,14 @@ class GhBridgeTest(unittest.TestCase):
         self.assertEqual(json.loads(state_file.read_text()), newest)
 
 
+    def test_wait_default_timeout_is_long_in_both_bridges(self):
+        for path in (BRIDGE_PATH, AUTHOR_BRIDGE_PATH):
+            sp = importlib.util.spec_from_file_location("gh_bridge_default", path)
+            mod = importlib.util.module_from_spec(sp)
+            sp.loader.exec_module(mod)
+            a = mod.build_parser().parse_args(["wait", "--pr", "o/r#9", "--for", "review"])
+            self.assertEqual(a.timeout, 3300.0, path)
+
+
 if __name__ == "__main__":
     unittest.main()
