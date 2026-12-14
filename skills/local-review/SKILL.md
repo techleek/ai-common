@@ -62,7 +62,7 @@ support, file access, missing Python).
 - `--followup [WORKDIR]`: incremental follow-up review reusing `WORKDIR` (or PR comment state)
   to verify open findings, check author rebuttals/stale rejections, and hunt bugs only in `prev_head..HEAD`.
 - `--watch`, `--pr <N|URL>`, `--max-cycles N`, `--wait-for author|push|any`, `--allow-users u1,u2`:
-  GitHub PR sync and cross-machine author↔reviewer watch loop (`--watch` auto-detects the current branch's PR when `--pr` is omitted; pass `--pr <N|URL>` to target any PR; `--max-cycles` defaults to 3).
+  GitHub PR sync and cross-machine author↔reviewer watch loop (`--watch` auto-detects the current branch's PR when `--pr` is omitted; pass `--pr <N|URL>` to target any PR; `--max-cycles` defaults to 10).
 
 **When `--followup`, `--pr`, or `--watch` is passed**, read `references/github-loop.md` first and
 follow it using `scripts/gh_bridge.py` and `scripts/ledger.py`. For normal local reviews, continue

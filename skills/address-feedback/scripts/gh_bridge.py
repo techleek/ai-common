@@ -15,7 +15,7 @@ Commands:
     post-author  [--pr NUM_OR_URL] [--repo OWNER/REPO] [--hostname HOST] --responses-json PATH
                  --in-reply-to-rev R --in-reply-to-comment ID --head SHA [--prev-head SHA] [--summary TEXT]
     wait         [--pr NUM_OR_URL] [--repo OWNER/REPO] [--hostname HOST] --for review|author|push|any
-                 [--after-comment ID] [--after-sha SHA] [--interval 15] [--timeout 540]
+                 [--after-comment ID] [--after-sha SHA] [--interval 15] [--timeout 3300]
                  [--settle 20] [--allow-users ...] [--strict-users] [--state-file PATH] [--out PATH]
     sync-head    [--pr NUM_OR_URL] [--repo OWNER/REPO] [--hostname HOST] [--remote origin] [--repo-dir .] [--allow-checkout]
 """
@@ -1316,7 +1316,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--after-comment", type=int)
     p.add_argument("--after-sha")
     p.add_argument("--interval", type=float, default=15.0)
-    p.add_argument("--timeout", type=float, default=540.0)
+    p.add_argument("--timeout", type=float, default=3300.0)
     p.add_argument("--settle", type=float, default=20.0)
     p.add_argument("--state-file")
     p.add_argument("--out")
