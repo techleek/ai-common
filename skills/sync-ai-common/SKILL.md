@@ -78,10 +78,12 @@ flags replace the target list and can cause duplicates for hub readers.
    relinking if the pull fails. If the checkout predates `--strict`, it exits 2
    with `unrecognized arguments`: run `GIT_TERMINAL_PROMPT=0 git -C "$repo" pull --ff-only`
    once, stop and report if that fails, then rerun `update --strict`.
-   Stop before Step 5 only when stderr shows `git pull failed`, because
-   plain `update` would only warn and keep stale skills. Exit 1 with
-   `leaving it alone` means the pull succeeded but a link conflicted:
-   continue to Step 5 and report the conflict.
+   Proceed to Step 5 only when `update --strict` exits 0, or exits 1 with
+   stderr containing solely `leaving it alone` link-conflict warnings (the pull
+   succeeded; report the conflicts). For anything else, stop before Step 5 and
+   report: `git pull failed`, a second exit 2 after the one-off pull, or any
+   other non-zero exit or traceback. Plain `update` would only warn and keep
+   stale skills.
    For explicitly requested local work use `"$repo/bin/ai-skills" install`
    without arguments to reconcile without pulling. Skip that no-pull command
    only if the existing state's `skills` is `[]`, since install would select all.
