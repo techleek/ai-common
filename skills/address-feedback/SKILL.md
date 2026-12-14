@@ -19,11 +19,11 @@ See `references/protocol.md` for `responses.json` schema, `gh_bridge.py` flags, 
 - No `--pr` needed when you're already on the PR branch: `B resolve-pr` automatically finds the
   current branch's PR (`--pr <N|URL>` only needed if targeting a different PR).
 - `--watch`: after pushing and posting the response, wait for the reviewer's follow-up verdict
-  and repeat up to `--max-cycles` (default `3`).
+  and repeat up to `--max-cycles` (default `10`).
 - `--fix-minor`: also fix all `low`/`nit` findings (by default, fix confirmed items `>= min_severity`
   plus trivial safe nits).
 - `--allow-users u1,u2`: additional trusted GitHub logins allowed to supply `local-review` envelopes.
-- `--timeout S`: per-wait timeout budget in seconds (size below your tool's shell timeout, e.g. `540` in Claude Code / Antigravity, `110`–`240` in Codex / OpenCode).
+- `--timeout S`: per-wait timeout in seconds (default `3300`). Only in tools that wake you when a background command exits (Claude Code / Antigravity) run `B wait` as one background command with the default; elsewhere (Codex / OpenCode: `110`–`240`) pass a short foreground value, since foreground calls are capped and yielded commands need an explicit resume.
 
 ## Step 1: Preflight & fetch PR state
 
@@ -90,7 +90,7 @@ Save the returned `comment_id` and update `HEAD_SHA` to `<current HEAD SHA>`. If
 ## Step 5: Watch for follow-up review (`--watch`)
 
 Initialize `cycle` from `latest_review.payload.cycle` (or `0` if no review exists yet) and stop once `cycle >= max_cycles`.
-Run `B wait` as a **single blocking command** (no prompt polling loops), sizing `--timeout` slightly below your tool's shell command timeout (`540` for Claude Code / Antigravity, `110`–`240` for Codex / OpenCode; always pass `--state-file WORKDIR/wait.json` so timeouts resume with cached ETags):
+Run `B wait` as a **single blocking command** (no prompt polling loops), running it as one background command with `--timeout 3300` only where a background exit wakes you automatically (Claude Code / Antigravity), otherwise foreground with `--timeout` just under the cap (`110`–`240` in Codex / OpenCode); always pass `--state-file WORKDIR/wait.json` so timeouts resume with cached ETags):
 
 ```bash
 python3 SKILL_DIR/scripts/gh_bridge.py wait \

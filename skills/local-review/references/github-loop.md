@@ -60,11 +60,11 @@ Shorthands:
 
 ## Watch loop (`--watch`)
 
-Use `--max-cycles` (default `3`, counting each posted review as one cycle) to bound autonomous loops.
+Use `--max-cycles` (default `10`, counting each posted review as one cycle) to bound autonomous loops.
 When `--watch` is active, verify after each posted review via `B fetch-state --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS --out WORKDIR/gh-state.json` whether `pr.head_sha != state-rev<R>.json.head_sha`; if a newer commit landed mid-review and `cycle < max_cycles`, increment `cycle` and run another **Follow-up revision** instead of exiting on a stale `ship`/`needs_human` verdict.
 Otherwise, while `cycle < max_cycles` and `turn == "author"`:
 
-1. Run a single blocking wait command (never poll in your prompt), sizing `--timeout` slightly below your tool's shell command timeout (`540` for Claude Code / Antigravity, `110`–`240` for Codex / OpenCode):
+1. Run a single blocking wait command (never poll in your prompt), sizing `--timeout` for your tool: in Claude Code / Antigravity (foreground capped at ~600s, but a background command's exit wakes you automatically) run the single `B wait` as one background command with `--timeout 3300`; in Codex / OpenCode (no guaranteed completion notification; a yielded command needs an explicit resume to read its exit code) use short foreground waits of `110`–`240` with `--state-file`, re-running on exit `2`; in any other shell use a foreground `--timeout` just under its cap:
    `B wait --pr "$PR_TARGET" $HOST_FLAG $TRUST_FLAGS --for <wait_for> --after-comment <last_review_comment_id> --after-sha <last_reviewed_head_sha> --timeout <secs> --state-file WORKDIR/wait.json --out WORKDIR/wake.json`
    (use `--wait-for author` when paired with `address-feedback --watch` so push-only settle timers don't wake before rebuttals are posted; `--wait-for any` wakes on author comments/triggers or `--settle 20` seconds after push-only updates).
 2. Handle the exit code:

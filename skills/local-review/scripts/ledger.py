@@ -20,7 +20,7 @@ Commands (each prints a short summary for the planner):
     guide        WORKDIR list|add|edit|drop|mark-applied ...       (manage style/best-practice proposals)
     rev-start    WORKDIR --head SHA [--base SHA] [--delta-files ...] [--delta-patch PATH] [--author-json PATH]
     verify-ingest WORKDIR --rev R
-    export-state WORKDIR [--out PATH] [--cycle N] [--max-cycles 3]
+    export-state WORKDIR [--out PATH] [--cycle N] [--max-cycles 10]
     import-state WORKDIR --state-json PATH
     status       WORKDIR [--round N]     counts, open items, convergence signal
     summary      WORKDIR                 one line per finding (brief for later rounds)
@@ -1895,7 +1895,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--author-json")
     p = sub.add_parser("verify-ingest"); p.add_argument("workdir"); p.add_argument("--rev", type=int, required=True)
     p = sub.add_parser("export-state"); p.add_argument("workdir"); p.add_argument("--out")
-    p.add_argument("--cycle", type=int); p.add_argument("--max-cycles", type=int, default=3)
+    p.add_argument("--cycle", type=int); p.add_argument("--max-cycles", type=int, default=10)
     p = sub.add_parser("import-state"); p.add_argument("workdir"); p.add_argument("--state-json", required=True)
     pg = sub.add_parser("guide"); pg.add_argument("workdir")
     gsub = pg.add_subparsers(dest="guide_cmd", required=True)

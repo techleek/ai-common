@@ -1656,5 +1656,17 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(lock_spy.call_args_list[1].args[0], self.wd)
 
 
+    def test_export_state_default_max_cycles_is_ten(self):
+        self.seed()
+        self.run_cmd("resolve", "F1", "--status", "confirmed", "--note", "confirmed")
+        p3, p10 = self.wd / "c3.json", self.wd / "c10.json"
+        self.run_cmd("export-state", "--out", str(p3), "--cycle", "3")
+        self.run_cmd("export-state", "--out", str(p10), "--cycle", "10")
+        s3, s10 = json.loads(p3.read_text()), json.loads(p10.read_text())
+        self.assertEqual(s3["max_cycles"], 10)
+        self.assertEqual((s3["verdict"], s3["turn"]), ("fix first", "author"))
+        self.assertEqual((s10["verdict"], s10["turn"]), ("needs_human", "human"))
+
+
 if __name__ == "__main__":
     unittest.main()
