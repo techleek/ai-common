@@ -320,6 +320,24 @@ class UpdateTests(Base):
         self.assertIn("git pull failed", out)
         self.assertTrue((self.claude("alpha") / "SKILL.md").is_file())
 
+    def test_strict_update_fails_without_stamping_or_relinking(self):
+        self.run_cli("install", "--all")
+        before = ai.load_state()["last_update"]
+        shutil.rmtree(self.origin)
+        rc, out = self.run_cli("update", "--strict")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("git pull failed", out)
+        self.assertEqual(ai.load_state()["last_update"], before)
+
+    def test_strict_update_succeeds_when_pull_works(self):
+        self.run_cli("install", "--all")
+        make_skill(self.origin, "gamma")
+        git(self.origin, "add", "-A")
+        git(self.origin, "commit", "-qm", "gamma")
+        rc, out = self.run_cli("update", "--strict")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue((self.claude("gamma") / "SKILL.md").is_file())
+
     def test_concurrent_save_state_does_not_collide(self):
         errors = []
         barrier = threading.Barrier(6)

@@ -55,7 +55,7 @@ flags replace the target list and can cause duplicates for hub readers.
    local work unless the user explicitly requested that source. For requested
    local work skip all pulls. Never reset or switch branches.
 3. **First install.** On pre-existing clean main, unless using local work,
-   run `git -C "$repo" pull --ff-only` before selecting skills. Stop and
+   run `GIT_TERMINAL_PROMPT=0 git -C "$repo" pull --ff-only` before selecting skills. Stop and
    report a failed pull. A fresh clone needs no pull. Use the bootstrap
    script to create the launcher and configure automatic updates. In cloud
    or ephemeral sessions **and for any requested local work**, prefix the
@@ -72,10 +72,11 @@ flags replace the target list and can cause duplicates for hub readers.
      `sh "$repo/install.sh" --source "$repo"`. This establishes the default
      link before creating hub links. Never install directly from the source.
    - Append one `-s NAME` per requested skill, otherwise install all.
-4. **Existing install.** For clean main, first run
-   `git -C "$repo" pull --ff-only` and stop on failure, reporting it, because
-   `update` only warns on a failed pull and would silently keep stale skills.
-   Then run `"$repo/bin/ai-skills" update`.
+4. **Existing install.** For clean main, unless using local work, run
+   `"$repo/bin/ai-skills" update --strict`. It pulls under the installer's
+   lock, so it cannot race background auto-updates, and exits non-zero without
+   relinking if the pull fails. Stop and report a failure instead of syncing
+   stale skills. Plain `update` only warns and keeps the current skills.
    For explicitly requested local work use `"$repo/bin/ai-skills" install`
    without arguments to reconcile without pulling. Skip that no-pull command
    only if the existing state's `skills` is `[]`, since install would select all.
@@ -88,9 +89,7 @@ flags replace the target list and can cause duplicates for hub readers.
    saved, report the conflicts and run `"$dest/bin/ai-skills" autoupdate on`
    to finish setup. Skip this for local work, cloud, ephemeral sessions,
    explicit opt-outs or other failures. Report any setup errors.
-   Report conflicts even when `status` shows reachable files. A pull
-   warning from update, after the explicit pull succeeded, means only local
-   skills were reconciled. Run
+   Report conflicts even when `status` shows reachable files. Run
    `"$repo/bin/ai-skills" status` if available and report revision, targets,
    reachable skills, invalid or broken links and failures. Leave foreign files
    and links alone. Ephemeral links may disappear on teardown and clients
