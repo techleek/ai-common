@@ -72,7 +72,10 @@ flags replace the target list and can cause duplicates for hub readers.
      `sh "$repo/install.sh" --source "$repo"`. This establishes the default
      link before creating hub links. Never install directly from the source.
    - Append one `-s NAME` per requested skill, otherwise install all.
-4. **Existing install.** Run `"$repo/bin/ai-skills" update` for clean main.
+4. **Existing install.** For clean main, first run
+   `git -C "$repo" pull --ff-only` and stop on failure, reporting it, because
+   `update` only warns on a failed pull and would silently keep stale skills.
+   Then run `"$repo/bin/ai-skills" update`.
    For explicitly requested local work use `"$repo/bin/ai-skills" install`
    without arguments to reconcile without pulling. Skip that no-pull command
    only if the existing state's `skills` is `[]`, since install would select all.
@@ -86,7 +89,8 @@ flags replace the target list and can cause duplicates for hub readers.
    to finish setup. Skip this for local work, cloud, ephemeral sessions,
    explicit opt-outs or other failures. Report any setup errors.
    Report conflicts even when `status` shows reachable files. A pull
-   warning from update means only local skills were reconciled. Run
+   warning from update, after the explicit pull succeeded, means only local
+   skills were reconciled. Run
    `"$repo/bin/ai-skills" status` if available and report revision, targets,
    reachable skills, invalid or broken links and failures. Leave foreign files
    and links alone. Ephemeral links may disappear on teardown and clients
