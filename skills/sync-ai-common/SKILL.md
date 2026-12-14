@@ -74,9 +74,14 @@ flags replace the target list and can cause duplicates for hub readers.
    - Append one `-s NAME` per requested skill, otherwise install all.
 4. **Existing install.** For clean main, unless using local work, run
    `"$repo/bin/ai-skills" update --strict`. It pulls under the installer's
-   lock, so it cannot race background auto-updates, and exits non-zero without
-   relinking if the pull fails. Stop and report a failure instead of syncing
-   stale skills. Plain `update` only warns and keeps the current skills.
+   lock, so it cannot race background auto-updates, and exits 1 without
+   relinking if the pull fails. If the checkout predates `--strict`, it exits 2
+   with `unrecognized arguments`: run `GIT_TERMINAL_PROMPT=0 git -C "$repo" pull --ff-only`
+   once, stop and report if that fails, then rerun `update --strict`.
+   Stop before Step 5 only when stderr shows `git pull failed`, because
+   plain `update` would only warn and keep stale skills. Exit 1 with
+   `leaving it alone` means the pull succeeded but a link conflicted:
+   continue to Step 5 and report the conflict.
    For explicitly requested local work use `"$repo/bin/ai-skills" install`
    without arguments to reconcile without pulling. Skip that no-pull command
    only if the existing state's `skills` is `[]`, since install would select all.

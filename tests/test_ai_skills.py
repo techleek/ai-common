@@ -323,11 +323,13 @@ class UpdateTests(Base):
     def test_strict_update_fails_without_stamping_or_relinking(self):
         self.run_cli("install", "--all")
         before = ai.load_state()["last_update"]
+        make_skill(self.clone, "localnew")  # would be linked if reconcile ran
         shutil.rmtree(self.origin)
         rc, out = self.run_cli("update", "--strict")
         self.assertEqual(rc, 1, out)
         self.assertIn("git pull failed", out)
         self.assertEqual(ai.load_state()["last_update"], before)
+        self.assertFalse(self.claude("localnew").exists())
 
     def test_strict_update_succeeds_when_pull_works(self):
         self.run_cli("install", "--all")
@@ -337,6 +339,7 @@ class UpdateTests(Base):
         rc, out = self.run_cli("update", "--strict")
         self.assertEqual(rc, 0, out)
         self.assertTrue((self.claude("gamma") / "SKILL.md").is_file())
+        self.assertGreater(ai.load_state()["last_update"], 0)
 
     def test_concurrent_save_state_does_not_collide(self):
         errors = []
