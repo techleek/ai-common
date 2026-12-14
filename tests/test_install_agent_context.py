@@ -456,7 +456,7 @@ class PostInitTests(HelperTestBase):
             self.assertIn("trap 'rm -rf .agent-context-cli-src' EXIT", text)
             self.assertIn("pip install --quiet ./.agent-context-cli-src", text)
             self.assertIn(
-                'echo "::error::Missing Actions secret AGENT_CONTEXT_TOKEN required to install private agent-context package."',
+                'echo "::error::Missing Actions secret AGENT_CONTEXT_TOKEN required to install private agent-context package (configure in Settings -> Secrets and variables -> Actions)."',
                 text,
             )
             self.assertIn("exit 1", text)
@@ -2855,6 +2855,50 @@ class PostInitTests(HelperTestBase):
         self.assertNotEqual(res_cur_ver.returncode, 0)
         self.assertIn("integer version field is required", res_cur_ver.stderr)
         (self.repo / ".cursor/hooks.json").unlink()
+
+        # Non-string `command` in .cursor/hooks.json fails with specific error
+        (self.repo / ".cursor/hooks.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "hooks": {
+                        "sessionStart": [
+                            {"command": [".context/hooks/ctx-hook.sh"]}
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_cur_non_str = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(res_cur_non_str.returncode, 0)
+        self.assertIn("must specify a string command", res_cur_non_str.stderr)
+        self.assertNotIn("bare relative path", res_cur_non_str.stderr)
+        (self.repo / ".cursor/hooks.json").unlink()
+
+        # .context/state.json validation: invalid JSON, non-object JSON, and valid empty object
+        (self.repo / ".context/state.json").write_text("{bad", encoding="utf-8")
+        res_state_bad = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(res_state_bad.returncode, 0)
+        self.assertIn("invalid JSON", res_state_bad.stderr)
+
+        (self.repo / ".context/state.json").write_text("[]", encoding="utf-8")
+        res_state_list = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(res_state_list.returncode, 0)
+        self.assertIn("top-level JSON value must be an object", res_state_list.stderr)
+
+        (self.repo / ".context/state.json").write_text("{}", encoding="utf-8")
+        res_state_ok = subprocess.run(
+            ["bash", "-e"], cwd=self.repo, input=fork_script, capture_output=True, text=True, check=False
+        )
+        self.assertEqual(res_state_ok.returncode, 0, msg=res_state_ok.stderr)
+        (self.repo / ".context/state.json").unlink()
 
         # Missing bash/sh on PATH fails explicitly (F11)
         py_code = fork_script.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
