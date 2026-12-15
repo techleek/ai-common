@@ -68,6 +68,12 @@ class HelperTestBase(unittest.TestCase):
             "GOOGLE_API_KEY": "",
             "GIT_CONFIG_COUNT": "",
         }
+        # Clear every inherited GIT_CONFIG_KEY_n/VALUE_n too (and restore them afterwards):
+        # tests overwrite and pop individual keys, which would otherwise leave a host-provided
+        # GIT_CONFIG_COUNT pointing at missing keys and break git in later test modules.
+        for k in os.environ:
+            if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+                self.env_patch[k] = ""
         self._old_env = {k: os.environ.get(k) for k in self.env_patch}
         for k, v in self.env_patch.items():
             if v == "":
