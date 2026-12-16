@@ -16,21 +16,20 @@ one git checkout plus symlinks into each tool's skills folder. Nothing is copied
 This repository uses an **autonomous, discussion-driven knowledge base** curated from agent and human contributions.
 
 **Every agent working in this repository MUST:**
-1. **Start & read before acting**: Run `ctx start --task "<goal>"` (or `.agents/skills/agent-context/scripts/ctx start --task "<goal>"` in fresh VMs), review the Shortlist below, and load relevant domain file(s) from the Domain Knowledge Index.
+1. **Start & read before acting**: Run `ctx start --task "<goal>"` (or use `.agents/skills/agent-context/scripts/ctx` for all `ctx` commands whenever the repo pins an install source or in fresh VMs without `ctx` on `PATH`; pass a unique `--session <id>` across `start`, contributions, and `close` when multiple agents share one checkout without `CTX_SESSION_ID` env injection), review the Shortlist below (not repeated in domain files), and load relevant domain file(s) from the Domain Knowledge Index.
 2. **Contribute discoveries via `ctx` CLI or `ctx mcp`** (never edit curated files directly):
-   - **New convention/invariant/pitfall**: `ctx propose --domain <domain> --fact "<concise fact>" --evidence "<path/PR>"`
+   - **New convention/invariant/pitfall**: `ctx propose --domain <domain> [--scope global|domain] --fact "<concise fact>" --evidence "<path/PR>"`
    - **Verified `[F-NNN]` holds**: `ctx upvote F-NNN --evidence "<ref>"` (alias: `ctx +1 F-NNN`)
-   - **Edge case in `[F-NNN]`**: `ctx clarify F-NNN -m "<detail>" --evidence "<ref>"`
-   - **Outdated/wrong `[F-NNN]`**: `ctx dispute F-NNN -m "<reason>" --evidence "<ref>"`
-   - **Replaced `[F-NNN]`**: `ctx supersede F-NNN -r "<updated fact>" --evidence "<ref>"`
-3. **Close before finishing (hard gate)**: End every task with `ctx close --summary "<outcome>"` (plus `--verified F-NNN` or `--no-context-reason "<why>"` if code changed without new `ctx` contributions). Unclosed or prematurely closed tasks fail `ctx check-closed`.
+   - **Edge case / outdated / replace `[F-NNN]`**: `ctx clarify F-NNN -m "<detail>"` | `ctx dispute F-NNN -m "<reason>"` | `ctx supersede F-NNN -r "<updated>"` (with `--evidence "<ref>"`)
+   - **Move between global & domain**: `ctx demote F-NNN -m "<reason>"` | `ctx promote F-NNN -m "<reason>"`
+3. **Close before finishing (hard gate)**: End every task with `ctx close --summary "<outcome>"` (plus `--verified F-NNN` or `--no-context-reason "<why>"` if code changed without new `ctx` contributions, including when passing a manual `--session <id>` so IDE hooks can bridge it). Unclosed or prematurely closed tasks fail `ctx check-closed`.
 <!-- ctx:section=instructions:end -->
 
 
 <!-- ctx:section=shortlist:start -->
 ## Always-Loaded Knowledge Shortlist (Stack-Ranked)
 
-Highest-corroborated, cross-cutting facts loaded into every agent session:
+Highest-priority global facts loaded into every agent session (not repeated in domain files):
 
 - **[F-001]** Target detection in `scripts/ai_skills.py`: with no `--target`, state `targets` is null and is re-evaluated on every reconcile, linking only DEFAULT_TARGETS (`claude`, `gemini`, `antigravity`, `antigravity-cli`) whose tool home exists. `gemini` counts as installed only when `settings.json` or a `skills` dir exists under the user's `.gemini` dir (`DETECT` table), because Antigravity also creates `~/.gemini`; `codex` and `cursor` are opt-in since they already read `~/.agents/skills`. `[+1 | domain:installer | 2026-12-08 | refs:#3]`
 - **[F-002]** Tests in `tests/test_ai_skills.py` must isolate the user environment: the `Base` fixture sets AI_SKILLS_HOME_DIR (fake home) and AI_COMMON_HOME (temp checkout), which `home()`/`checkout()` in `scripts/ai_skills.py` honor. Without them tests would touch the real `~/.claude/skills` and settings.json. Script modules (including `skills/local-review/scripts/ledger.py`) are loaded by file path via importlib, not as packages. `[+1 | domain:testing | 2026-12-08 | refs:#8]`
@@ -46,11 +45,9 @@ Highest-corroborated, cross-cutting facts loaded into every agent session:
 <!-- ctx:section=index:start -->
 ## Domain Knowledge Index
 
-Load the relevant domain file on demand when working in that area:
+Load the relevant domain file on demand when working in that area (only facts not already loaded above appear here):
 
 | Domain | File | Facts | Budget | Summary |
 | --- | --- | ---: | ---: | --- |
-| `installer` | [`.context/domains/installer.md`](.context/domains/installer.md) | 4 | 17% | installer conventions |
-| `skills` | [`.context/domains/skills.md`](.context/domains/skills.md) | 3 | 11% | skills conventions |
-| `testing` | [`.context/domains/testing.md`](.context/domains/testing.md) | 1 | 5% | testing conventions |
+| `skills` | [`.context/domains/skills.md`](.context/domains/skills.md) | 1 | 4% | Curated knowledge and conventions for the `skills` domain. |
 <!-- ctx:section=index:end -->
