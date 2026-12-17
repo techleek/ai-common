@@ -18,7 +18,7 @@ Defaults:
 - `--author`: `codex-cloud` (only used when `--mode autonomous`).
 - `--vm`: `conductor-dryrun` (user `conductor`, `--project gen-lang-client-0753495309`, `--zone us-west1-b`, `--tunnel-through-iap`).
 - `--backend`: `gcs://gen-lang-client-0753495309-conductor-dryrun/conductor-pilot`
-- `--program`: `<owner>-<repo>-pr<N>-<hash6>` (lowercased, sanitized to `[a-z0-9-]`, where `<hash6>` is the first 6 hex chars of `sha256` of the canonical PR URL `https://<host>/<owner>/<repo>/pull/<N>` plus `:${CODEX_ENV}` when `--codex-env` is set, preventing cross-owner and cross-environment collisions).
+- `--program`: `<owner>-<repo>-pr<N>-<hash6>` (lowercased, sanitized to `[a-z0-9-]`, where `<hash6>` is the first 6 hex chars of `sha256` of the canonical PR URL `https://<host>/<owner>/<repo>/pull/<N>` plus `:${CODEX_ENV}` when `--codex-env` is set). Cannot be combined with `--codex-env` on a live launch so different Codex environments remain strictly isolated across hosts.
 - `--conductor-bin`: `conductor` on `PATH` (or an operator-configured executable path).
 - `--start-vm`: allow starting a `TERMINATED` GCE coordinator VM during a live launch (without `--start-vm`, stop and ask the user before starting a stopped VM).
 - `--dry-run`: preview `conductor review ...` without mutating policy, launching a billable cloud turn, starting a stopped VM, or entering `--watch`.
@@ -32,7 +32,7 @@ Defaults:
    gh pr view [<PR>] --json number,url,state,headRefName,headRefOid
    ```
    Abort if the PR is closed/merged or cannot be resolved.
-2. Compute the default `--program` from the canonical PR URL (and `--codex-env` if set): `<owner>-<repo>-pr<N>-<hash6>`, unless `--program` was explicitly provided.
+2. Compute `--program` from the canonical PR URL (and `--codex-env` if set): `<owner>-<repo>-pr<N>-<hash6>`. If both `--program` and `--codex-env` are passed on a live launch, reject the invocation and instruct the user to omit `--program` so the environment-scoped program name is derived automatically.
 3. Check local working tree cleanliness:
    ```bash
    git status --short
