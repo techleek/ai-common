@@ -421,10 +421,18 @@ class StartReviewPilotTests(unittest.TestCase):
             '"$CONDUCTOR_BIN" --json cloud status --poll-codex',
             '"$CONDUCTOR_BIN" --json report --format json',
         )
-        for line in conductor_lines:
-            self.assertIn(line, allowed)
+        self.assertCountEqual(conductor_lines, allowed)
         joined = "\n".join(blocks)
-        for forbidden in ("reconcile", "init", "cloud policy", "--dispatch", "agy-tick", "--publish-gdoc"):
+        for forbidden in (
+            "reconcile",
+            "init",
+            "cloud policy",
+            "--dispatch",
+            "agy-tick",
+            "--publish-gdoc",
+            "gcloud compute ssh",
+            "gcloud compute instances start",
+        ):
             self.assertNotIn(forbidden, joined)
 
 
