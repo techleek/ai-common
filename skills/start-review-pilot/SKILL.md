@@ -32,7 +32,7 @@ Defaults:
    gh pr view [<PR>] --json number,url,state,headRefName,headRefOid
    ```
    Abort if the PR is closed/merged or cannot be resolved.
-2. Compute `--program` from the canonical PR URL (and `--codex-env` if set): `<owner>-<repo>-pr<N>-<hash6>`. If both `--program` and `--codex-env` are passed on a live launch, reject the invocation and instruct the user to omit `--program` so the environment-scoped program name is derived automatically.
+2. Resolve `--program`: if both `--program` and `--codex-env` are passed on a live launch, reject the invocation and instruct the user to omit `--program` so the environment-scoped program name is derived automatically. Otherwise preserve any explicit `--program` (for example on `--status`, `--dry-run`, or live launches without `--codex-env`), and derive `<owner>-<repo>-pr<N>-<hash6>` from the canonical PR URL (and `--codex-env` if set) only when `--program` is omitted.
 3. Check local working tree cleanliness:
    ```bash
    git status --short
@@ -98,7 +98,7 @@ export CONDUCTOR_PROGRAM="${PROGRAM}"
    - Print the target `CONDUCTOR_BACKEND`, `CONDUCTOR_PROGRAM`, proposed `cloud policy` settings (including any `--codex-env`), and run `"$CONDUCTOR_BIN" review "${OWNER_REPO}#${PR_NUM}" --reviewer-cloud ...` **without `--dispatch`** if the program already exists (or show the exact commands that a live launch will run if the program is not yet initialized). Stop without starting `--watch`.
 3. **On live launch**:
    - Check `"$CONDUCTOR_BIN" task list --json`:
-     - If it succeeds, verify the existing program's `repo` matches `OWNER_REPO` (abort on mismatch to prevent cross-repo collision). If `--codex-env` was passed, also check `"$CONDUCTOR_BIN" cloud status --json` and abort if `OWNER_REPO` already has a different `codex_env` configured on this shared program (instruct the user to pass a distinct `--program` rather than overwriting another host's environment).
+     - If it succeeds, verify the existing program's `repo` matches `OWNER_REPO` (abort on mismatch to prevent cross-repo collision). If `--codex-env` was passed, also check `"$CONDUCTOR_BIN" cloud status --json` and abort if `OWNER_REPO` already has a different `codex_env` configured on this program (instruct the operator to investigate the conflicting configuration on that backend or use an isolated `--backend` URI rather than overwriting another host's environment).
      - If it fails with a confirmed "program not found" error, run `"$CONDUCTOR_BIN" init --title "PR #${PR_NUM} Review Pilot" --repo "${OWNER_REPO}"`. For any other error (auth, network, GCS permissions), fail fast without calling `init`.
    - Apply routing policy when `--codex-env` or `--mode autonomous` is set (under a per-program `flock` on the coordinator host, and only when not conflicting with an existing program's `codex_env`):
      ```bash
