@@ -398,5 +398,60 @@ class BootstrapTests(Base):
         self.assertTrue((self.home / ".local/bin/ai-skills").is_symlink())
 
 
+class StartReviewPilotTests(unittest.TestCase):
+    def test_diagnose_read_only_commands(self):
+        import re
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        m = re.search(r"## Diagnose Mode \(`--diagnose`\)(.*?)(?:\n## |\Z)", text, re.S)
+        self.assertIsNotNone(m, "Missing Diagnose Mode section in start-review-pilot/SKILL.md")
+        section = m.group(1)
+        blocks = re.findall(r"```bash\n(.*?)```", section, re.S)
+        self.assertTrue(blocks, "Missing bash command blocks in Diagnose Mode")
+        conductor_lines = [
+            line.strip()
+            for block in blocks
+            for line in block.splitlines()
+            if '"$CONDUCTOR_BIN"' in line and not line.strip().startswith("#")
+        ]
+        self.assertEqual(len(conductor_lines), 4, f"Expected 4 read-only Conductor commands, got {conductor_lines}")
+        allowed = (
+            '"$CONDUCTOR_BIN" --json task list',
+            '"$CONDUCTOR_BIN" --json task show <TASK>',
+            '"$CONDUCTOR_BIN" --json cloud status --poll-codex',
+            '"$CONDUCTOR_BIN" --json report --format json',
+        )
+        self.assertCountEqual(conductor_lines, allowed)
+        joined = "\n".join(blocks)
+        for forbidden in (
+            "reconcile",
+            "init",
+            "cloud policy",
+            "--dispatch",
+            "agy-tick",
+            "--publish-gdoc",
+            "gcloud compute ssh",
+            "gcloud compute instances start",
+        ):
+            self.assertNotIn(forbidden, joined)
+
+    def test_diagnose_host_resolution(self):
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        diag_branch = text.index("If `--diagnose` was passed:")
+        for var in ("PROJECT=", "ZONE=", "FLAGS="):
+            self.assertLess(text.index(var), diag_branch, f"{var} must precede --diagnose branch")
+        diag_start = text.index("## Diagnose Mode (`--diagnose`)")
+        diag_end = text.index("\n## ", diag_start + 1)
+        diag_section = text[diag_start:diag_end]
+        pr_view_line = next(
+            (line for line in diag_section.splitlines() if "gh pr view " in line),
+            None,
+        )
+        self.assertIsNotNone(pr_view_line, "Missing gh pr view in Diagnose Mode")
+        self.assertIn('-R "${PR_HOST}/${OWNER_REPO}"', pr_view_line)
+        self.assertNotIn("--hostname", pr_view_line)
+
+
 if __name__ == "__main__":
     unittest.main()
