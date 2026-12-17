@@ -41,31 +41,43 @@ Defaults:
 
 ## Step 2: Select Coordinator Host & Verify Auth
 
-Determine whether to run `conductor` on the GCE VM (`conductor-dryrun`, default) or locally (if `--vm ""` / `--local` or `conductor` is on `PATH` with authenticated provider CLIs):
+Determine whether to run `conductor` on the GCE VM (`conductor-dryrun`, default) or locally (if `--vm ""` / `--local` or `conductor` is on `PATH` with authenticated provider CLIs).
 
-### GCE `conductor-dryrun` Delegation (Default)
+### GCE `conductor-dryrun` Delegation (If Using GCE)
 
 1. Verify `gcloud` is available and authenticated:
    ```bash
    gcloud auth list
    ```
    - If `gcloud` is blocked by an Antigravity remote plugin gate or not signed in, stop and tell the user to either connect the Google Cloud plugin or run `/start-review-pilot` from their local workstation with `gcloud` IAP access.
-2. Check VM status before starting it:
+2. Check VM status before starting it (abort if `describe` fails or returns an empty status):
    ```bash
    FLAGS=(--project="${PROJECT:-gen-lang-client-0753495309}" --zone="${ZONE:-us-west1-b}")
    VM="${VM:-conductor-dryrun}"
-   STATUS=$(gcloud compute instances describe "$VM" "${FLAGS[@]}" --format='value(status)')
+   STATUS=$(gcloud compute instances describe "$VM" "${FLAGS[@]}" --format='value(status)') || exit 1
+   test -n "$STATUS" || { echo "Empty VM status for $VM" >&2; exit 1; }
    ```
-   - If `STATUS != "RUNNING"`:
-     - If `--status` or `--dry-run` is set: report that `$VM` is `$STATUS` and stop (do not start a stopped VM for read-only inspection or preview).
+   - `RUNNING`: proceed.
+   - `TERMINATED`:
+     - If `--status` or `--dry-run` is set: report that `$VM` is `TERMINATED` and stop (do not start a stopped VM for read-only inspection or preview).
      - Otherwise, require explicit consent (`--start-vm` or user confirmation) before running `gcloud compute instances start "$VM" "${FLAGS[@]}"`.
-3. Run remote preflight over IAP SSH (`--tunnel-through-iap`):
-   - Resolve `CONDUCTOR_BIN`: use `--conductor-bin` / `CONDUCTOR_BIN` if set, otherwise `command -v conductor`. Verify `test -x "$CONDUCTOR_BIN"` and fail fast if missing. Use `"$CONDUCTOR_BIN"` consistently for every subsequent command.
-   - Verify `gh auth status` on the VM.
-   - Verify readiness for each distinct selected provider (skip unused providers):
-     - **`codex-cloud`:** verify `codex --version` and `codex login status`.
-     - **`claude-cloud`:** verify `claude --version`. Note that `claude-cloud` cannot cold-start unattended; before live dispatch, verify an existing session is attached for each `claude-cloud` role (`"$CONDUCTOR_BIN" task show <TASK> --json`), or stop and instruct the user to attach one (`"$CONDUCTOR_BIN" cloud attach <TASK> --role <role> --session-id <id>`).
-     - **`agy-cloud`:** verify `agy-cloud` host handoff readiness (`"$CONDUCTOR_BIN" cloud agy-tick --dry-run --json`), and note that `agy-cloud` turns are executed by an Antigravity host rather than `conductor cloud dispatch`.
+   - Any other state (`STAGING`, `STOPPING`, `SUSPENDED`, etc.): report `$STATUS` and stop (or wait for `RUNNING` if `STAGING`) rather than calling `instances start`.
+
+### Selected Coordinator Preflight (Local or Remote via IAP SSH)
+
+Run these checks on whichever host executes Conductor (locally, or over `gcloud compute ssh "$VM_USER@$VM" "${FLAGS[@]}" --tunnel-through-iap`) before any Conductor command:
+
+1. Resolve `CONDUCTOR_BIN` in the selected host's shell:
+   ```bash
+   CONDUCTOR_BIN="${CONDUCTOR_BIN:-$(command -v conductor || true)}"
+   test -n "$CONDUCTOR_BIN" && test -x "$CONDUCTOR_BIN" || { echo "conductor binary not found/executable" >&2; exit 1; }
+   ```
+   (If `--conductor-bin <path>` was passed, assign `CONDUCTOR_BIN="<path>"` first.) Use `"$CONDUCTOR_BIN"` consistently for every subsequent command.
+2. Verify `gh auth status` on the selected host.
+3. Verify readiness for each distinct selected provider (skip unused providers):
+   - **`codex-cloud`:** verify `codex --version` and `codex login status`.
+   - **`claude-cloud`:** verify `claude --version`. Note that `claude-cloud` cannot cold-start unattended; before live dispatch, verify an existing session is attached for each `claude-cloud` role (`"$CONDUCTOR_BIN" task show <TASK> --json`), or stop and instruct the user to attach one (`"$CONDUCTOR_BIN" cloud attach <TASK> --role <role> --session-id <id>`).
+   - **`agy-cloud`:** verify `agy-cloud` host handoff readiness (`"$CONDUCTOR_BIN" cloud agy-tick --dry-run --json`), and note that `agy-cloud` turns are executed by an Antigravity host rather than `conductor cloud dispatch`.
 
 ## Step 3: Status, Preview, or Live Launch
 
