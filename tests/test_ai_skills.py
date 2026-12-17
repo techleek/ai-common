@@ -435,6 +435,23 @@ class StartReviewPilotTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, joined)
 
+    def test_diagnose_host_resolution(self):
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        diag_branch = text.index("If `--diagnose` was passed:")
+        for var in ("PROJECT=", "ZONE=", "FLAGS="):
+            self.assertLess(text.index(var), diag_branch, f"{var} must precede --diagnose branch")
+        diag_start = text.index("## Diagnose Mode (`--diagnose`)")
+        diag_end = text.index("\n## ", diag_start + 1)
+        diag_section = text[diag_start:diag_end]
+        pr_view_line = next(
+            (line for line in diag_section.splitlines() if "gh pr view " in line),
+            None,
+        )
+        self.assertIsNotNone(pr_view_line, "Missing gh pr view in Diagnose Mode")
+        self.assertIn('-R "${PR_HOST}/${OWNER_REPO}"', pr_view_line)
+        self.assertNotIn("--hostname", pr_view_line)
+
 
 if __name__ == "__main__":
     unittest.main()
