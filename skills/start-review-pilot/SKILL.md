@@ -123,7 +123,7 @@ export CONDUCTOR_PROGRAM="${PROGRAM}"
 
 - **If `--dry-run` or `--status`:** Stop after reporting the preview/status. Never enter `/address-feedback --watch` on a dry run or status check.
 - **If `--mode hybrid` and `--watch` (after live `--dispatch` succeeded):** Immediately invoke `/address-feedback --pr <URL> --watch` in this author session so it waits for the remote reviewer's `local-review:review:v1` comment, fixes confirmed findings, pushes, and loops.
-- **If `--mode hybrid` without `--watch`:** Report the PR URL, program name, backend URI, and tell the user they can run `/address-feedback --pr <URL> --watch` once the remote reviewer posts its review, or check progress with `/start-review-pilot --pr <URL> --status`.
+- **If `--mode hybrid` without `--watch`:** Report the PR URL, program name, backend URI, and tell the user they can run `/address-feedback --pr <URL> --watch` once the remote reviewer posts its review, or check progress with `/start-review-pilot --pr <URL> --program "$CONDUCTOR_PROGRAM" --backend "$CONDUCTOR_BACKEND" --status`.
 - **If `--mode autonomous`:** Report the PR URL, program name, backend URI, and show the follow-up commands to advance turns (`"$CONDUCTOR_BIN" reconcile` + `"$CONDUCTOR_BIN" cloud dispatch`) and poll Codex (`"$CONDUCTOR_BIN" cloud status --poll-codex`).
 
 ## Safety Guardrails
