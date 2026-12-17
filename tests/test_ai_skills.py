@@ -398,5 +398,35 @@ class BootstrapTests(Base):
         self.assertTrue((self.home / ".local/bin/ai-skills").is_symlink())
 
 
+class StartReviewPilotTests(unittest.TestCase):
+    def test_diagnose_read_only_commands(self):
+        import re
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        m = re.search(r"## Diagnose Mode \(`--diagnose`\)(.*?)(?:\n## |\Z)", text, re.S)
+        self.assertIsNotNone(m, "Missing Diagnose Mode section in start-review-pilot/SKILL.md")
+        section = m.group(1)
+        blocks = re.findall(r"```bash\n(.*?)```", section, re.S)
+        self.assertTrue(blocks, "Missing bash command blocks in Diagnose Mode")
+        conductor_lines = [
+            line.strip()
+            for block in blocks
+            for line in block.splitlines()
+            if '"$CONDUCTOR_BIN"' in line and not line.strip().startswith("#")
+        ]
+        self.assertEqual(len(conductor_lines), 4, f"Expected 4 read-only Conductor commands, got {conductor_lines}")
+        allowed = (
+            '"$CONDUCTOR_BIN" --json task list',
+            '"$CONDUCTOR_BIN" --json task show <TASK>',
+            '"$CONDUCTOR_BIN" --json cloud status --poll-codex',
+            '"$CONDUCTOR_BIN" --json report --format json',
+        )
+        for line in conductor_lines:
+            self.assertIn(line, allowed)
+        joined = "\n".join(blocks)
+        for forbidden in ("reconcile", "init", "cloud policy", "--dispatch", "agy-tick", "--publish-gdoc"):
+            self.assertNotIn(forbidden, joined)
+
+
 if __name__ == "__main__":
     unittest.main()
