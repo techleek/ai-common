@@ -54,6 +54,7 @@ Determine whether to run `conductor` on the GCE VM (`conductor-dryrun`, default)
    ```bash
    FLAGS=(--project="${PROJECT:-gen-lang-client-0753495309}" --zone="${ZONE:-us-west1-b}")
    VM="${VM:-conductor-dryrun}"
+   VM_USER="${VM_USER:-conductor}"
    STATUS=$(gcloud compute instances describe "$VM" "${FLAGS[@]}" --format='value(status)') || exit 1
    test -n "$STATUS" || { echo "Empty VM status for $VM" >&2; exit 1; }
    ```
@@ -65,12 +66,15 @@ Determine whether to run `conductor` on the GCE VM (`conductor-dryrun`, default)
 
 ### Selected Coordinator Preflight (Local or Remote via IAP SSH)
 
-Run these checks on whichever host executes Conductor (locally, or over `gcloud compute ssh "$VM_USER@$VM" "${FLAGS[@]}" --tunnel-through-iap`) before any Conductor command:
+Run these checks on whichever host executes Conductor (locally, or over `gcloud compute ssh "${VM_USER:-conductor}@$VM" "${FLAGS[@]}" --tunnel-through-iap`) before any Conductor command:
 
 1. Resolve `CONDUCTOR_BIN` in the selected host's shell:
    ```bash
    CONDUCTOR_BIN="${CONDUCTOR_BIN:-$(command -v conductor || true)}"
-   test -n "$CONDUCTOR_BIN" && test -x "$CONDUCTOR_BIN" || { echo "conductor binary not found/executable" >&2; exit 1; }
+   test -n "$CONDUCTOR_BIN" && test -f "$CONDUCTOR_BIN" && test -x "$CONDUCTOR_BIN" || {
+     echo "Invalid or missing conductor executable '${CONDUCTOR_BIN:-<unset>}' (check PATH or --conductor-bin)" >&2
+     exit 1
+   }
    ```
    (If `--conductor-bin <path>` was passed, assign `CONDUCTOR_BIN="<path>"` first.) Use `"$CONDUCTOR_BIN"` consistently for every subsequent command.
 2. Verify `gh auth status` on the selected host.
