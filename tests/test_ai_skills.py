@@ -453,5 +453,39 @@ class StartReviewPilotTests(unittest.TestCase):
         self.assertNotIn("--hostname", pr_view_line)
 
 
+class SetupConductorTests(unittest.TestCase):
+    def test_setup_conductor_skill_portable_and_safe(self):
+        skill_dir = ROOT / "skills" / "setup-conductor"
+        skill_path = skill_dir / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        fm = ai.parse_frontmatter(text)
+        self.assertEqual(fm.get("name"), "setup-conductor")
+        desc = fm.get("description", "")
+        self.assertTrue(desc and len(desc) <= 1024)
+        self.assertEqual(ai.validate_skill(skill_dir), [])
+        for required in (
+            "bootstrap-fresh-project.sh",
+            "setup-pilot-pubsub.sh",
+            "install-pilot-vm.sh",
+            "bootstrap-vm-tools.sh",
+            "--dry-run",
+            "devstorage.read_write",
+            "pubsub",
+            "_worker.json",
+            "gh auth login",
+            "codex login",
+            "explicit user confirmation",
+        ):
+            self.assertIn(required, text)
+        for leaked in (
+            "gen-lang-client-0753495309",
+            "732574360806",
+            "techleek.io@gmail.com",
+            "theguildiator",
+            "techleek",
+        ):
+            self.assertNotIn(leaked, text)
+
+
 if __name__ == "__main__":
     unittest.main()
