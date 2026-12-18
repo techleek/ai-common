@@ -30,7 +30,9 @@ Modes:
    - **Cross-account / Cloud Shell Handoff Mode**: only switch to Cloud Shell Handoff Mode if `gcloud` is not connected, returns `USER_PROJECT_DENIED`, or lacks admin IAM on `$PROJECT_ID` (never suggest `gcloud auth login`, `application-default login`, or service-account activation in remote sandboxes). Validate exact commands locally with `--dry-run` and give the user copy-pasteable commands for Google Cloud Shell in the project owner account (including `gh auth login -h github.com -p https -w` followed by `gh repo clone <OWNER>/conductor` if Conductor is a private repo). If a legacy IAP SSH action explicitly fails with `4033: 'not authorized'`, prefer `--vm-transport gcs` (`deploy/publish-pilot-release.py` + GCE `startup-script` + `conductor-pilot-updater.timer`).
 3. **Locate or clone the Conductor repository**:
    - Check the current working directory and sibling workspace folders for `deploy/setup-pilot-pubsub.sh` and `deploy/bootstrap-fresh-project.sh`.
-   - If absent (and `--conductor-repo <OWNER/REPO>` is known, or ask the user for `<OWNER>/conductor`), run `gh repo clone <OWNER>/conductor [-- --branch <BRANCH_OR_TAG>]` into a temporary or workspace path.
+   - If `--ref <BRANCH_OR_TAG>` is specified on an existing checkout, do **not** run directly from a checkout on another ref: verify `$REF` (`git rev-parse --verify "$REF"`) and create a clean temporary worktree (`git worktree add --detach "$TMP_DIR" "$REF"`) or clone into a temporary path.
+   - If no checkout is present (and `--conductor-repo <OWNER/REPO>` is known, or ask the user for `<OWNER>/conductor`), run `gh repo clone <OWNER>/conductor "$TMP_DIR" [-- --branch <BRANCH_OR_TAG>]`.
+   - Always resolve and display the exact commit SHA (`git -C "$WORK_DIR" rev-parse HEAD`) in the Step 2 preview before asking for confirmation.
 
 ## Step 1 — Inspect Target State (Read-Only Triage)
 
@@ -58,7 +60,8 @@ Modes:
 
 ## Step 2 — Mandatory Dry-Run Preview & Confirmation Gate
 
-1. **Always preview with `--dry-run` first** and inspect the printed commands:
+1. **Always preview with `--dry-run` first** and inspect the printed commands (and resolved Conductor commit SHA):
+   - Before previewing, reject unsupported overrides for the selected mode (for example, `--topic` or `--subscription` with `fresh`, or `--subscription` with `webhook`).
    - **`fresh` mode**:
      ```bash
      bash deploy/bootstrap-fresh-project.sh \
@@ -69,12 +72,14 @@ Modes:
    - **`existing` mode**:
      ```bash
      PROJECT_ID="$PROJECT_ID" REGION="$REGION" ZONE="$ZONE" VM_NAME="$VM_NAME" BUCKET="$BUCKET" \
+     [TOPIC="$TOPIC"] [SUBSCRIPTION="$SUBSCRIPTION"] \
      ALLOWED_ACTORS="$GITHUB_USER" ALLOWED_OWNERS="$GITHUB_USER" CALLER_EMAIL="$CALLER_EMAIL" \
        bash deploy/setup-pilot-pubsub.sh --all [--vm-transport gcs|iap] [--allow-vm-reset] [--generate-secret|--rotate-secret] --dry-run
      ```
    - **`upgrade-vm` mode**:
      ```bash
      PROJECT_ID="$PROJECT_ID" ZONE="$ZONE" VM_NAME="$VM_NAME" BUCKET="$BUCKET" \
+     [TOPIC="$TOPIC"] [SUBSCRIPTION="$SUBSCRIPTION"] \
        bash deploy/setup-pilot-pubsub.sh --install-vm [--vm-transport gcs|iap] [--allow-vm-reset] --dry-run
      ```
      *(Default `--vm-transport gcs` publishes a SHA-256-verified release bundle via `deploy/publish-pilot-release.py` applied by `conductor-pilot-updater.timer` and `deploy/install-pilot-vm.sh` while preserving `/etc/conductor-pilot.env` unless `OVERWRITE_ENV=1`. Pass `--allow-vm-reset` once when bootstrapping a pre-existing VM without `_updater.json` yet.)*
@@ -96,12 +101,12 @@ After explicit user confirmation, run the exact same validated command **without
 ## Step 4 — One-Time Interactive Logins & GitHub App Registration
 
 1. **VM Interactive Logins (`fresh` setups only)**:
-   Once `deploy/bootstrap-fresh-project.sh` / `deploy/bootstrap-vm-tools.sh` completes, guide the user through the one-time interactive SSH login (via `gcloud compute ssh` or the GCP Console SSH button) on `$VM_NAME`:
+   Once `deploy/bootstrap-fresh-project.sh` / `deploy/bootstrap-vm-tools.sh` completes, guide the user through the one-time interactive SSH login (via `gcloud compute ssh` or the GCP Console SSH button) on `$VM_NAME` (loading `/etc/conductor-pilot.env` so `CONDUCTOR_BACKEND` is populated from the installed service configuration):
    ```bash
    gcloud compute ssh "conductor@${VM_NAME}" --project="$PROJECT_ID" --zone="$ZONE" --tunnel-through-iap
    gh auth login -h github.com -p https -w
    codex login
-   CONDUCTOR_BACKEND="gcs://${BUCKET_NAME}/${GCS_PREFIX}" /opt/conductor-pilot/pilot_worker.py --preflight
+   bash -lc 'set -a && . /etc/conductor-pilot.env && set +a && /opt/conductor-pilot/pilot_worker.py --preflight'
    sudo systemctl restart conductor-pilot.service
    ```
    *(If upgrading an existing authenticated VM via `deploy/install-pilot-vm.sh` or `conductor-pilot-updater.timer`, interactive logins are already persisted and this step is skipped.)*
@@ -117,7 +122,7 @@ After explicit user confirmation, run the exact same validated command **without
    - **Or manual GitHub App setup**:
      - **Homepage URL**: `https://github.com/<GITHUB_USER>/conductor`
      - **Webhook URL**: `<CLOUD_RUN_SERVICE_URL>/webhook/github`
-     - **Webhook secret**: open Secret Manager in GCP Console (`https://console.cloud.google.com/security/secret-manager/secret/<WEBHOOK_SECRET>/versions?project=<PROJECT_ID>&utm_source=antigravity`) or run `gcloud secrets versions access latest --secret="$WEBHOOK_SECRET" --project="$PROJECT_ID" --quiet` when pasting into GitHub UI (pass `--rotate-secret` to `setup-pilot-pubsub.sh` if replacing a placeholder secret).
+     - **Webhook secret**: open Secret Manager in GCP Console (`https://console.cloud.google.com/security/secret-manager/secret/<WEBHOOK_SECRET>/versions?project=<PROJECT_ID>&utm_source=antigravity`) in your own browser outside this agent session and copy the secret value directly into the GitHub App UI (pass `--rotate-secret` to `setup-pilot-pubsub.sh` if replacing a placeholder secret).
      - **Permissions**: `Pull requests: Read`, `Issues: Read`
      - **Events**: `Issue comment`, `Pull request`
      - Install the App onto the target repositories.

@@ -492,6 +492,24 @@ class SetupConductorTests(unittest.TestCase):
         ):
             self.assertNotIn(leaked, text)
 
+    def test_setup_conductor_preview_commands(self):
+        import re
+
+        skill_path = ROOT / "skills" / "setup-conductor" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        step2_start = text.index("## Step 2 — Mandatory Dry-Run Preview & Confirmation Gate")
+        step3_start = text.index("## Step 3 — Execute Live Setup", step2_start)
+        step2 = text[step2_start:step3_start]
+        blocks = re.findall(r"```bash\n(.*?)```", step2, re.S)
+        self.assertEqual(len(blocks), 4, "Expected 4 Step 2 preview bash blocks")
+        for idx, block in enumerate(blocks):
+            self.assertRegex(block, r"(?:^|\s)--dry-run(?:\s|$)", f"Missing --dry-run in block {idx}")
+
+        step5_start = text.index("## Step 5 — Verify")
+        step5_end = text.index("\n## ", step5_start + 1)
+        step5 = text[step5_start:step5_end]
+        self.assertIn("GET <CLOUD_RUN_SERVICE_URL>/health`", step5)
+
 
 if __name__ == "__main__":
     unittest.main()
