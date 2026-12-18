@@ -504,5 +504,63 @@ class StartReviewPilotTests(unittest.TestCase):
         self.assertIn("${GCS_STATUS_BASE}/${PROGRAM}.json", live_section)
 
 
+class SetupConductorTests(unittest.TestCase):
+    def test_setup_conductor_skill_portable_and_safe(self):
+        skill_dir = ROOT / "skills" / "setup-conductor"
+        skill_path = skill_dir / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        fm = ai.parse_frontmatter(text)
+        self.assertEqual(fm.get("name"), "setup-conductor")
+        desc = fm.get("description", "")
+        self.assertTrue(desc and len(desc) <= 1024)
+        self.assertEqual(ai.validate_skill(skill_dir), [])
+        for required in (
+            "bootstrap-fresh-project.sh",
+            "setup-pilot-pubsub.sh",
+            "install-pilot-vm.sh",
+            "bootstrap-vm-tools.sh",
+            "--dry-run",
+            "--vm-transport",
+            "--rotate-secret",
+            "devstorage.read_write",
+            "pubsub",
+            "_updater.json",
+            "_worker.json",
+            "/health",
+            "github_app_manifest.py",
+            "Homepage URL",
+            "gh auth login",
+            "codex login",
+            "explicit user confirmation",
+        ):
+            self.assertIn(required, text)
+        for leaked in (
+            "gen-lang-client-0753495309",
+            "732574360806",
+            "techleek.io@gmail.com",
+            "theguildiator",
+            "techleek",
+        ):
+            self.assertNotIn(leaked, text)
+
+    def test_setup_conductor_preview_commands(self):
+        import re
+
+        skill_path = ROOT / "skills" / "setup-conductor" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        step2_start = text.index("## Step 2 — Mandatory Dry-Run Preview & Confirmation Gate")
+        step3_start = text.index("## Step 3 — Execute Live Setup", step2_start)
+        step2 = text[step2_start:step3_start]
+        blocks = re.findall(r"```bash\n(.*?)```", step2, re.S)
+        self.assertEqual(len(blocks), 4, "Expected 4 Step 2 preview bash blocks")
+        for idx, block in enumerate(blocks):
+            self.assertRegex(block, r"(?:^|\s)--dry-run(?:\s|$)", f"Missing --dry-run in block {idx}")
+
+        step5_start = text.index("## Step 5 — Verify")
+        step5_end = text.index("\n## ", step5_start + 1)
+        step5 = text[step5_start:step5_end]
+        self.assertIn("GET <CLOUD_RUN_SERVICE_URL>/health`", step5)
+
+
 if __name__ == "__main__":
     unittest.main()
