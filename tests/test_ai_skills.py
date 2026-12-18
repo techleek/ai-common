@@ -452,6 +452,24 @@ class StartReviewPilotTests(unittest.TestCase):
         self.assertIn('-R "${PR_HOST}/${OWNER_REPO}"', pr_view_line)
         self.assertNotIn("--hostname", pr_view_line)
 
+    def test_pubsub_transport_and_read_only_diagnose(self):
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        for tok in (
+            "--transport auto|pubsub|iap",
+            "--topic <name>",
+            "conductor-pilot-events",
+            "${GCS_STATUS_BASE}/_worker.json",
+            "gcloud pubsub topics publish",
+            "--billing-project=\"$PROJECT\"",
+        ):
+            self.assertIn(tok, text)
+        diag_start = text.index("## Diagnose Mode (`--diagnose`)")
+        diag_end = text.index("\n## ", diag_start + 1)
+        diag_section = text[diag_start:diag_end]
+        for bash_block in __import__("re").findall(r"```bash\n(.*?)```", diag_section, __import__("re").S):
+            self.assertNotIn("pubsub topics publish", bash_block)
+
 
 if __name__ == "__main__":
     unittest.main()
