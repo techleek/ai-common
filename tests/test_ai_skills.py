@@ -503,6 +503,37 @@ class StartReviewPilotTests(unittest.TestCase):
         self.assertIn("last_event_id", live_section)
         self.assertIn("${GCS_STATUS_BASE}/${PROGRAM}.json", live_section)
 
+    def test_harness_aware_default_reviewer(self):
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+
+        self.assertNotIn("${REVIEWER:-codex-cloud}", text)
+        self.assertNotIn("\n- `--reviewer`: `codex-cloud`\n", text)
+
+        step1_start = text.index("## Step 1: Resolve PR & Program")
+        step1_end = text.index("## Diagnose Mode (`--diagnose`)", step1_start)
+        defaults_and_step1 = text[:step1_end]
+        self.assertIn("agy-cloud", defaults_and_step1)
+        self.assertIn("Codex", defaults_and_step1)
+        self.assertIn("Claude Code", defaults_and_step1)
+        self.assertIn("Antigravity", defaults_and_step1)
+        self.assertIn("codex-cloud", defaults_and_step1)
+
+        path_b_start = text.index("### Path B: Local or IAP SSH Transport")
+        path_b = text[path_b_start:]
+        self.assertIn('REVIEWER}"', path_b)
+
+        for tok in (
+            "claude_routine",
+            "CONDUCTOR_CLAUDE_ROUTINE_TOKEN",
+            "cloud attach",
+            "agy_managed_agent",
+            "GEMINI_API_KEY",
+            "previous_interaction_id",
+            "agy-tick",
+        ):
+            self.assertIn(tok, text)
+
 
 if __name__ == "__main__":
     unittest.main()
