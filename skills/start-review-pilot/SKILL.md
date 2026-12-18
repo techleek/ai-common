@@ -61,13 +61,13 @@ Defaults:
      ```
    - Determine `TRANSPORT` (`pubsub` vs `iap`) for `TARGET_HOST == "gce"`:
      - If `--transport pubsub` was explicitly passed:
-       - If `--conductor-bin` was also passed, reject the invocation before starting a VM or publishing (`pilot_worker.py` uses the worker's configured Conductor executable, not `--conductor-bin`).
+       - If `--conductor-bin` or a non-default `--vm` was also passed (without a verified worker match on that VM), reject the invocation before starting a VM or publishing (`pilot_worker.py` runs on the configured coordinator VM with its configured executable).
        - Set `TRANSPORT="pubsub"`.
      - Else if `--transport iap` was explicitly passed: set `TRANSPORT="iap"`.
      - Under `--transport auto`:
-       - If `--conductor-bin` was explicitly passed (and `--topic` / `CONDUCTOR_PILOT_TOPIC` was set, reject as incompatible; otherwise): keep `TRANSPORT="iap"`.
-       - Else if `--vm` was explicitly passed: keep `TRANSPORT="iap"` (unless `--topic` / `CONDUCTOR_PILOT_TOPIC` was also set, in which case use `TRANSPORT="pubsub"`).
-       - Else: use `pubsub` if `--topic` / `CONDUCTOR_PILOT_TOPIC` was set, or if `gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet "${GCS_STATUS_BASE}/_worker.json"` succeeds with `backend == "$BACKEND"`, or if read-only IAP SSH fails with `4033: 'not authorized'` or missing SSH identity; otherwise use `iap`.
+       - If `--conductor-bin` was explicitly passed: if `--topic` CLI flag was also passed, reject as incompatible; otherwise keep `TRANSPORT="iap"`.
+       - Else if `--vm` was explicitly passed: if `--topic` CLI flag was also passed, reject as incompatible; otherwise keep `TRANSPORT="iap"` (even if `CONDUCTOR_PILOT_TOPIC` is inherited in the environment).
+       - Else: use `pubsub` if `--topic` / `CONDUCTOR_PILOT_TOPIC` was set, or if `gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet "${GCS_STATUS_BASE}/_worker.json"` succeeds with `backend == "$BACKEND"` and `gcp_project == "$PROJECT"`, or if read-only IAP SSH fails with `4033: 'not authorized'` or missing SSH identity; otherwise use `iap`.
    - **Token-auth `--billing-project` rule**: pass `--project="$PROJECT" --billing-project="$PROJECT" --quiet` on project-scoped `gcloud` calls (`pubsub`, `storage`, `compute`), and omit `--billing-project` on `gcloud projects` and `gcloud services`.
 4. **If `--diagnose` was passed:** branch directly to **Diagnose Mode (`--diagnose`)** below (skipping launch-only clean-tree prompts and fail-fast coordinator preflight).
 5. Check local working tree cleanliness (for `--dry-run` or live launch):
@@ -125,14 +125,16 @@ Uses the coordinator host (`VM`, `VM_USER`, `PROJECT`, `ZONE`, `FLAGS`), `TRANSP
 
 1. Verify `gcloud` is available and authenticated (`gcloud auth list --quiet`, plus `gcloud projects list --limit=1 --format=json --quiet` under Antigravity token auth).
    - If `gcloud` is blocked by an Antigravity remote plugin gate or not signed in, stop and tell the user to connect the Google Cloud plugin or trigger via GitHub PR comments once Phase 2 webhooks are installed.
-2. Check VM status before starting it (skip hard failure when `TRANSPORT == "pubsub"` and `--status` or `--dry-run` is set—report VM status as best-effort without starting a stopped VM and proceed to GCS snapshot / preview; otherwise abort if `describe` fails or returns an empty status):
+2. **If `TRANSPORT == "pubsub"` and (`--status` or `--dry-run`) is set:**
+   - Do not gate on VM status or fail if `compute.instances.get` is denied or the VM is `TERMINATED`/`SUSPENDED`/`STOPPING`. Optionally inspect `gcloud compute instances describe "$VM" "${FLAGS[@]}" --billing-project="$PROJECT" --format='value(status)' --quiet 2>/dev/null || true` for informational display, then proceed directly to **Selected Coordinator Preflight** and **Path A** (clearly labeling snapshot `updated_at` / age, and never starting the VM).
+3. Otherwise, check VM status before starting it (abort if `describe` fails or returns an empty status):
    ```bash
    STATUS=$(gcloud compute instances describe "$VM" "${FLAGS[@]}" --billing-project="$PROJECT" --format='value(status)' --quiet) || exit 1
    test -n "$STATUS" || { echo "Empty VM status for $VM" >&2; exit 1; }
    ```
    - `RUNNING`: proceed.
    - `TERMINATED`:
-     - If `--status` or `--dry-run` is set: report that `$VM` is `TERMINATED` and, if `TRANSPORT == "pubsub"`, still read the GCS snapshot (clearly labeling `updated_at` / snapshot age) or show the `--dry-run` preview payload without starting the VM; otherwise stop.
+     - If `--status` or `--dry-run` is set: report that `$VM` is `TERMINATED` and stop (do not start a stopped VM for read-only inspection or preview).
      - Otherwise, require explicit consent (`--start-vm` or user confirmation) before running `gcloud compute instances start "$VM" "${FLAGS[@]}" --billing-project="$PROJECT" --quiet`.
    - Any other state (`STAGING`, `STOPPING`, `SUSPENDED`, etc.): report `$STATUS` and stop (or wait for `RUNNING` if `STAGING`) rather than calling `instances start`.
 
@@ -140,7 +142,7 @@ Uses the coordinator host (`VM`, `VM_USER`, `PROJECT`, `ZONE`, `FLAGS`), `TRANSP
 
 - **If `TARGET_HOST == "gce"` and `TRANSPORT == "pubsub"` (no IAP SSH needed):**
   - Skip SSH. Read `${GCS_STATUS_BASE}/_worker.json` via `gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet` if present and report heartbeat age (`updated_at`) and `preflight` status (`conductor`, `gh`, `codex_cloud`), warning if `_worker.json` is stale or missing.
-  - On live launch: verify `_worker.json` at `${GCS_STATUS_BASE}/_worker.json` exists and its `backend` equals `$BACKEND`. If `--backend` was overridden and `_worker.json` is missing or bound to a different backend, stop and instruct the user to use a matching `--topic` / worker deployment or `--transport iap`.
+  - On live launch: verify `_worker.json` at `${GCS_STATUS_BASE}/_worker.json` exists and matches `backend == "$BACKEND"` and `gcp_project == "$PROJECT"`. Also verify the worker's `subscription` (via `gcloud pubsub subscriptions describe "$SUBSCRIPTION" --project="$PROJECT" --billing-project="$PROJECT" --format='value(topic)' --quiet`, or `_worker.json`'s `topic` field if present) routes from `projects/$PROJECT/topics/$TOPIC`. If `--backend` or `--topic` was overridden and this binding is missing, mismatched, or unverifiable, stop and instruct the user to use a matching worker deployment or `--transport iap`.
 - **If `TARGET_HOST == "local"` or `TRANSPORT == "iap"`:**
   Run these checks on whichever host executes Conductor (locally, or over `gcloud compute ssh "${VM_USER:-conductor}@$VM" "${FLAGS[@]}" --tunnel-through-iap`) before any Conductor command:
   1. Resolve `CONDUCTOR_BIN` (`--conductor-bin`, `CONDUCTOR_BIN`, or `command -v conductor`) and verify it is executable.
