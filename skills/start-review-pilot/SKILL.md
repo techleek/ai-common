@@ -9,22 +9,22 @@ Launch a zero-ceremony Conductor PR review / address-feedback loop from any repo
 
 ## Invocation
 
-`/start-review-pilot [--pr <N|URL>] [--mode hybrid|autonomous] [--reviewer codex-cloud|claude-cloud|agy-cloud] [--author codex-cloud|claude-cloud|agy-cloud] [--transport auto|pubsub|iap] [--topic <name>] [--vm <name>] [--project <id>] [--zone <zone>] [--backend <uri>] [--program <name>] [--conductor-bin <path>] [--codex-env <env_id>] [--start-vm] [--dry-run] [--status] [--diagnose] [--watch]`
+`/start-review-pilot [--pr <N|URL>] [--mode hybrid|autonomous] [--reviewer codex-cloud|claude-cloud|agy-cloud] [--author codex-cloud|claude-cloud|agy-cloud] [--transport auto|pubsub|iap|github] [--topic <name>] [--vm <name>] [--project <id>] [--zone <zone>] [--backend <uri>] [--program <name>] [--conductor-bin <path>] [--codex-env <env_id>] [--start-vm] [--dry-run] [--status] [--diagnose] [--watch]`
 
 Defaults:
 - `--pr`: auto-detected from the current branch (`gh pr view --json number,url,state,headRefName,headRefOid`).
 - `--mode`: `hybrid` (remote `REVIEWER` reviews while this local author session addresses feedback; pass `--mode autonomous` for remote reviewer and remote author).
 - `--reviewer`: harness-aware when omitted — `agy-cloud` when invoked from **Codex** (avoiding self-review on Codex), and `codex-cloud` when invoked from **Claude Code**, **Antigravity**, or other non-Codex harnesses; explicit `--reviewer <provider>` always overrides.
 - `--author`: `codex-cloud` (only used when `--mode autonomous`).
-- `--transport`: `auto` (when targeting GCE, selects `pubsub` when `--topic` / `CONDUCTOR_PILOT_TOPIC` is set, `pilot-status/_worker.json` is readable in GCS, or IAP SSH fails with `4033: 'not authorized'` / missing SSH identity; otherwise uses `iap`).
+- `--transport`: `auto` (when targeting GCE, selects `pubsub` when `--topic` / `CONDUCTOR_PILOT_TOPIC` is set, `pilot-status/_worker.json` is readable in GCS, or IAP SSH fails with `4033: 'not authorized'` / missing SSH identity; falls back automatically to `github` via Path C when `gcloud` is missing, unauthenticated, or lacks GCP access while `gh` auth succeeds; otherwise uses `iap` or local).
 - `--topic`: `conductor-pilot-events` (Cloud Pub/Sub topic watched by `pilot_worker.py` on the coordinator VM).
 - `--vm`: `conductor-dryrun` (user `conductor`, `--project gen-lang-client-0753495309`, `--zone us-west1-b`, `--tunnel-through-iap`).
 - `--backend`: `gcs://gen-lang-client-0753495309-conductor-dryrun/conductor-pilot`
 - `--program`: `<owner>-<repo>-pr<N>-<hash6>` (lowercased, sanitized to `[a-z0-9-]`, where `<hash6>` is the first 6 hex chars of `sha256` of the canonical PR URL `https://<host>/<owner>/<repo>/pull/<N>` plus `:${CODEX_ENV}` when `--codex-env` is set). Cannot be combined with `--codex-env` on a live launch so different Codex environments remain strictly isolated across hosts.
 - `--conductor-bin`: `conductor` on `PATH` (or an operator-configured executable path).
 - `--start-vm`: allow starting a `TERMINATED` GCE coordinator VM during a live launch (without `--start-vm`, stop and ask the user before starting a stopped VM).
-- `--dry-run`: preview `conductor review ...` (or the `conductor.pilot.event.v1` Pub/Sub payload and publish command) without mutating policy, launching a billable cloud turn, starting a stopped VM, or entering `--watch`.
-- `--status`: inspect current task/lease/Codex Cloud status for the PR's pilot program (from GCS `pilot-status/` in `pubsub` mode or via coordinator CLI in `iap`/local mode, without initializing a missing program or starting a stopped VM) and stop.
+- `--dry-run`: preview `conductor review ...` (or the `conductor.pilot.event.v1` Pub/Sub payload / GitHub `/local-review` comment) without mutating policy, launching a billable cloud turn, starting a stopped VM, or entering `--watch`.
+- `--status`: inspect current task/lease/Codex Cloud status for the PR's pilot program (from GCS `pilot-status/` in `pubsub` mode, PR comments via `gh pr view` in `github` mode, or via coordinator CLI in `iap`/local mode, without initializing a missing program or starting a stopped VM) and stop.
 - `--diagnose`: run read-only diagnostics across GitHub PR state, GCE coordinator / Pub/Sub+GCS reachability, binary/provider auth, and Conductor task/lease/report/Codex state (never mutates state, publishes events, provisions SSH keys, or starts a stopped VM) and stop.
 - `--watch`: in `hybrid` mode, after a live dispatch succeeds, chain into `/address-feedback --pr <URL> --watch`.
 
@@ -40,13 +40,16 @@ Defaults:
    - Otherwise set `REVIEWER="agy-cloud"` when running inside **Codex** (for example `CODEX_CI`, `CODEX_THREAD_ID`, or a Codex harness session), and `REVIEWER="codex-cloud"` when running inside **Claude Code** (`CLAUDECODE`), **Antigravity**, or any other non-Codex harness.
    - Set `AUTHOR` from `--author` (default `codex-cloud`, used only in `--mode autonomous`).
 3. Resolve `--program`: if both `--program` and `--codex-env` are passed on a live launch, reject the invocation and instruct the user to omit `--program` so the environment-scoped program name is derived automatically. Otherwise preserve any explicit `--program` (for example on `--status`, `--dry-run`, `--diagnose`, or live launches without `--codex-env`), and derive `<owner>-<repo>-pr<N>-<hash6>` from the canonical PR URL (and `--codex-env` if set) only when `--program` is omitted.
-4. Resolve coordinator host target (`TARGET_HOST=local` or `TARGET_HOST=gce`) and GCE / GCS defaults before branching:
-   - If `--local` or `--vm ""` was passed:
+4. Resolve coordinator host target (`TARGET_HOST=local`, `TARGET_HOST=gce`, or `TARGET_HOST=github`) and GCE / GCS defaults before branching:
+   - If `--transport github` was explicitly passed:
+     - If `--local`, `--vm <name>`, `--topic <name>`, or `--start-vm` was also passed explicitly, reject the invocation as incompatible flags.
+     - Otherwise set `TARGET_HOST="github"` and `TRANSPORT="github"`.
+   - Else if `--local` or `--vm ""` was passed:
      - If `--transport pubsub`, `--transport iap`, or `--topic` was also passed, reject the invocation as incompatible flags.
      - Otherwise set `TARGET_HOST="local"`.
    - Else if `--vm <name>`, `--transport pubsub`, `--transport iap`, or `--topic <name>` was explicitly passed: `TARGET_HOST="gce"`.
-   - Else (omitted): use `TARGET_HOST="local"` if `conductor` is on `PATH` with authenticated provider CLIs, otherwise `TARGET_HOST="gce"`.
-   - When `TARGET_HOST == "gce"`, initialize GCE and GCS/Pub/Sub variables before branching:
+   - Else (`--transport auto`, no host flags): use `TARGET_HOST="local"` if `conductor` is on `PATH` with authenticated provider CLIs; else if `gcloud` is missing, unauthenticated (`gcloud projects list` fails), or lacks Pub/Sub/GCS access to `$PROJECT` while `gh auth status --hostname "$PR_HOST"` succeeds, set `TARGET_HOST="github"` and `TRANSPORT="github"`; otherwise use `TARGET_HOST="gce"`.
+   - Initialize GCE and GCS/Pub/Sub variables before branching (also needed by `--diagnose`):
      ```bash
      PROJECT="${PROJECT:-gen-lang-client-0753495309}"
      ZONE="${ZONE:-us-west1-b}"
@@ -63,7 +66,7 @@ Defaults:
      GCS_PREFIX="${GCS_PREFIX%/}"
      GCS_STATUS_BASE="gs://${GCS_BUCKET}/${GCS_PREFIX:+$GCS_PREFIX/}pilot-status"
      ```
-   - Determine `TRANSPORT` (`pubsub` vs `iap`) for `TARGET_HOST == "gce"`:
+   - Determine `TRANSPORT` (`pubsub` vs `iap`) when `TARGET_HOST == "gce"`:
      - If `--transport pubsub` was explicitly passed:
        - If `--conductor-bin` or a non-default `--vm` was also passed (without a verified worker match on that VM), reject the invocation before starting a VM or publishing (`pilot_worker.py` runs on the configured coordinator VM with its configured executable).
        - Set `TRANSPORT="pubsub"`.
@@ -71,7 +74,7 @@ Defaults:
      - Under `--transport auto`:
        - If `--conductor-bin` was explicitly passed: if `--topic` CLI flag was also passed, reject as incompatible; otherwise keep `TRANSPORT="iap"`.
        - Else if `--vm` was explicitly passed: if `--topic` CLI flag was also passed, reject as incompatible; otherwise keep `TRANSPORT="iap"` (even if `CONDUCTOR_PILOT_TOPIC` is inherited in the environment).
-       - Else: use `pubsub` if `--topic` / `CONDUCTOR_PILOT_TOPIC` was set, or if `gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet "${GCS_STATUS_BASE}/_worker.json"` succeeds with `backend == "$BACKEND"` and `gcp_project == "$PROJECT"`, or if read-only IAP SSH fails with `4033: 'not authorized'` or missing SSH identity; otherwise use `iap`.
+       - Else: use `pubsub` if `--topic` / `CONDUCTOR_PILOT_TOPIC` was set, or if `gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet "${GCS_STATUS_BASE}/_worker.json"` succeeds with `backend == "$BACKEND"` and `gcp_project == "$PROJECT"`, or if read-only IAP SSH fails with `4033: 'not authorized'` or missing SSH identity; if all GCP transports fail due to missing/unauthenticated `gcloud` or `PERMISSION_DENIED` while `gh auth status --hostname "$PR_HOST"` succeeds, fall back to `TRANSPORT="github"`; otherwise use `iap`.
    - **Token-auth `--billing-project` rule**: pass `--project="$PROJECT" --billing-project="$PROJECT" --quiet` on project-scoped `gcloud` calls (`pubsub`, `storage`, `compute`), and omit `--billing-project` on `gcloud projects` and `gcloud services`.
 5. **If `--diagnose` was passed:** branch directly to **Diagnose Mode (`--diagnose`)** below (skipping launch-only clean-tree prompts and fail-fast coordinator preflight).
 6. Check local working tree cleanliness (for `--dry-run` or live launch):
@@ -244,11 +247,35 @@ export CONDUCTOR_PROGRAM="${PROGRAM}"
      "$CONDUCTOR_BIN" review "${OWNER_REPO}#${PR_NUM}" --reviewer-cloud "${REVIEWER}" --author-cloud "${AUTHOR:-codex-cloud}" --dispatch
      ```
 
+### Path C: Zero-GCP GitHub Trigger (`TRANSPORT == "github"` — New Claude / Codex Client Quickstart)
+
+Use this path automatically on brand-new Claude Code or Codex client accounts once the repository owner has installed the Conductor GitHub App webhook (or enabled fallback polling on the coordinator VM). **No `gcloud` CLI, GCP credentials, service account JSON, or Cloud Shell setup is required on the client machine** — only `gh` auth and installed `ai-common` skills (`install.sh` or `/sync-ai-common`).
+
+1. **If `--status` was passed** (read-only; never posts a comment):
+   - Inspect existing PR state and Conductor review/author comments directly via `gh`:
+     ```bash
+     gh pr view "${PR_NUM}" -R "${PR_HOST}/${OWNER_REPO}" --json state,headRefOid,comments
+     ```
+   - Report whether a `/local-review` trigger, `local-review:review:v1`, or `local-review:author:v1` envelope is present and stop.
+2. **If `--dry-run` was passed**:
+   - Print the target `--reviewer` (`${REVIEWER}`), `--mode` (`${MODE:-hybrid}`), optional `--author`, and the exact `/local-review` comment string that would be posted without commenting or entering `--watch`.
+3. **On live launch**:
+   - Post a standalone trigger comment on the PR via `gh pr comment` (pass `-R "${PR_HOST}/${OWNER_REPO}"` so ambient `GH_HOST` cannot redirect it):
+     ```bash
+     COMMENT_BODY="/local-review --reviewer ${REVIEWER}"
+     if [[ "${MODE:-hybrid}" == "autonomous" ]]; then
+       COMMENT_BODY="${COMMENT_BODY} --mode autonomous --author ${AUTHOR:-codex-cloud}"
+     fi
+     gh pr comment "${PR_NUM}" -R "${PR_HOST}/${OWNER_REPO}" --body "${COMMENT_BODY}"
+     ```
+   - The Cloud Run GitHub App webhook verifies the delivery, publishes to Pub/Sub with your requested `--reviewer`/`--author`/`--mode` overrides, and wakes the coordinator VM (invalid options are rejected fail-closed).
+   - Tell the user the comment was posted cleanly and, when `--mode hybrid` and `--watch` are set, proceed directly to `/address-feedback --pr <URL> --watch` (which polls GitHub PR comments/checks directly via `gh_bridge.py` with zero GCS credentials).
+
 ## Step 4: Next Actions & Watch Handoff
 
 - **If `--dry-run`, `--status`, or `--diagnose`:** Stop after reporting the preview/status/diagnosis. Never enter `/address-feedback --watch` on a dry run, status check, or diagnostic run.
-- **If `--mode hybrid` and `--watch` (only after live launch is confirmed succeeded for this event):** Immediately invoke `/address-feedback --pr <URL> --watch` in this author session so it waits for the remote reviewer's `local-review:review:v1` comment, fixes confirmed findings, pushes, and loops.
-- **If `--mode hybrid` without `--watch`:** Report the PR URL, program name, and backend URI, and tell the user they can run `/address-feedback --pr <URL> --watch` once the remote reviewer posts its review, or check progress with `/start-review-pilot --pr <URL> --program <program> --backend <backend> --status` (substituting the actual reported PR URL, program name, and backend URI into the displayed command).
+- **If `--mode hybrid` and `--watch` (only after live launch is confirmed succeeded for this event, including `--transport github` comment posting):** Immediately invoke `/address-feedback --pr <URL> --watch` in this author session so it waits for the remote reviewer's `local-review:review:v1` comment, fixes confirmed findings, pushes, and loops.
+- **If `--mode hybrid` without `--watch`:** Report the PR URL, program name, and backend URI (or `github` comment URL when using Path C), and tell the user they can run `/address-feedback --pr <URL> --watch` once the remote reviewer posts its review, or check progress with `/start-review-pilot --pr <URL> --program <program> --backend <backend> --status` (or `--transport github --status` on zero-GCP clients).
 - **If `--mode autonomous`:** Report the PR URL, program name, and backend URI, and show the follow-up commands to advance turns (`"$CONDUCTOR_BIN" reconcile` + `"$CONDUCTOR_BIN" cloud dispatch`, or Pub/Sub `action: "reconcile"`) and poll status (`"$CONDUCTOR_BIN" cloud status --poll-codex --poll-agy` or GCS `pilot-status/<program>.json`).
 
 ## Safety Guardrails

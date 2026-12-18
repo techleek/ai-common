@@ -534,6 +534,22 @@ class StartReviewPilotTests(unittest.TestCase):
         ):
             self.assertIn(tok, text)
 
+    def test_github_zero_gcp_transport_fallback(self):
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        self.assertIn("--transport auto|pubsub|iap|github", text)
+        path_c_start = text.index("### Path C: Zero-GCP GitHub Trigger")
+        step4_start = text.index("## Step 4: Next Actions & Watch Handoff", path_c_start)
+        path_c = text[path_c_start:step4_start]
+        for tok in (
+            "gh pr comment",
+            "/local-review",
+            "--reviewer",
+            "gcloud",
+            "--watch",
+        ):
+            self.assertIn(tok, path_c)
+
 
 if __name__ == "__main__":
     unittest.main()
