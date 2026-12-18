@@ -510,6 +510,24 @@ class SetupConductorTests(unittest.TestCase):
         step5 = text[step5_start:step5_end]
         self.assertIn("GET <CLOUD_RUN_SERVICE_URL>/health`", step5)
 
+    def test_setup_conductor_multi_provider_account_onboarding(self):
+        skill_path = ROOT / "skills" / "setup-conductor" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        for required in (
+            "auth-pilot-vm.sh",
+            "codex login --device-auth",
+            "claude setup-token",
+            "conductor-gemini-api-key",
+            "conductor-claude-routine-token",
+            "conductor-claude-oauth-token",
+            "--claude-routine-id",
+            "--agy-agent",
+            "--transport github",
+            "preflight.claude_cloud",
+            "preflight.agy_cloud",
+        ):
+            self.assertIn(required, text)
+
 
 if __name__ == "__main__":
     unittest.main()
