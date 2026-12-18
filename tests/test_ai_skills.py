@@ -452,6 +452,57 @@ class StartReviewPilotTests(unittest.TestCase):
         self.assertIn('-R "${PR_HOST}/${OWNER_REPO}"', pr_view_line)
         self.assertNotIn("--hostname", pr_view_line)
 
+    def test_pubsub_transport_and_read_only_diagnose(self):
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        for tok in (
+            "--transport auto|pubsub|iap",
+            "--topic <name>",
+            "conductor-pilot-events",
+            "${GCS_STATUS_BASE}/_worker.json",
+            "gcloud pubsub topics publish",
+            "--billing-project=\"$PROJECT\"",
+        ):
+            self.assertIn(tok, text)
+        diag_start = text.index("## Diagnose Mode (`--diagnose`)")
+        diag_end = text.index("\n## ", diag_start + 1)
+        diag_section = text[diag_start:diag_end]
+        for bash_block in __import__("re").findall(r"```bash\n(.*?)```", diag_section, __import__("re").S):
+            self.assertNotIn("pubsub topics publish", bash_block)
+
+    def test_pubsub_live_launch(self):
+        import re
+
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        path_a_start = text.index("### Path A: GCE Pub/Sub + GCS Transport")
+        path_b_start = text.index("### Path B: Local or IAP SSH Transport", path_a_start)
+        path_a = text[path_a_start:path_b_start]
+
+        status_start = path_a.index("1. **If `--status` was passed**")
+        dry_start = path_a.index("3. **If `--dry-run` was passed**")
+        live_start = path_a.index("4. **On live launch**:")
+
+        status_section = path_a[status_start:dry_start]
+        dry_section = path_a[dry_start:live_start]
+        live_section = path_a[live_start:]
+
+        for block in re.findall(r"```bash\n(.*?)```", status_section + "\n" + dry_section, re.S):
+            self.assertNotIn("pubsub topics publish", block)
+
+        live_blocks = re.findall(r"```bash\n(.*?)```", live_section, re.S)
+        self.assertTrue(live_blocks, "Missing bash block in Path A live launch")
+        live_bash = "\n".join(live_blocks)
+        for tok in (
+            'gcloud pubsub topics publish "$TOPIC"',
+            '--project="$PROJECT"',
+            '--billing-project="$PROJECT"',
+            '--message="$PAYLOAD"',
+        ):
+            self.assertIn(tok, live_bash)
+        self.assertIn("last_event_id", live_section)
+        self.assertIn("${GCS_STATUS_BASE}/${PROGRAM}.json", live_section)
+
 
 if __name__ == "__main__":
     unittest.main()
