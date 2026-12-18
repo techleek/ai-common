@@ -37,8 +37,10 @@ Defaults:
    Pass `--hostname "$PR_HOST"` to `gh api` / `gh_bridge.py` calls (and `-R "${PR_HOST}/${OWNER_REPO}"` or `"$PR_URL"` to `gh pr view`) so an ambient `GH_HOST` cannot redirect them. Abort if the PR is closed/merged or cannot be resolved (for `--diagnose`, report closed/merged state and continue checking any existing pilot state).
 2. Resolve `--program`: if both `--program` and `--codex-env` are passed on a live launch, reject the invocation and instruct the user to omit `--program` so the environment-scoped program name is derived automatically. Otherwise preserve any explicit `--program` (for example on `--status`, `--dry-run`, `--diagnose`, or live launches without `--codex-env`), and derive `<owner>-<repo>-pr<N>-<hash6>` from the canonical PR URL (and `--codex-env` if set) only when `--program` is omitted.
 3. Resolve coordinator host target (`TARGET_HOST=local` or `TARGET_HOST=gce`) and GCE / GCS defaults before branching:
-   - If `--local` or `--vm ""` was passed: `TARGET_HOST="local"`.
-   - Else if `--vm <name>` was explicitly passed: `TARGET_HOST="gce"`.
+   - If `--local` or `--vm ""` was passed:
+     - If `--transport pubsub`, `--transport iap`, or `--topic` was also passed, reject the invocation as incompatible flags.
+     - Otherwise set `TARGET_HOST="local"`.
+   - Else if `--vm <name>`, `--transport pubsub`, `--transport iap`, or `--topic <name>` was explicitly passed: `TARGET_HOST="gce"`.
    - Else (omitted): use `TARGET_HOST="local"` if `conductor` is on `PATH` with authenticated provider CLIs, otherwise `TARGET_HOST="gce"`.
    - When `TARGET_HOST == "gce"`, initialize GCE and GCS/Pub/Sub variables before branching:
      ```bash
@@ -58,8 +60,14 @@ Defaults:
      GCS_STATUS_BASE="gs://${GCS_BUCKET}/${GCS_PREFIX:+$GCS_PREFIX/}pilot-status"
      ```
    - Determine `TRANSPORT` (`pubsub` vs `iap`) for `TARGET_HOST == "gce"`:
-     - If `--transport pubsub` or `--transport iap` was explicitly passed: use it.
-     - Under `--transport auto`: use `pubsub` if `--topic` / `CONDUCTOR_PILOT_TOPIC` was set, or if `gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet "${GCS_STATUS_BASE}/_worker.json"` succeeds, or if read-only IAP SSH fails with `4033: 'not authorized'` or missing SSH identity; otherwise use `iap`.
+     - If `--transport pubsub` was explicitly passed:
+       - If `--conductor-bin` was also passed, reject the invocation before starting a VM or publishing (`pilot_worker.py` uses the worker's configured Conductor executable, not `--conductor-bin`).
+       - Set `TRANSPORT="pubsub"`.
+     - Else if `--transport iap` was explicitly passed: set `TRANSPORT="iap"`.
+     - Under `--transport auto`:
+       - If `--conductor-bin` was explicitly passed (and `--topic` / `CONDUCTOR_PILOT_TOPIC` was set, reject as incompatible; otherwise): keep `TRANSPORT="iap"`.
+       - Else if `--vm` was explicitly passed: keep `TRANSPORT="iap"` (unless `--topic` / `CONDUCTOR_PILOT_TOPIC` was also set, in which case use `TRANSPORT="pubsub"`).
+       - Else: use `pubsub` if `--topic` / `CONDUCTOR_PILOT_TOPIC` was set, or if `gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet "${GCS_STATUS_BASE}/_worker.json"` succeeds with `backend == "$BACKEND"`, or if read-only IAP SSH fails with `4033: 'not authorized'` or missing SSH identity; otherwise use `iap`.
    - **Token-auth `--billing-project` rule**: pass `--project="$PROJECT" --billing-project="$PROJECT" --quiet` on project-scoped `gcloud` calls (`pubsub`, `storage`, `compute`), and omit `--billing-project` on `gcloud projects` and `gcloud services`.
 4. **If `--diagnose` was passed:** branch directly to **Diagnose Mode (`--diagnose`)** below (skipping launch-only clean-tree prompts and fail-fast coordinator preflight).
 5. Check local working tree cleanliness (for `--dry-run` or live launch):
@@ -117,21 +125,22 @@ Uses the coordinator host (`VM`, `VM_USER`, `PROJECT`, `ZONE`, `FLAGS`), `TRANSP
 
 1. Verify `gcloud` is available and authenticated (`gcloud auth list --quiet`, plus `gcloud projects list --limit=1 --format=json --quiet` under Antigravity token auth).
    - If `gcloud` is blocked by an Antigravity remote plugin gate or not signed in, stop and tell the user to connect the Google Cloud plugin or trigger via GitHub PR comments once Phase 2 webhooks are installed.
-2. Check VM status before starting it (abort if `describe` fails or returns an empty status):
+2. Check VM status before starting it (skip hard failure when `TRANSPORT == "pubsub"` and `--status` or `--dry-run` is set—report VM status as best-effort without starting a stopped VM and proceed to GCS snapshot / preview; otherwise abort if `describe` fails or returns an empty status):
    ```bash
    STATUS=$(gcloud compute instances describe "$VM" "${FLAGS[@]}" --billing-project="$PROJECT" --format='value(status)' --quiet) || exit 1
    test -n "$STATUS" || { echo "Empty VM status for $VM" >&2; exit 1; }
    ```
    - `RUNNING`: proceed.
    - `TERMINATED`:
-     - If `--status` or `--dry-run` is set: report that `$VM` is `TERMINATED` and stop (do not start a stopped VM for read-only inspection or preview). If `TRANSPORT == "pubsub"` and `--dry-run` is set, still show the preview payload.
+     - If `--status` or `--dry-run` is set: report that `$VM` is `TERMINATED` and, if `TRANSPORT == "pubsub"`, still read the GCS snapshot (clearly labeling `updated_at` / snapshot age) or show the `--dry-run` preview payload without starting the VM; otherwise stop.
      - Otherwise, require explicit consent (`--start-vm` or user confirmation) before running `gcloud compute instances start "$VM" "${FLAGS[@]}" --billing-project="$PROJECT" --quiet`.
    - Any other state (`STAGING`, `STOPPING`, `SUSPENDED`, etc.): report `$STATUS` and stop (or wait for `RUNNING` if `STAGING`) rather than calling `instances start`.
 
 ### Selected Coordinator Preflight
 
 - **If `TARGET_HOST == "gce"` and `TRANSPORT == "pubsub"` (no IAP SSH needed):**
-  - On read/status checks (`--status`, `--dry-run`), skip SSH; inspect `${GCS_STATUS_BASE}/_worker.json` via `gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet` if present and report heartbeat age (`updated_at`) and `preflight` status (`conductor`, `gh`, `codex_cloud`), warning if `_worker.json` is stale or missing.
+  - Skip SSH. Read `${GCS_STATUS_BASE}/_worker.json` via `gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet` if present and report heartbeat age (`updated_at`) and `preflight` status (`conductor`, `gh`, `codex_cloud`), warning if `_worker.json` is stale or missing.
+  - On live launch: verify `_worker.json` at `${GCS_STATUS_BASE}/_worker.json` exists and its `backend` equals `$BACKEND`. If `--backend` was overridden and `_worker.json` is missing or bound to a different backend, stop and instruct the user to use a matching `--topic` / worker deployment or `--transport iap`.
 - **If `TARGET_HOST == "local"` or `TRANSPORT == "iap"`:**
   Run these checks on whichever host executes Conductor (locally, or over `gcloud compute ssh "${VM_USER:-conductor}@$VM" "${FLAGS[@]}" --tunnel-through-iap`) before any Conductor command:
   1. Resolve `CONDUCTOR_BIN` (`--conductor-bin`, `CONDUCTOR_BIN`, or `command -v conductor`) and verify it is executable.
@@ -148,7 +157,7 @@ Uses the coordinator host (`VM`, `VM_USER`, `PROJECT`, `ZONE`, `FLAGS`), `TRANSP
      gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet \
        "${GCS_STATUS_BASE}/${PROGRAM}.json"
      ```
-     If missing, fall back to checking `gs://${GCS_BUCKET}/${GCS_PREFIX:+$GCS_PREFIX/}programs/${PROGRAM}.json` or report that no pilot snapshot exists yet for `${PROGRAM}`. Stop without watching.
+     If missing, fall back to checking `gs://${GCS_BUCKET}/${GCS_PREFIX:+$GCS_PREFIX/}programs/${PROGRAM}.json` or report that no pilot snapshot exists yet for `${PROGRAM}`. Clearly label the snapshot's `updated_at` timestamp and stop without watching.
 2. **Build `conductor.pilot.event.v1` JSON payload** (use `gh api user --jq .login --hostname "$PR_HOST"` for `actor`):
    ```json
    {
@@ -171,6 +180,9 @@ Uses the coordinator host (`VM`, `VM_USER`, `PROJECT`, `ZONE`, `FLAGS`), `TRANSP
 3. **If `--dry-run` was passed** (read-only preview; never publishes):
    - Print `TOPIC`, `GCS_STATUS_BASE`, the `conductor.pilot.event.v1` JSON payload, and the exact `gcloud pubsub topics publish` command, then stop.
 4. **On live launch**:
+   - Check `${GCS_STATUS_BASE}/${PROGRAM}.json` (and fallback `gs://${GCS_BUCKET}/${GCS_PREFIX:+$GCS_PREFIX/}programs/${PROGRAM}.json`) if an existing program snapshot/state is present:
+     - Verify `repo` matches `OWNER_REPO` (abort on mismatch to prevent cross-repo collision).
+     - If `--codex-env` was passed, check `cloud_policy.codex_env_by_repo["$OWNER_REPO"]`; if already set to a different non-empty value, abort and instruct the operator to investigate the conflicting configuration or use an isolated `--backend` URI rather than overwriting another host's environment.
    - Publish to Pub/Sub (`pubsub.googleapis.com` — no IAP required):
      ```bash
      gcloud pubsub topics publish "$TOPIC" \
@@ -179,7 +191,9 @@ Uses the coordinator host (`VM`, `VM_USER`, `PROJECT`, `ZONE`, `FLAGS`), `TRANSP
        --message="$PAYLOAD" \
        --quiet
      ```
-   - Poll `${GCS_STATUS_BASE}/${PROGRAM}.json` briefly (~20–30s every 4s) via `gcloud storage cat` until `last_event_id` matches the published `event_id` (or note that the worker will process it asynchronously if still queued). If the snapshot shows `last_error`, `held: true`, or `last_action == "awaiting_claude_attach"`, surface the exact blocker to the user and stop (do not publish duplicates).
+   - Poll `${GCS_STATUS_BASE}/${PROGRAM}.json` briefly (~20–30s every 4s) via `gcloud storage cat`:
+     - Only attribute `last_error`, `held: true`, or `last_action == "awaiting_claude_attach"` to this launch when `last_event_id` matches the published `event_id` (if matched with a blocker, surface the exact blocker and stop without publishing duplicates).
+     - If polling times out without seeing `last_event_id == "$EVENT_ID"` (whether still missing or overwritten by a newer event), report an **unconfirmed** delivery outcome with the exact `event_id` and observed `last_event_id`, and **stop** before entering `--watch` or retrying unless event-specific evidence confirms dispatch.
 
 *(Tip: Once the Phase 2 GitHub App webhook is installed on the target repositories, commenting `/local-review` or adding the `review-pilot` label on any PR publishes to the same `${TOPIC}` automatically with zero GCP credentials on the caller side.)*
 
@@ -219,9 +233,9 @@ export CONDUCTOR_PROGRAM="${PROGRAM}"
 ## Step 4: Next Actions & Watch Handoff
 
 - **If `--dry-run`, `--status`, or `--diagnose`:** Stop after reporting the preview/status/diagnosis. Never enter `/address-feedback --watch` on a dry run, status check, or diagnostic run.
-- **If `--mode hybrid` and `--watch` (after live launch succeeded):** Immediately invoke `/address-feedback --pr <URL> --watch` in this author session so it waits for the remote reviewer's `local-review:review:v1` comment, fixes confirmed findings, pushes, and loops.
+- **If `--mode hybrid` and `--watch` (only after live launch is confirmed succeeded for this event):** Immediately invoke `/address-feedback --pr <URL> --watch` in this author session so it waits for the remote reviewer's `local-review:review:v1` comment, fixes confirmed findings, pushes, and loops.
 - **If `--mode hybrid` without `--watch`:** Report the PR URL, program name, and backend URI, and tell the user they can run `/address-feedback --pr <URL> --watch` once the remote reviewer posts its review, or check progress with `/start-review-pilot --pr <URL> --program <program> --backend <backend> --status` (substituting the actual reported PR URL, program name, and backend URI into the displayed command).
-- **If `--mode autonomous`:** Report the PR URL, program name, backend URI, and show the follow-up commands to advance turns (`"$CONDUCTOR_BIN" reconcile` + `"$CONDUCTOR_BIN" cloud dispatch`, or Pub/Sub `action: "reconcile"`) and poll status (`"$CONDUCTOR_BIN" cloud status --poll-codex` or GCS `pilot-status/<program>.json`).
+- **If `--mode autonomous`:** Report the PR URL, program name, and backend URI, and show the follow-up commands to advance turns (`"$CONDUCTOR_BIN" reconcile` + `"$CONDUCTOR_BIN" cloud dispatch`, or Pub/Sub `action: "reconcile"`) and poll status (`"$CONDUCTOR_BIN" cloud status --poll-codex` or GCS `pilot-status/<program>.json`).
 
 ## Safety Guardrails
 
