@@ -561,6 +561,9 @@ class SetupConductorTests(unittest.TestCase):
         self.assertIn("--allow-direct-pubsub", step5)
         self.assertIn("ALLOW_DIRECT_PUBSUB=0", step5)
         self.assertIn("solely from the three verified prerequisites", step5)
+        self.assertIn("projects/<PROJECT_ID>/topics/<TOPIC>", step5)
+        self.assertIn("_worker.json", step5)
+        self.assertIn("existing topic-level", step5)
         self.assertIn("only when Phase 2 webhook is deployed and installed", step5)
         self.assertIn("--phase1-only", step5)
 
