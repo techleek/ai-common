@@ -511,13 +511,16 @@ class SetupConductorTests(unittest.TestCase):
         self.assertIn("--subscription", fresh_block)
         self.assertIn("--build-binary", fresh_block)
         self.assertIn("--conductor-bin", fresh_block)
+        self.assertIn("--allow-direct-pubsub", fresh_block)
 
         self.assertIn("deploy/setup-pilot-pubsub.sh --all", existing_block)
         self.assertIn("TOPIC=", existing_block)
         self.assertIn("SUBSCRIPTION=", existing_block)
+        self.assertIn("ALLOW_DIRECT_PUBSUB=1", existing_block)
 
         self.assertIn("deploy/setup-pilot-pubsub.sh --install-vm", upgrade_block)
-        self.assertIn("SUBSCRIPTION=", upgrade_block)
+        self.assertIn('SUBSCRIPTION="$SUBSCRIPTION"', upgrade_block)
+        self.assertNotIn('[SUBSCRIPTION="$SUBSCRIPTION"]', upgrade_block)
         self.assertNotIn("TOPIC=", upgrade_block)
 
         self.assertIn("deploy/setup-pilot-pubsub.sh --phase2", webhook_block)
@@ -527,11 +530,23 @@ class SetupConductorTests(unittest.TestCase):
         self.assertIn("Reject `--topic` with `upgrade-vm`", step2)
         self.assertIn("Reject `--subscription` with `webhook`", step2)
         self.assertNotIn("`--topic` or `--subscription` with `fresh`", step2)
+        self.assertIn("gcloud pubsub subscriptions describe", step2)
+        self.assertIn("realpath", step2)
+        for managed_key in (
+            "PILOT_GCP_PROJECT",
+            "PILOT_PUBSUB_SUBSCRIPTION",
+            "CONDUCTOR_BACKEND",
+            "_worker.json",
+        ):
+            self.assertIn(managed_key, step2)
 
         step5_start = text.index("## Step 5 — Verify")
         step5_end = text.index("\n## ", step5_start + 1)
         step5 = text[step5_start:step5_end]
         self.assertIn("GET <CLOUD_RUN_SERVICE_URL>/health`", step5)
+        self.assertIn("roles/pubsub.publisher", step5)
+        self.assertIn("--allow-direct-pubsub", step5)
+        self.assertIn("ALLOW_DIRECT_PUBSUB=0", step5)
 
     def test_setup_conductor_ref_pinning_and_preflight(self):
         skill_path = ROOT / "skills" / "setup-conductor" / "SKILL.md"
@@ -544,6 +559,10 @@ class SetupConductorTests(unittest.TestCase):
         self.assertIn("FETCH_HEAD^{commit}", step0)
         self.assertNotIn('git rev-parse --verify "$REF"', step0)
         self.assertIn("checkout --detach <RESOLVED_SHA>", step0)
+        self.assertIn("--build-binary", step0)
+        self.assertIn("not** copied into Cloud Shell", step0)
+
+        import re
 
         step4_start = text.index("## Step 4 — One-Time Interactive Logins & GitHub App Registration")
         step5_start = text.index("## Step 5 — Verify", step4_start)
@@ -553,6 +572,14 @@ class SetupConductorTests(unittest.TestCase):
         self.assertIn("/opt/conductor-pilot/pilot_worker.py --preflight", step4)
         self.assertNotIn(". /etc/conductor-pilot.env", step4)
         self.assertNotIn("source /etc/conductor-pilot.env", step4)
+        exit_match = re.search(r"(?m)^\s*exit\s*$", step4)
+        self.assertIsNotNone(exit_match, "Expected standalone exit command in Step 4")
+        self.assertLess(step4.index("sudo -iu conductor"), step4.index("pilot_worker.py --preflight"))
+        self.assertLess(step4.index("pilot_worker.py --preflight"), exit_match.start())
+        self.assertLess(
+            exit_match.start(),
+            step4.index("sudo systemctl enable --now conductor-pilot.service"),
+        )
 
 
 if __name__ == "__main__":
