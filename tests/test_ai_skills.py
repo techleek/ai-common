@@ -504,5 +504,157 @@ class StartReviewPilotTests(unittest.TestCase):
         self.assertIn("${GCS_STATUS_BASE}/${PROGRAM}.json", live_section)
 
 
+class SetupConductorTests(unittest.TestCase):
+    def test_setup_conductor_skill_portable_and_safe(self):
+        skill_dir = ROOT / "skills" / "setup-conductor"
+        skill_path = skill_dir / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        fm = ai.parse_frontmatter(text)
+        self.assertEqual(fm.get("name"), "setup-conductor")
+        desc = fm.get("description", "")
+        self.assertTrue(desc and len(desc) <= 1024)
+        self.assertEqual(ai.validate_skill(skill_dir), [])
+        for required in (
+            "bootstrap-fresh-project.sh",
+            "setup-pilot-pubsub.sh",
+            "install-pilot-vm.sh",
+            "bootstrap-vm-tools.sh",
+            "--dry-run",
+            "--vm-transport",
+            "--rotate-secret",
+            "devstorage.read_write",
+            "pubsub",
+            "_updater.json",
+            "_worker.json",
+            "/health",
+            "github_app_manifest.py",
+            "Homepage URL",
+            "gh auth login",
+            "codex login",
+            "explicit user confirmation",
+        ):
+            self.assertIn(required, text)
+        for leaked in (
+            "gen-lang-client-0753495309",
+            "732574360806",
+            "techleek.io@gmail.com",
+            "theguildiator",
+            "techleek",
+        ):
+            self.assertNotIn(leaked, text)
+
+    def test_setup_conductor_preview_commands(self):
+        import re
+
+        skill_path = ROOT / "skills" / "setup-conductor" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        step2_start = text.index("## Step 2 — Mandatory Dry-Run Preview & Confirmation Gate")
+        step3_start = text.index("## Step 3 — Execute Live Setup", step2_start)
+        step2 = text[step2_start:step3_start]
+        blocks = re.findall(r"```bash\n(.*?)```", step2, re.S)
+        self.assertEqual(len(blocks), 4, "Expected 4 Step 2 preview bash blocks")
+        for idx, block in enumerate(blocks):
+            self.assertRegex(block, r"(?:^|\s)--dry-run(?:\s|$)", f"Missing --dry-run in block {idx}")
+
+        fresh_block, existing_block, upgrade_block, webhook_block = blocks
+        self.assertIn("deploy/bootstrap-fresh-project.sh", fresh_block)
+        self.assertIn("ALLOW_DIRECT_PUBSUB=0", fresh_block)
+        self.assertIn("--topic", fresh_block)
+        self.assertIn("--subscription", fresh_block)
+        self.assertIn("--build-binary", fresh_block)
+        self.assertIn("--conductor-bin", fresh_block)
+        self.assertIn("--allow-direct-pubsub", fresh_block)
+
+        self.assertIn("deploy/setup-pilot-pubsub.sh --all", existing_block)
+        self.assertIn("TOPIC=", existing_block)
+        self.assertIn("SUBSCRIPTION=", existing_block)
+        self.assertIn("ALLOW_DIRECT_PUBSUB=0", existing_block)
+        self.assertIn("ALLOW_DIRECT_PUBSUB=1", step2)
+
+        self.assertIn("deploy/setup-pilot-pubsub.sh --install-vm", upgrade_block)
+        self.assertIn('SUBSCRIPTION="$SUBSCRIPTION"', upgrade_block)
+        self.assertNotIn('[SUBSCRIPTION="$SUBSCRIPTION"]', upgrade_block)
+        self.assertNotIn("TOPIC=", upgrade_block)
+
+        self.assertIn("deploy/setup-pilot-pubsub.sh --phase2", webhook_block)
+        self.assertIn("TOPIC=", webhook_block)
+        self.assertNotIn("SUBSCRIPTION=", webhook_block)
+
+        self.assertIn("Reject `--topic` with `upgrade-vm`", step2)
+        self.assertIn("Reject `--subscription` with `webhook`", step2)
+        self.assertNotIn("`--topic` or `--subscription` with `fresh`", step2)
+        self.assertIn("gcloud pubsub subscriptions describe", step2)
+        self.assertIn("realpath", step2)
+        self.assertIn("prebuilt static `x86_64-unknown-linux-musl`", step2)
+        self.assertIn("ELF architecture", step2)
+        self.assertIn("x86-64", step2)
+        self.assertIn("verified for `$RESOLVED_SHA`", step2)
+        self.assertIn('[ -f "$CONDUCTOR_BIN" ] && [ -r "$CONDUCTOR_BIN" ]', step2)
+        self.assertIn('[ -x "$CONDUCTOR_BIN" ]', step2)
+        for managed_key in (
+            "PILOT_GCP_PROJECT",
+            "PILOT_PUBSUB_SUBSCRIPTION",
+            "CONDUCTOR_BACKEND",
+            "_worker.json",
+            "updated_at",
+            "_updater.json",
+        ):
+            self.assertIn(managed_key, step2)
+
+        step5_start = text.index("## Step 5 — Verify")
+        step5_end = text.index("\n## ", step5_start + 1)
+        step5 = text[step5_start:step5_end]
+        self.assertIn("GET <CLOUD_RUN_SERVICE_URL>/health`", step5)
+        self.assertIn("roles/pubsub.publisher", step5)
+        self.assertIn("compute.instances.get", step5)
+        self.assertIn("pubsub.subscriptions.get", step5)
+        self.assertIn("PILOT_ALLOW_DIRECT_PUBSUB", step5)
+        self.assertIn("--allow-direct-pubsub", step5)
+        self.assertIn("ALLOW_DIRECT_PUBSUB=0", step5)
+        self.assertIn("solely from the three verified prerequisites", step5)
+        self.assertIn("projects/<PROJECT_ID>/topics/<TOPIC>", step5)
+        self.assertIn("_worker.json", step5)
+        self.assertIn("existing topic-level", step5)
+        self.assertIn("only when Phase 2 webhook is deployed and installed", step5)
+        self.assertIn("--phase1-only", step5)
+
+    def test_setup_conductor_ref_pinning_and_preflight(self):
+        skill_path = ROOT / "skills" / "setup-conductor" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+
+        step0_start = text.index("## Step 0 — Environment, Auth, & Conductor Checkout")
+        step1_start = text.index("## Step 1 — Inspect Target State", step0_start)
+        step0 = text[step0_start:step1_start]
+        self.assertIn("fetch --no-tags", step0)
+        self.assertIn("FETCH_HEAD^{commit}", step0)
+        self.assertNotIn('git rev-parse --verify "$REF"', step0)
+        self.assertIn("checkout --detach <RESOLVED_SHA>", step0)
+        self.assertIn("--build-binary", step0)
+        self.assertIn("x86_64-unknown-linux-musl", step0)
+        self.assertIn("ELF architecture", step0)
+        self.assertIn("ALLOW_DIRECT_PUBSUB=0", step0)
+        self.assertIn('[ -f "$CONDUCTOR_BIN" ] && [ -r "$CONDUCTOR_BIN" ]', step0)
+        self.assertIn("not** copied into Cloud Shell", step0)
+
+        import re
+
+        step4_start = text.index("## Step 4 — One-Time Interactive Logins & GitHub App Registration")
+        step5_start = text.index("## Step 5 — Verify", step4_start)
+        step4 = text[step4_start:step5_start]
+        self.assertIn('CONDUCTOR_BACKEND="gcs://<BUCKET_NAME>/<GCS_PREFIX>"', step4)
+        self.assertIn("CONDUCTOR_BIN=/opt/conductor-pilot/conductor", step4)
+        self.assertIn("/opt/conductor-pilot/pilot_worker.py --preflight", step4)
+        self.assertNotIn(". /etc/conductor-pilot.env", step4)
+        self.assertNotIn("source /etc/conductor-pilot.env", step4)
+        exit_match = re.search(r"(?m)^\s*exit\s*$", step4)
+        self.assertIsNotNone(exit_match, "Expected standalone exit command in Step 4")
+        self.assertLess(step4.index("sudo -iu conductor"), step4.index("pilot_worker.py --preflight"))
+        self.assertLess(step4.index("pilot_worker.py --preflight"), exit_match.start())
+        self.assertLess(
+            exit_match.start(),
+            step4.index("sudo systemctl enable --now conductor-pilot.service"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
