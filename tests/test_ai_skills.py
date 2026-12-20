@@ -507,6 +507,7 @@ class SetupConductorTests(unittest.TestCase):
 
         fresh_block, existing_block, upgrade_block, webhook_block = blocks
         self.assertIn("deploy/bootstrap-fresh-project.sh", fresh_block)
+        self.assertIn("ALLOW_DIRECT_PUBSUB=0", fresh_block)
         self.assertIn("--topic", fresh_block)
         self.assertIn("--subscription", fresh_block)
         self.assertIn("--build-binary", fresh_block)
@@ -516,7 +517,8 @@ class SetupConductorTests(unittest.TestCase):
         self.assertIn("deploy/setup-pilot-pubsub.sh --all", existing_block)
         self.assertIn("TOPIC=", existing_block)
         self.assertIn("SUBSCRIPTION=", existing_block)
-        self.assertIn("ALLOW_DIRECT_PUBSUB=1", existing_block)
+        self.assertIn("ALLOW_DIRECT_PUBSUB=0", existing_block)
+        self.assertIn("ALLOW_DIRECT_PUBSUB=1", step2)
 
         self.assertIn("deploy/setup-pilot-pubsub.sh --install-vm", upgrade_block)
         self.assertIn('SUBSCRIPTION="$SUBSCRIPTION"', upgrade_block)
@@ -532,11 +534,17 @@ class SetupConductorTests(unittest.TestCase):
         self.assertNotIn("`--topic` or `--subscription` with `fresh`", step2)
         self.assertIn("gcloud pubsub subscriptions describe", step2)
         self.assertIn("realpath", step2)
+        self.assertIn("prebuilt static", step2)
+        self.assertIn("verified for `$RESOLVED_SHA`", step2)
+        self.assertIn('[ -f "$CONDUCTOR_BIN" ] && [ -r "$CONDUCTOR_BIN" ]', step2)
+        self.assertIn('[ -x "$CONDUCTOR_BIN" ]', step2)
         for managed_key in (
             "PILOT_GCP_PROJECT",
             "PILOT_PUBSUB_SUBSCRIPTION",
             "CONDUCTOR_BACKEND",
             "_worker.json",
+            "updated_at",
+            "_updater.json",
         ):
             self.assertIn(managed_key, step2)
 
@@ -545,6 +553,9 @@ class SetupConductorTests(unittest.TestCase):
         step5 = text[step5_start:step5_end]
         self.assertIn("GET <CLOUD_RUN_SERVICE_URL>/health`", step5)
         self.assertIn("roles/pubsub.publisher", step5)
+        self.assertIn("compute.instances.get", step5)
+        self.assertIn("pubsub.subscriptions.get", step5)
+        self.assertIn("PILOT_ALLOW_DIRECT_PUBSUB", step5)
         self.assertIn("--allow-direct-pubsub", step5)
         self.assertIn("ALLOW_DIRECT_PUBSUB=0", step5)
 
@@ -560,6 +571,8 @@ class SetupConductorTests(unittest.TestCase):
         self.assertNotIn('git rev-parse --verify "$REF"', step0)
         self.assertIn("checkout --detach <RESOLVED_SHA>", step0)
         self.assertIn("--build-binary", step0)
+        self.assertIn("ALLOW_DIRECT_PUBSUB=0", step0)
+        self.assertIn('[ -f "$CONDUCTOR_BIN" ] && [ -r "$CONDUCTOR_BIN" ]', step0)
         self.assertIn("not** copied into Cloud Shell", step0)
 
         import re
