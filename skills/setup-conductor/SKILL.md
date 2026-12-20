@@ -9,7 +9,7 @@ Orchestrate fresh-account provisioning, Pub/Sub + GCS pilot installation, zero-C
 
 ## Invocation
 
-`/setup-conductor [--mode fresh|existing|upgrade-vm|webhook|verify] [--project <PROJECT_ID>] [--github-user <LOGIN>] [--region <REGION>] [--zone <ZONE>] [--vm <NAME>] [--bucket <gs://...>] [--topic <NAME>] [--subscription <NAME>] [--vm-transport gcs|iap] [--allow-vm-reset] [--billing-project|--no-billing-project] [--caller-email <EMAIL>] [--conductor-repo <OWNER/REPO>] [--ref <BRANCH_OR_TAG>] [--enable-vm-wake] [--generate-secret] [--rotate-secret] [--phase1-only] [--dry-run]`
+`/setup-conductor [--mode fresh|existing|upgrade-vm|webhook|verify] [--project <PROJECT_ID>] [--github-user <LOGIN>] [--region <REGION>] [--zone <ZONE>] [--vm <NAME>] [--bucket <gs://...>] [--topic <NAME>] [--subscription <NAME>] [--vm-transport gcs|iap] [--build-binary|--conductor-bin <PATH>] [--allow-vm-reset] [--billing-project|--no-billing-project] [--caller-email <EMAIL>] [--conductor-repo <OWNER/REPO>] [--ref <BRANCH_OR_TAG>] [--enable-vm-wake] [--generate-secret] [--rotate-secret] [--phase1-only] [--dry-run]`
 
 Modes:
 - `fresh`: Provision a brand-new GCP project + Always-Free `e2-micro` VM + toolchain + Phase 1 + Phase 2 (`deploy/bootstrap-fresh-project.sh`).
@@ -27,12 +27,12 @@ Modes:
    gcloud projects list --limit=5 --format="json(projectId,name)" --quiet
    ```
    - **Same-account zero-Cloud-Shell flow (`--vm-transport gcs`)**: when the current `gcloud` account already owns or holds admin IAM on `$PROJECT_ID`, run setup directly from this session with `--vm-transport gcs` (default). Conductor's deploy scripts automatically detect token auth (`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` or Antigravity remote plugin token) and apply `--billing-project="$PROJECT_ID"` on project-scoped calls while omitting it on `gcloud services` / `gcloud projects` (override with `--billing-project` or `--no-billing-project`).
-   - **Cross-account / Cloud Shell Handoff Mode**: only switch to Cloud Shell Handoff Mode if `gcloud` is not connected, returns `USER_PROJECT_DENIED`, or lacks admin IAM on `$PROJECT_ID` (never suggest `gcloud auth login`, `application-default login`, or service-account activation in remote sandboxes). Validate exact commands locally with `--dry-run` and give the user copy-pasteable commands for Google Cloud Shell in the project owner account (including `gh auth login -h github.com -p https -w` followed by `gh repo clone <OWNER>/conductor` if Conductor is a private repo). If a legacy IAP SSH action explicitly fails with `4033: 'not authorized'`, prefer `--vm-transport gcs` (`deploy/publish-pilot-release.py` + GCE `startup-script` + `conductor-pilot-updater.timer`).
+   - **Cross-account / Cloud Shell Handoff Mode**: only switch to Cloud Shell Handoff Mode if `gcloud` is not connected, returns `USER_PROJECT_DENIED`, or lacks admin IAM on `$PROJECT_ID` (never suggest `gcloud auth login`, `application-default login`, or service-account activation in remote sandboxes). Validate exact commands locally with `--dry-run` and give the user copy-pasteable commands for Google Cloud Shell in the project owner account pinned to the resolved `<OWNER/REPO>` and `<RESOLVED_SHA>` (including `gh auth login -h github.com -p https -w` if Conductor is a private repo, followed by `gh repo clone <OWNER/REPO> conductor`, `git -C conductor fetch --no-tags origin <REF>` when `--ref` was specified, and `git -C conductor checkout --detach <RESOLVED_SHA>`). If a legacy IAP SSH action explicitly fails with `4033: 'not authorized'`, prefer `--vm-transport gcs` (`deploy/publish-pilot-release.py` + GCE `startup-script` + `conductor-pilot-updater.timer`).
 3. **Locate or clone the Conductor repository**:
    - Check the current working directory and sibling workspace folders for `deploy/setup-pilot-pubsub.sh` and `deploy/bootstrap-fresh-project.sh`.
-   - If `--ref <BRANCH_OR_TAG>` is specified on an existing checkout, do **not** run directly from a checkout on another ref: verify `$REF` (`git rev-parse --verify "$REF"`) and create a clean temporary worktree (`git worktree add --detach "$TMP_DIR" "$REF"`) or clone into a temporary path.
-   - If no checkout is present (and `--conductor-repo <OWNER/REPO>` is known, or ask the user for `<OWNER>/conductor`), run `gh repo clone <OWNER>/conductor "$TMP_DIR" [-- --branch <BRANCH_OR_TAG>]`.
-   - Always resolve and display the exact commit SHA (`git -C "$WORK_DIR" rev-parse HEAD`) in the Step 2 preview before asking for confirmation.
+   - **Verify repository identity**: if `--conductor-repo <OWNER/REPO>` is specified, only reuse a local checkout that has a Git remote whose normalized URL matches `github.com/<OWNER/REPO>` (otherwise do **not** reuse a sibling checkout or fork — clone directly with `gh repo clone "$CONDUCTOR_REPO" "$TMP_DIR"`). If no checkout exists and `--conductor-repo` was omitted, ask the user for `<OWNER/REPO>` and clone into `$TMP_DIR`. When reusing a local checkout without `--conductor-repo`, derive `<OWNER/REPO>` from its `origin` remote URL.
+   - **Resolve `--ref` against the verified remote (never local refs)**: when `--conductor-repo` or `--ref <BRANCH_OR_TAG>` is specified, fetch directly from the matching remote (`git -C "$REPO_DIR" fetch --no-tags "$MATCHING_REMOTE" "${REF:-HEAD}"`, or `origin` inside a fresh clone / when `--conductor-repo` is omitted) and resolve `RESOLVED_SHA="$(git -C "$REPO_DIR" rev-parse --verify 'FETCH_HEAD^{commit}')"`, rather than resolving a local branch or tag name that could point to a sibling fork or stale commit. Create a clean detached worktree (`git -C "$REPO_DIR" worktree add --detach "$WORK_DIR" "$RESOLVED_SHA"`) or inside `$TMP_DIR` run `git -C "$TMP_DIR" checkout --detach "$RESOLVED_SHA"`.
+   - Always display `<OWNER/REPO>@<RESOLVED_SHA>` in the Step 2 preview before asking for confirmation, and pin preview, local execution, and Cloud Shell handoff to that exact commit SHA.
 
 ## Step 1 — Inspect Target State (Read-Only Triage)
 
@@ -60,33 +60,41 @@ Modes:
 
 ## Step 2 — Mandatory Dry-Run Preview & Confirmation Gate
 
-1. **Always preview with `--dry-run` first** and inspect the printed commands (and resolved Conductor commit SHA):
-   - Before previewing, reject unsupported overrides for the selected mode (for example, `--topic` or `--subscription` with `fresh`, or `--subscription` with `webhook`).
+1. **Always preview with `--dry-run` first** and inspect the printed commands (and resolved `<OWNER/REPO>@<RESOLVED_SHA>`):
+   - **Reject unsupported overrides for the selected mode** before previewing:
+     - Reject `--topic` with `upgrade-vm` (`deploy/setup-pilot-pubsub.sh --install-vm` configures `SUBSCRIPTION` only and does not bind or verify topic attachment; direct topic creation/rebinding to `existing` mode).
+     - Reject `--subscription` with `webhook` (`--phase2` deploys the webhook and ensures the topic only).
+     - Reject `--rotate-secret` or `--allow-vm-reset` with `fresh` (not supported by `deploy/bootstrap-fresh-project.sh`), and reject `--build-binary` or `--phase1-only` with non-`fresh` modes.
+   - **`fresh` binary prerequisite**: before previewing or confirming `fresh` mode (especially when running from a clean detached worktree or temporary clone that lacks a gitignored `target/` directory, since `deploy/bootstrap-fresh-project.sh` defaults to `BUILD_BINARY=0` and only checks for an executable on live runs after enabling APIs and creating GCP resources):
+     - Either include `--build-binary` in **both** the `--dry-run` preview and the live `deploy/bootstrap-fresh-project.sh` command (verifying `cargo`, `rustup`, and a Linux musl linker/toolchain are available before live execution), **or**
+     - Build the static `x86_64-unknown-linux-musl` binary from the selected `$WORK_DIR` at `$RESOLVED_SHA` (or point `--conductor-bin "$CONDUCTOR_BIN"` to an executable verified for `$RESOLVED_SHA`) and verify `[ -f "$CONDUCTOR_BIN" ] && [ -x "$CONDUCTOR_BIN" ]` before confirmation.
    - **`fresh` mode**:
      ```bash
      bash deploy/bootstrap-fresh-project.sh \
        --project "$PROJECT_ID" --github-user "$GITHUB_USER" \
        [--region "$REGION"] [--zone "$ZONE"] [--vm "$VM_NAME"] [--bucket "$BUCKET"] \
-       [--vm-transport gcs|iap] [--enable-vm-wake] [--generate-secret] [--phase1-only] --dry-run
+       [--topic "$TOPIC"] [--subscription "$SUBSCRIPTION"] [--caller-email "$CALLER_EMAIL"] \
+       [--vm-transport gcs|iap] [--build-binary|--conductor-bin "$CONDUCTOR_BIN"] \
+       [--billing-project|--no-billing-project] [--enable-vm-wake] [--generate-secret] [--phase1-only] --dry-run
      ```
    - **`existing` mode**:
      ```bash
      PROJECT_ID="$PROJECT_ID" REGION="$REGION" ZONE="$ZONE" VM_NAME="$VM_NAME" BUCKET="$BUCKET" \
      [TOPIC="$TOPIC"] [SUBSCRIPTION="$SUBSCRIPTION"] \
      ALLOWED_ACTORS="$GITHUB_USER" ALLOWED_OWNERS="$GITHUB_USER" CALLER_EMAIL="$CALLER_EMAIL" \
-       bash deploy/setup-pilot-pubsub.sh --all [--vm-transport gcs|iap] [--allow-vm-reset] [--generate-secret|--rotate-secret] --dry-run
+       bash deploy/setup-pilot-pubsub.sh --all [--vm-transport gcs|iap] [--allow-vm-reset] [--conductor-bin "$CONDUCTOR_BIN"] [--billing-project|--no-billing-project] [--generate-secret|--rotate-secret] --dry-run
      ```
    - **`upgrade-vm` mode**:
      ```bash
      PROJECT_ID="$PROJECT_ID" ZONE="$ZONE" VM_NAME="$VM_NAME" BUCKET="$BUCKET" \
-     [TOPIC="$TOPIC"] [SUBSCRIPTION="$SUBSCRIPTION"] \
-       bash deploy/setup-pilot-pubsub.sh --install-vm [--vm-transport gcs|iap] [--allow-vm-reset] --dry-run
+     [SUBSCRIPTION="$SUBSCRIPTION"] \
+       bash deploy/setup-pilot-pubsub.sh --install-vm [--vm-transport gcs|iap] [--allow-vm-reset] [--conductor-bin "$CONDUCTOR_BIN"] [--billing-project|--no-billing-project] --dry-run
      ```
      *(Default `--vm-transport gcs` publishes a SHA-256-verified release bundle via `deploy/publish-pilot-release.py` applied by `conductor-pilot-updater.timer` and `deploy/install-pilot-vm.sh` while preserving `/etc/conductor-pilot.env` unless `OVERWRITE_ENV=1`. Pass `--allow-vm-reset` once when bootstrapping a pre-existing VM without `_updater.json` yet.)*
    - **`webhook` mode**:
      ```bash
-     PROJECT_ID="$PROJECT_ID" REGION="$REGION" TOPIC="$TOPIC" ALLOWED_ACTORS="$GITHUB_USER" ALLOWED_OWNERS="$GITHUB_USER" \
-       bash deploy/setup-pilot-pubsub.sh --phase2 [--generate-secret|--rotate-secret] --dry-run
+     PROJECT_ID="$PROJECT_ID" REGION="$REGION" [TOPIC="$TOPIC"] ALLOWED_ACTORS="$GITHUB_USER" ALLOWED_OWNERS="$GITHUB_USER" \
+       bash deploy/setup-pilot-pubsub.sh --phase2 [--billing-project|--no-billing-project] [--generate-secret|--rotate-secret] --dry-run
      ```
 2. If the user asked for `--dry-run` (or if in Cloud Shell Handoff Mode), stop after printing the preview / exact live commands.
 3. **Confirmation gate**: Stop and obtain explicit user confirmation in chat before running any live script or command that enables GCP APIs, alters IAM bindings, creates or stops/starts/resets GCE VMs, creates/rotates Secret Manager secrets, or deploys a public (`--allow-unauthenticated`) Cloud Run webhook endpoint.
@@ -101,13 +109,13 @@ After explicit user confirmation, run the exact same validated command **without
 ## Step 4 — One-Time Interactive Logins & GitHub App Registration
 
 1. **VM Interactive Logins (`fresh` setups only)**:
-   Once `deploy/bootstrap-fresh-project.sh` / `deploy/bootstrap-vm-tools.sh` completes, guide the user through the one-time interactive SSH login (via `gcloud compute ssh` or the GCP Console SSH button) on `$VM_NAME` (loading `/etc/conductor-pilot.env` so `CONDUCTOR_BACKEND` is populated from the installed service configuration):
+   Once `deploy/bootstrap-fresh-project.sh` / `deploy/bootstrap-vm-tools.sh` completes, guide the user through the one-time interactive SSH login (via `gcloud compute ssh` or the GCP Console SSH button — if using GCP Console SSH, run `sudo -iu conductor` first) on `$VM_NAME`. Pass the resolved concrete backend URI (`gcs://<BUCKET_NAME>/<GCS_PREFIX>`, default prefix `conductor-pilot`) and `CONDUCTOR_BIN=/opt/conductor-pilot/conductor` directly to preflight as `conductor` so `/etc/conductor-pilot.env` remains root-owned mode `0600`:
    ```bash
    gcloud compute ssh "conductor@${VM_NAME}" --project="$PROJECT_ID" --zone="$ZONE" --tunnel-through-iap
    gh auth login -h github.com -p https -w
    codex login
-   bash -lc 'set -a && . /etc/conductor-pilot.env && set +a && /opt/conductor-pilot/pilot_worker.py --preflight'
-   sudo systemctl restart conductor-pilot.service
+   CONDUCTOR_BIN=/opt/conductor-pilot/conductor CONDUCTOR_BACKEND="gcs://<BUCKET_NAME>/<GCS_PREFIX>" /opt/conductor-pilot/pilot_worker.py --preflight
+   sudo systemctl enable --now conductor-pilot.service && sudo systemctl restart conductor-pilot.service
    ```
    *(If upgrading an existing authenticated VM via `deploy/install-pilot-vm.sh` or `conductor-pilot-updater.timer`, interactive logins are already persisted and this step is skipped.)*
 2. **Personal GitHub App Setup (Phase 2 webhook only)**:

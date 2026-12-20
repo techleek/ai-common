@@ -505,10 +505,54 @@ class SetupConductorTests(unittest.TestCase):
         for idx, block in enumerate(blocks):
             self.assertRegex(block, r"(?:^|\s)--dry-run(?:\s|$)", f"Missing --dry-run in block {idx}")
 
+        fresh_block, existing_block, upgrade_block, webhook_block = blocks
+        self.assertIn("deploy/bootstrap-fresh-project.sh", fresh_block)
+        self.assertIn("--topic", fresh_block)
+        self.assertIn("--subscription", fresh_block)
+        self.assertIn("--build-binary", fresh_block)
+        self.assertIn("--conductor-bin", fresh_block)
+
+        self.assertIn("deploy/setup-pilot-pubsub.sh --all", existing_block)
+        self.assertIn("TOPIC=", existing_block)
+        self.assertIn("SUBSCRIPTION=", existing_block)
+
+        self.assertIn("deploy/setup-pilot-pubsub.sh --install-vm", upgrade_block)
+        self.assertIn("SUBSCRIPTION=", upgrade_block)
+        self.assertNotIn("TOPIC=", upgrade_block)
+
+        self.assertIn("deploy/setup-pilot-pubsub.sh --phase2", webhook_block)
+        self.assertIn("TOPIC=", webhook_block)
+        self.assertNotIn("SUBSCRIPTION=", webhook_block)
+
+        self.assertIn("Reject `--topic` with `upgrade-vm`", step2)
+        self.assertIn("Reject `--subscription` with `webhook`", step2)
+        self.assertNotIn("`--topic` or `--subscription` with `fresh`", step2)
+
         step5_start = text.index("## Step 5 — Verify")
         step5_end = text.index("\n## ", step5_start + 1)
         step5 = text[step5_start:step5_end]
         self.assertIn("GET <CLOUD_RUN_SERVICE_URL>/health`", step5)
+
+    def test_setup_conductor_ref_pinning_and_preflight(self):
+        skill_path = ROOT / "skills" / "setup-conductor" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+
+        step0_start = text.index("## Step 0 — Environment, Auth, & Conductor Checkout")
+        step1_start = text.index("## Step 1 — Inspect Target State", step0_start)
+        step0 = text[step0_start:step1_start]
+        self.assertIn("fetch --no-tags", step0)
+        self.assertIn("FETCH_HEAD^{commit}", step0)
+        self.assertNotIn('git rev-parse --verify "$REF"', step0)
+        self.assertIn("checkout --detach <RESOLVED_SHA>", step0)
+
+        step4_start = text.index("## Step 4 — One-Time Interactive Logins & GitHub App Registration")
+        step5_start = text.index("## Step 5 — Verify", step4_start)
+        step4 = text[step4_start:step5_start]
+        self.assertIn('CONDUCTOR_BACKEND="gcs://<BUCKET_NAME>/<GCS_PREFIX>"', step4)
+        self.assertIn("CONDUCTOR_BIN=/opt/conductor-pilot/conductor", step4)
+        self.assertIn("/opt/conductor-pilot/pilot_worker.py --preflight", step4)
+        self.assertNotIn(". /etc/conductor-pilot.env", step4)
+        self.assertNotIn("source /etc/conductor-pilot.env", step4)
 
 
 if __name__ == "__main__":
