@@ -534,7 +534,9 @@ class SetupConductorTests(unittest.TestCase):
         self.assertNotIn("`--topic` or `--subscription` with `fresh`", step2)
         self.assertIn("gcloud pubsub subscriptions describe", step2)
         self.assertIn("realpath", step2)
-        self.assertIn("prebuilt static", step2)
+        self.assertIn("prebuilt static `x86_64-unknown-linux-musl`", step2)
+        self.assertIn("ELF architecture", step2)
+        self.assertIn("x86-64", step2)
         self.assertIn("verified for `$RESOLVED_SHA`", step2)
         self.assertIn('[ -f "$CONDUCTOR_BIN" ] && [ -r "$CONDUCTOR_BIN" ]', step2)
         self.assertIn('[ -x "$CONDUCTOR_BIN" ]', step2)
@@ -558,6 +560,9 @@ class SetupConductorTests(unittest.TestCase):
         self.assertIn("PILOT_ALLOW_DIRECT_PUBSUB", step5)
         self.assertIn("--allow-direct-pubsub", step5)
         self.assertIn("ALLOW_DIRECT_PUBSUB=0", step5)
+        self.assertIn("solely from the three verified prerequisites", step5)
+        self.assertIn("only when Phase 2 webhook is deployed and installed", step5)
+        self.assertIn("--phase1-only", step5)
 
     def test_setup_conductor_ref_pinning_and_preflight(self):
         skill_path = ROOT / "skills" / "setup-conductor" / "SKILL.md"
@@ -571,6 +576,8 @@ class SetupConductorTests(unittest.TestCase):
         self.assertNotIn('git rev-parse --verify "$REF"', step0)
         self.assertIn("checkout --detach <RESOLVED_SHA>", step0)
         self.assertIn("--build-binary", step0)
+        self.assertIn("x86_64-unknown-linux-musl", step0)
+        self.assertIn("ELF architecture", step0)
         self.assertIn("ALLOW_DIRECT_PUBSUB=0", step0)
         self.assertIn('[ -f "$CONDUCTOR_BIN" ] && [ -r "$CONDUCTOR_BIN" ]', step0)
         self.assertIn("not** copied into Cloud Shell", step0)
