@@ -788,6 +788,10 @@ class SetupConductorTests(unittest.TestCase):
         self.assertIn("--mode existing", step2)
         self.assertNotIn("`--topic` or `--subscription` with `fresh`", step2)
         self.assertIn("gcloud pubsub subscriptions describe", step2)
+        self.assertIn("gcloud pubsub topics get-iam-policy", step2)
+        self.assertIn("leaving the VM's installed `/opt/conductor-pilot/conductor` binary unchanged", step2)
+        self.assertIn("build a static `x86_64-unknown-linux-musl` binary from `$WORK_DIR` at `$RESOLVED_SHA`", step2)
+        self.assertIn("roles/pubsub.publisher` that `ALLOW_DIRECT_PUBSUB=0` will revoke", step2)
         self.assertIn("realpath", step2)
         self.assertIn("prebuilt static `x86_64-unknown-linux-musl`", step2)
         self.assertIn("ELF architecture", step2)
@@ -892,7 +896,11 @@ class SetupConductorTests(unittest.TestCase):
             "_worker.json",
             "agy-tick",
             "cloud attach",
-            "independently defaults to `codex-cloud`",
+            "independently of `PILOT_DEFAULT_REVIEWER`",
+            "harness-aware",
+            "`agy-cloud` when invoked from **Codex**",
+            "--transport github",
+            "override-aware webhook deployment",
         ):
             self.assertIn(required_step4, step4)
         self.assertNotIn('"$CONDUCTOR_BIN" cloud policy --help', step4)
@@ -903,11 +911,10 @@ class SetupConductorTests(unittest.TestCase):
             "configured: false",
             "ask the operator",
             "cloud-platform",
+            "--transport github",
         ):
             self.assertIn(required_step5, step5)
-        self.assertNotIn("--transport github", text)
         self.assertNotIn("default reviewer when invoked from Codex", text)
-        self.assertNotIn("harness-appropriate", text)
 
 
 if __name__ == "__main__":
