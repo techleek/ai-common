@@ -564,24 +564,54 @@ class SetupConductorTests(unittest.TestCase):
         self.assertIn("--build-binary", fresh_block)
         self.assertIn("--conductor-bin", fresh_block)
         self.assertIn("--allow-direct-pubsub", fresh_block)
+        for flag in (
+            "--claude-routine-id",
+            "--agy-agent",
+            "--enable-provider-secrets",
+            "--no-provider-secrets",
+        ):
+            self.assertIn(flag, fresh_block)
 
         self.assertIn("deploy/setup-pilot-pubsub.sh --all", existing_block)
         self.assertIn("TOPIC=", existing_block)
         self.assertIn("SUBSCRIPTION=", existing_block)
         self.assertIn("ALLOW_DIRECT_PUBSUB=0", existing_block)
+        for flag in (
+            "--claude-routine-id",
+            "--agy-agent",
+            "--enable-provider-secrets",
+            "--no-provider-secrets",
+        ):
+            self.assertIn(flag, existing_block)
         self.assertIn("ALLOW_DIRECT_PUBSUB=1", step2)
 
         self.assertIn("deploy/setup-pilot-pubsub.sh --install-vm", upgrade_block)
         self.assertIn('SUBSCRIPTION="$SUBSCRIPTION"', upgrade_block)
         self.assertNotIn('[SUBSCRIPTION="$SUBSCRIPTION"]', upgrade_block)
         self.assertNotIn("TOPIC=", upgrade_block)
+        for flag in (
+            "--claude-routine-id",
+            "--agy-agent",
+            "--enable-provider-secrets",
+            "--no-provider-secrets",
+        ):
+            self.assertNotIn(flag, upgrade_block)
 
         self.assertIn("deploy/setup-pilot-pubsub.sh --phase2", webhook_block)
         self.assertIn("TOPIC=", webhook_block)
         self.assertNotIn("SUBSCRIPTION=", webhook_block)
+        for flag in (
+            "--claude-routine-id",
+            "--agy-agent",
+            "--enable-provider-secrets",
+            "--no-provider-secrets",
+        ):
+            self.assertNotIn(flag, webhook_block)
 
         self.assertIn("Reject `--topic` with `upgrade-vm`", step2)
         self.assertIn("Reject `--subscription` with `webhook`", step2)
+        self.assertIn("Reject `--claude-routine-id`, `--agy-agent`, `--enable-provider-secrets`, and `--no-provider-secrets` with `upgrade-vm`, `webhook`, or `verify`", step2)
+        self.assertIn("--mode existing", step2)
         self.assertNotIn("`--topic` or `--subscription` with `fresh`", step2)
         self.assertIn("gcloud pubsub subscriptions describe", step2)
         self.assertIn("realpath", step2)
@@ -660,6 +690,7 @@ class SetupConductorTests(unittest.TestCase):
         text = skill_path.read_text(encoding="utf-8")
         for required in (
             "auth-pilot-vm.sh",
+            "--allow-deferred-optional",
             "codex login --device-auth",
             "claude setup-token",
             "conductor-gemini-api-key",
@@ -667,11 +698,21 @@ class SetupConductorTests(unittest.TestCase):
             "conductor-claude-oauth-token",
             "--claude-routine-id",
             "--agy-agent",
-            "--transport github",
+            "cloud policy --help",
+            "--claude-routine",
+            "agy-tick",
+            "cloud attach",
+            "/local-review --reviewer agy-cloud",
+            "/address-feedback --pr <URL> --watch",
+            "ALLOWED_ACTORS",
+            "ALLOWED_OWNERS",
             "preflight.claude_cloud",
             "preflight.agy_cloud",
         ):
             self.assertIn(required, text)
+        self.assertNotIn("--transport github", text)
+        self.assertNotIn("default reviewer when invoked from Codex", text)
+        self.assertNotIn("harness-appropriate", text)
 
 
 if __name__ == "__main__":

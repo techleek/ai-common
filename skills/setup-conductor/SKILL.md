@@ -73,6 +73,7 @@ Modes:
      - Reject `--subscription` with `webhook` (`--phase2` deploys the webhook and ensures the topic only).
      - Reject `--allow-direct-pubsub` with `upgrade-vm` or `webhook` (or when `--caller-email` is omitted).
      - Reject `--rotate-secret` or `--allow-vm-reset` with `fresh` (not supported by `deploy/bootstrap-fresh-project.sh`), and reject `--build-binary` or `--phase1-only` with non-`fresh` modes.
+     - Reject `--claude-routine-id`, `--agy-agent`, `--enable-provider-secrets`, and `--no-provider-secrets` with `upgrade-vm`, `webhook`, or `verify` (only `fresh` and `existing` provision Secret Manager containers, VM `cloud-platform` scope, and provider env keys together; direct operators adding or changing providers on an existing VM to use `--mode existing`).
    - **Existing-mode topic-change check**: before previewing `existing` mode (or in Cloud Shell before running live `existing` setup), inspect the resolved `$SUBSCRIPTION` (explicit `--subscription` or default `conductor-pilot-worker`) with `gcloud pubsub subscriptions describe "$SUBSCRIPTION" --project="$PROJECT_ID" --format="value(topic)" --quiet` (passing `--billing-project="$PROJECT_ID"` under token auth). If the subscription already exists and is bound to a topic other than `projects/${PROJECT_ID}/topics/${TOPIC}`, stop before preview and require a new `--subscription` name or a subscription already bound to `$TOPIC` (otherwise live `setup-pilot-pubsub.sh --all` would create `$TOPIC` before aborting on the mismatch).
    - **Binary path resolution & pre-preview validation (all consuming modes: `fresh`, `existing`, `upgrade-vm`)**:
      - Whenever `--conductor-bin <PATH>` is provided (in `fresh`, `existing`, or `upgrade-vm`), resolve it to an absolute path **relative to the invocation directory before switching into a detached worktree or temporary clone** (e.g. `CONDUCTOR_BIN="$(realpath "$CONDUCTOR_BIN")"`), and validate it **before running `--dry-run` or any live command** (`--dry-run` in `deploy/bootstrap-fresh-project.sh` and `deploy/publish-pilot-release.py` tolerates missing binaries, whereas live runs mutate GCP/IAM/VM state before failing to package the binary):
@@ -128,13 +129,14 @@ After explicit user confirmation, run the exact same validated command **without
 ## Step 4 — One-Time Interactive Logins & GitHub App Registration
 
 1. **Coordinator VM Onboarding (`fresh` setups or adding a provider)**:
-   Once `deploy/bootstrap-fresh-project.sh` / `deploy/bootstrap-vm-tools.sh` completes, run the guided onboarding script on `$VM_NAME` (it safely loads allowlisted `PILOT_*`/`CONDUCTOR_*` keys from `/etc/conductor-pilot.env`, checks provider readiness, runs interactive logins, invokes `--preflight`, and restarts `conductor-pilot.service`):
+   Once `deploy/bootstrap-fresh-project.sh` / `deploy/bootstrap-vm-tools.sh` completes, run the guided onboarding script on `$VM_NAME` with `sudo` (it safely loads allowlisted `PILOT_*`/`CONDUCTOR_*` keys from `/etc/conductor-pilot.env`, checks provider readiness, runs interactive logins, invokes `--preflight`, and restarts `conductor-pilot.service`):
    ```bash
    gcloud compute ssh "${VM_NAME}" --project="$PROJECT_ID" --zone="$ZONE" --tunnel-through-iap
-   /opt/conductor-pilot/auth-pilot-vm.sh
+   sudo /opt/conductor-pilot/auth-pilot-vm.sh
    ```
+   - **If `--agy-agent` or `--claude-routine-id` was configured**: either populate the required Secret Manager secret version(s) in item 2 **before** running `sudo /opt/conductor-pilot/auth-pilot-vm.sh` (otherwise preflight fails on the missing key and `auth-pilot-vm.sh` exits before enabling or restarting `conductor-pilot.service`), **or** pass `--allow-deferred-optional` (`sudo /opt/conductor-pilot/auth-pilot-vm.sh --allow-deferred-optional`) to enable and start `conductor-pilot.service` once mandatory checks (`conductor`, `gh`, `codex_cloud`) pass, and then re-run `sudo /opt/conductor-pilot/auth-pilot-vm.sh --check-only` (or `sudo /opt/conductor-pilot/auth-pilot-vm.sh`) after populating the secret versions.
    - `auth-pilot-vm.sh` runs `gh auth login -h github.com -p https -w`, headless `codex login --device-auth` (if ChatGPT prompts for device-code login, enable *Device code authorization for Codex* under ChatGPT Settings → Security, and connect GitHub under your Codex Cloud environment), and optionally `claude auth login`.
-   - Use `/opt/conductor-pilot/auth-pilot-vm.sh --check-only` anytime to inspect readiness without restarting.
+   - Use `sudo /opt/conductor-pilot/auth-pilot-vm.sh --check-only` anytime to inspect readiness without restarting.
    - *(Manual fallback when `auth-pilot-vm.sh` is not installed yet: because `deploy/vm-startup-bootstrap.sh` creates `conductor` without `sudo` privileges, run logins and preflight as `conductor` passing the resolved concrete backend URI `gcs://<BUCKET_NAME>/<GCS_PREFIX>`, default prefix `conductor-pilot`, and `CONDUCTOR_BIN=/opt/conductor-pilot/conductor` directly so `/etc/conductor-pilot.env` remains root-owned mode `0600`, then `exit` back to the original admin shell before enabling the service:)*
      ```bash
      # 1. Open an admin SSH session (or use the GCP Console SSH button)
@@ -152,10 +154,11 @@ After explicit user confirmation, run the exact same validated command **without
      ```
    *(If upgrading an existing authenticated VM via `deploy/install-pilot-vm.sh` or `conductor-pilot-updater.timer`, interactive logins are already persisted and this step is skipped.)*
 2. **Zero-SSH Provider Credentials in Secret Manager (Claude Cloud & Antigravity Managed Agent)**:
-   When `--enable-provider-secrets` is enabled (default on `fresh`, opt-in on `existing`), empty least-privilege secret containers are created with per-secret `roles/secretmanager.secretAccessor` bindings for the VM service account. Add secret versions directly in GCP Secret Manager Console (never paste secret values into chat):
-   - `conductor-gemini-api-key`: Gemini API key for `agy-cloud` Managed Agent push mode (default reviewer when invoked from Codex).
-   - `conductor-claude-routine-token`: Claude Code Cloud Routine API trigger token for unattended `/fire` cold starts.
-   - `conductor-claude-oauth-token`: optional token generated on your laptop via `claude setup-token` for warm `claude -p --cloud` turns without VM SSH login.
+   When `--enable-provider-secrets` is enabled (default on `fresh`, opt-in on `existing`), empty least-privilege secret containers are created with per-secret `roles/secretmanager.secretAccessor` bindings for the VM service account. Before configuring managed push or routine cold starts, verify the installed Conductor CLI's capabilities with `"$CONDUCTOR_BIN" cloud policy --help` (checking for `--agy-agent` / `--claude-routine`). Add secret versions directly in GCP Secret Manager Console (never paste secret values into chat):
+   - `conductor-gemini-api-key`: Gemini API key for `agy-cloud` Managed Agent push mode (requires a Conductor CLI whose `cloud policy --help` supports `--agy-agent`, plus passing `--agy-agent <AGENT>`). On the bundled pull-only CLI, `agy-cloud` uses pull mode via `conductor cloud agy-tick` on an Antigravity host instead.
+   - `conductor-claude-routine-token`: Claude Code Cloud Routine API trigger token for unattended `/fire` cold starts (requires a Conductor CLI whose `cloud policy --help` supports `--claude-routine`, plus passing `--claude-routine-id <ID>`). On the bundled pull-only CLI, warm `claude-cloud` turns use `conductor cloud attach <task> --backend gcs://<BUCKET_NAME>/<GCS_PREFIX> --program <program> --role <role> --session-id <id>` instead.
+   - `conductor-claude-oauth-token`: optional token generated on your laptop via `claude setup-token` for warm `claude -p --cloud` turns without VM SSH login (requires a Claude CLI on the VM whose `claude --cloud --print --output-format json --help` lists all three flags).
+   - Bare `/local-review` (and `/start-review-pilot`) default to `codex-cloud` (or the deployment's `PILOT_DEFAULT_REVIEWER`) regardless of caller harness; request Managed Agent explicitly with `/local-review --reviewer agy-cloud` (including from Codex).
 3. **Personal GitHub App Setup (Phase 2 webhook only)**:
    - **Recommended 1-click flow (handles secret creation/rotation without copying secrets manually)**:
      ```bash
@@ -173,7 +176,10 @@ After explicit user confirmation, run the exact same validated command **without
      - **Events**: `Issue comment`, `Pull request`
      - Install the App onto the target repositories.
 4. **New Client Account Quickstart (Claude Code / Codex — Zero GCP Required)**:
-   Once the coordinator VM and GitHub App webhook are live, **new Claude Code or Codex client accounts need zero `gcloud` setup or GCP IAM**: install the shared skills, authenticate `gh`, and run `/start-review-pilot --watch` (which auto-falls back to `--transport github` and posts `/local-review` with harness-appropriate `--reviewer` defaults).
+   Once the coordinator VM and GitHub App webhook are live, distinguish **switching AI client accounts** from **changing GitHub identity or repository owner**:
+   - **AI client account**: a new Claude Code or Codex client account needs **zero `gcloud` setup or GCP IAM** — just install the shared skills and authenticate `gh`.
+   - **GitHub allowlist prerequisites**: the authenticated `gh` login **must** be allowed in the coordinator's `ALLOWED_ACTORS` (`PILOT_ALLOWED_ACTORS`), and the target repository owner (user or org) **must** be allowed in `ALLOWED_OWNERS` (`PILOT_ALLOWED_REPO_OWNERS`). Both default to the provisioning `--github-user` login, so a different GitHub account or an organization-owned repository requires updating the coordinator allowlists first even when the GitHub App is installed on the repo.
+   - **Trigger via GitHub App webhook directly**: `gh`-only clients should post a PR comment via the webhook (e.g. `gh pr comment <PR> --body "/local-review"`, or `/local-review --reviewer agy-cloud` when Antigravity Managed Agent review is intended, since bare `/local-review` and `/start-review-pilot` default to `codex-cloud` / `PILOT_DEFAULT_REVIEWER` regardless of caller harness) or add the `review-pilot` label, then optionally run `/address-feedback --pr <URL> --watch` locally to handle review rounds.
 
 ## Step 5 — Verify (`--mode verify`)
 
@@ -182,10 +188,7 @@ Confirm the deployment is live and healthy:
 2. Read `${BUCKET}/${GCS_PREFIX}/pilot-status/_updater.json` (when using `--vm-transport gcs`) and `${BUCKET}/${GCS_PREFIX}/pilot-status/_worker.json` from GCS (`updated_at`, `last_pull_ok_at`, `preflight.conductor.ok`, `preflight.gh.ok`, `preflight.codex_cloud.ok`, optional `preflight.claude_cloud` and `preflight.agy_cloud`, `last_error`). Note that unconfigured optional `claude_cloud`/`agy_cloud` containers report `configured: false` without failing `--preflight`.
 3. If Cloud Run webhook is deployed, check `GET <CLOUD_RUN_SERVICE_URL>/health` returns `{"ok": true}` (note that Google Frontend intercepts `/healthz` on `*.run.app`, so always verify `/health`).
 4. Report the ready-to-use PR review triggers:
-   - **GitHub App webhook** (when Phase 2 webhook is deployed and installed): comment `/local-review [--reviewer codex-cloud|claude-cloud|agy-cloud] [--mode hybrid|autonomous]` or add the `review-pilot` label on any PR, or run from zero-GCP client accounts (Claude Code or Codex):
-     ```text
-     /start-review-pilot --transport github --watch
-     ```
+   - **GitHub App webhook** (when Phase 2 webhook is deployed and installed on a repository whose owner is in `ALLOWED_OWNERS` and the caller's `gh` login is in `ALLOWED_ACTORS`): comment `/local-review [--reviewer codex-cloud|claude-cloud|agy-cloud] [--mode hybrid|autonomous]` (e.g. `gh pr comment <PR> --body "/local-review"`, passing `--reviewer agy-cloud` explicitly when intended since bare `/local-review` defaults to `codex-cloud` / `PILOT_DEFAULT_REVIEWER`) or add the `review-pilot` label on any PR, then optionally run `/address-feedback --pr <URL> --watch` locally (zero GCP credentials required on the client).
    - **Direct CLI Pub/Sub publishing** (only offer this command once **all three** prerequisites are verified):
      1. **Publisher IAM**: caller holds verified `roles/pubsub.publisher` on `<TOPIC>` (same-account owner/admin setup, or a cross-account `--caller-email` explicitly provisioned with `--allow-direct-pubsub` / `ALLOW_DIRECT_PUBSUB=1`).
      2. **VM and subscription reads + topic match**: caller can read both the VM (`compute.instances.get`, e.g. `gcloud compute instances describe`) and the subscription (`pubsub.subscriptions.get`, e.g. `gcloud pubsub subscriptions describe`), **and** the subscription named in the current `_worker.json` heartbeat routes from `projects/<PROJECT_ID>/topics/<TOPIC>` (report any topic mismatch instead of offering direct launch), which `/start-review-pilot --transport pubsub` checks before publishing.
