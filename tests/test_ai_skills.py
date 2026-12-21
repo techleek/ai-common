@@ -503,6 +503,180 @@ class StartReviewPilotTests(unittest.TestCase):
         self.assertIn("last_event_id", live_section)
         self.assertIn("${GCS_STATUS_BASE}/${PROGRAM}.json", live_section)
 
+    def test_harness_aware_default_reviewer(self):
+        import re
+
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+
+        self.assertNotIn("${REVIEWER:-codex-cloud}", text)
+        self.assertNotIn("\n- `--reviewer`: `codex-cloud`\n", text)
+        self.assertNotIn("agy-tick --dry-run", text)
+
+        step1_start = text.index("## Step 1: Resolve PR & Program")
+        step1_2_start = text.index("2. Resolve `REVIEWER`", step1_start)
+        step1_3_start = text.index("3. Resolve `--program`:", step1_2_start)
+        step1_2 = text[step1_2_start:step1_3_start]
+
+        # Explicit override + exact harness-to-provider assignments in Step 1.2
+        self.assertIn("If `--reviewer` was passed explicitly, set `REVIEWER` to that value.", step1_2)
+        self.assertRegex(step1_2, r'REVIEWER="agy-cloud"[^\n]*\*\*Codex\*\*')
+        self.assertRegex(
+            step1_2,
+            r'REVIEWER="codex-cloud"[^\n]*\*\*Claude Code\*\*[^\n]*\*\*Antigravity\*\*',
+        )
+
+        # Bound Path B at Path C and verify each review/policy command consumes ${REVIEWER}
+        path_b_start = text.index("### Path B: Local or IAP SSH Transport")
+        path_c_start = text.index("### Path C: Zero-GCP GitHub Trigger", path_b_start)
+        path_b = text[path_b_start:path_c_start]
+
+        status_start = path_b.index("1. **If `--status` was passed**")
+        dry_start = path_b.index("2. **If `--dry-run` was passed**", status_start)
+        live_start = path_b.index("3. **On live launch**:", dry_start)
+        status_section = path_b[status_start:dry_start]
+        dry_section = path_b[dry_start:live_start]
+        live_section = path_b[live_start:]
+
+        # Read-only status omits --poll-agy from the status command; dry-run does not invoke review
+        self.assertIn('"$CONDUCTOR_BIN" cloud status --poll-codex`', status_section)
+        self.assertNotIn('cloud status --poll-codex --poll-agy', status_section)
+        self.assertIn('without invoking `"$CONDUCTOR_BIN" review`', dry_section)
+
+        live_blocks = re.findall(r"```bash\n(.*?)```", live_section, re.S)
+        self.assertTrue(live_blocks, "Missing bash blocks in Path B live launch")
+        live_cmds = [
+            line.strip()
+            for block in live_blocks
+            for line in block.splitlines()
+            if '"$CONDUCTOR_BIN"' in line and not line.strip().startswith("#")
+        ]
+        review_cmds = [c for c in live_cmds if " review " in c]
+        self.assertEqual(len(review_cmds), 2, f"Expected hybrid+autonomous review commands, got {review_cmds}")
+        for cmd in review_cmds:
+            self.assertIn('--reviewer-cloud "${REVIEWER}"', cmd)
+
+        # Pull-mode agy-cloud omits --dispatch only for pull-only agy turns, keeping --dispatch for Codex reviewer turns
+        pull_start = live_section.index("Legacy pull fallback (`agy-tick`):")
+        pull_section = live_section[pull_start:]
+        self.assertIn("refreshed current turn's provider", pull_section)
+        self.assertIn("--read-only --json", pull_section)
+        self.assertIn("omit `--dispatch` **only when the current turn's provider is pull-only `agy-cloud`**", pull_section)
+        self.assertIn("review_pair.turn", pull_section)
+        self.assertIn("autonomous `codex-cloud` reviewer with a pull-only `agy-cloud` author must still pass `--dispatch`", pull_section)
+
+        for tok in (
+            "claude_routine",
+            "CONDUCTOR_CLAUDE_ROUTINE_TOKEN",
+            "cloud attach",
+            "agy_managed_agent",
+            "GEMINI_API_KEY",
+            "previous_interaction_id",
+            "agy-tick --help",
+        ):
+            self.assertIn(tok, text)
+
+    def test_pubsub_agy_worker_readiness_and_blocker(self):
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+
+        # Preflight: agy-cloud readiness gate is nested under live launch, stops before publishing, and does not block --status/--dry-run
+        preflight_start = text.index("### Selected Coordinator Preflight")
+        iap_preflight_start = text.index('- **If `TARGET_HOST == "local"` or `TRANSPORT == "iap"`:**', preflight_start)
+        pubsub_preflight = text[preflight_start:iap_preflight_start]
+        live_preflight_idx = pubsub_preflight.index("  - On live launch:")
+        status_preflight = pubsub_preflight[:live_preflight_idx]
+        live_preflight = pubsub_preflight[live_preflight_idx:]
+
+        self.assertIn("For `--status` or `--dry-run`", status_preflight)
+        self.assertIn("informational only", status_preflight)
+        self.assertNotIn("stop before publishing", status_preflight)
+
+        self.assertIn('    - **If `REVIEWER == "agy-cloud"`', live_preflight)
+        self.assertIn("awaiting_agy_host", live_preflight)
+        self.assertIn("stop before publishing", live_preflight)
+
+        # Path A live polling: awaiting_agy_host is checked alongside last_event_id
+        path_a_start = text.index("### Path A: GCE Pub/Sub + GCS Transport")
+        path_b_start = text.index("### Path B: Local or IAP SSH Transport", path_a_start)
+        path_a = text[path_a_start:path_b_start]
+        path_a_live = path_a[path_a.index("4. **On live launch**:"):]
+        poll_line = next(
+            (line for line in path_a_live.splitlines() if 'last_action == "awaiting_agy_host"' in line),
+            None,
+        )
+        self.assertIsNotNone(poll_line, "Missing awaiting_agy_host blocker check in Path A live polling")
+        self.assertIn("last_event_id", poll_line)
+
+    def test_github_zero_gcp_transport_fallback(self):
+        import re
+
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        self.assertIn("--transport auto|pubsub|iap|github", text)
+
+        # Check explicit --transport github, top-level --transport auto, and GCE --transport auto branches separately
+        step1_4_start = text.index("4. Resolve coordinator host target")
+        step1_5_start = text.index("5. **If `--diagnose` was passed:**", step1_4_start)
+        step1_4 = text[step1_4_start:step1_5_start]
+
+        explicit_gh_start = step1_4.index("- If `--transport github` was explicitly passed:")
+        local_start = step1_4.index("- Else if `--local` or `--vm \"\"` was passed:", explicit_gh_start)
+        explicit_gh_branch = step1_4[explicit_gh_start:local_start]
+
+        top_auto_start = step1_4.index("- Else (`--transport auto`, no host flags):", local_start)
+        init_gce_start = step1_4.index("- Initialize GCE and GCS/Pub/Sub variables", top_auto_start)
+        top_auto_branch = step1_4[top_auto_start:init_gce_start]
+
+        gce_auto_start = step1_4.index("- Under `--transport auto`:", init_gce_start)
+        billing_start = step1_4.index("- **Token-auth `--billing-project` rule**:", gce_auto_start)
+        gce_auto_branch = step1_4[gce_auto_start:billing_start]
+
+        for branch in (explicit_gh_branch, top_auto_branch, gce_auto_branch):
+            self.assertIn('TARGET_HOST="github"', branch)
+            self.assertIn('TRANSPORT="github"', branch)
+            for flag in ("--program", "--codex-env", "--backend", "--conductor-bin"):
+                self.assertIn(flag, branch)
+
+        self.assertIn('TARGET_HOST="gce"', top_auto_branch)
+        self.assertIn('TRANSPORT="iap"', gce_auto_branch)
+        self.assertIn("TERMINATED", gce_auto_branch)
+        self.assertIn('provisionally select `TRANSPORT="iap"`', gce_auto_branch)
+
+        # Mirror test_pubsub_live_launch for Path C: comment command only in live bash
+        path_c_start = text.index("### Path C: Zero-GCP GitHub Trigger")
+        step4_start = text.index("## Step 4: Next Actions & Watch Handoff", path_c_start)
+        path_c = text[path_c_start:step4_start]
+
+        status_start = path_c.index("1. **If `--status` was passed**")
+        dry_start = path_c.index("2. **If `--dry-run` was passed**", status_start)
+        live_start = path_c.index("3. **On live launch**:", dry_start)
+        status_section = path_c[status_start:dry_start]
+        dry_section = path_c[dry_start:live_start]
+        live_section = path_c[live_start:]
+
+        for block in re.findall(r"```bash\n(.*?)```", status_section + "\n" + dry_section, re.S):
+            self.assertNotIn("gh pr comment", block)
+
+        live_blocks = re.findall(r"```bash\n(.*?)```", live_section, re.S)
+        self.assertTrue(live_blocks, "Missing bash block in Path C live launch")
+        live_bash = "\n".join(live_blocks)
+        for tok in (
+            'COMMENT_BODY="/local-review --mode ${MODE:-hybrid} --reviewer ${REVIEWER}"',
+            '--author ${AUTHOR:-codex-cloud}',
+            'gh pr comment "${PR_NUM}" -R "${PR_HOST}/${OWNER_REPO}" --body "${COMMENT_BODY}"',
+        ):
+            self.assertIn(tok, live_bash)
+        self.assertIn("unconfirmed", live_section)
+
+        # Step 4 autonomous mode includes GitHub-only follow-up
+        step4_end = text.index("## Safety Guardrails", step4_start)
+        step4 = text[step4_start:step4_end]
+        auto_start = step4.index("**If `--mode autonomous`:**")
+        auto_section = step4[auto_start:]
+        self.assertIn('TRANSPORT == "github"', auto_section)
+        self.assertIn("--transport github --status", auto_section)
+
 
 class SetupConductorTests(unittest.TestCase):
     def test_setup_conductor_skill_portable_and_safe(self):
