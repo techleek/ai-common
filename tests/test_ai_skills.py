@@ -688,6 +688,11 @@ class SetupConductorTests(unittest.TestCase):
     def test_setup_conductor_multi_provider_account_onboarding(self):
         skill_path = ROOT / "skills" / "setup-conductor" / "SKILL.md"
         text = skill_path.read_text(encoding="utf-8")
+        step4_start = text.index("## Step 4 — One-Time Interactive Logins & GitHub App Registration")
+        step5_start = text.index("## Step 5 — Verify", step4_start)
+        guardrails_start = text.index("## Safety Guardrails", step5_start)
+        step4 = text[step4_start:step5_start]
+        step5 = text[step5_start:guardrails_start]
         for required in (
             "auth-pilot-vm.sh",
             "--allow-deferred-optional",
@@ -698,10 +703,6 @@ class SetupConductorTests(unittest.TestCase):
             "conductor-claude-oauth-token",
             "--claude-routine-id",
             "--agy-agent",
-            "cloud policy --help",
-            "--claude-routine",
-            "agy-tick",
-            "cloud attach",
             "/local-review --reviewer agy-cloud",
             "/address-feedback --pr <URL> --watch",
             "ALLOWED_ACTORS",
@@ -710,6 +711,26 @@ class SetupConductorTests(unittest.TestCase):
             "preflight.agy_cloud",
         ):
             self.assertIn(required, text)
+        for required_step4 in (
+            "/opt/conductor-pilot/conductor cloud policy --help",
+            "`--claude-routine`",
+            "`--agy-agent`",
+            "_worker.json",
+            "agy-tick",
+            "cloud attach",
+            "independently defaults to `codex-cloud`",
+        ):
+            self.assertIn(required_step4, step4)
+        self.assertNotIn('"$CONDUCTOR_BIN" cloud policy --help', step4)
+        self.assertNotIn("Bare `/local-review` (and `/start-review-pilot`)", text)
+        for required_step5 in (
+            "standalone `--mode verify`",
+            "gcloud secrets list",
+            "configured: false",
+            "ask the operator",
+            "cloud-platform",
+        ):
+            self.assertIn(required_step5, step5)
         self.assertNotIn("--transport github", text)
         self.assertNotIn("default reviewer when invoked from Codex", text)
         self.assertNotIn("harness-appropriate", text)
