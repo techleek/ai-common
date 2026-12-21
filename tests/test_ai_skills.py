@@ -559,7 +559,8 @@ class StartReviewPilotTests(unittest.TestCase):
         # Pull-mode agy-cloud omits --dispatch only for pull-only agy turns, keeping --dispatch for Codex reviewer turns
         pull_start = live_section.index("Legacy pull fallback (`agy-tick`):")
         pull_section = live_section[pull_start:]
-        self.assertIn("current turn's provider", pull_section)
+        self.assertIn("refreshed current turn's provider", pull_section)
+        self.assertIn("--read-only --json", pull_section)
         self.assertIn("omit `--dispatch` **only when the current turn's provider is pull-only `agy-cloud`**", pull_section)
         self.assertIn("review_pair.turn", pull_section)
         self.assertIn("autonomous `codex-cloud` reviewer with a pull-only `agy-cloud` author must still pass `--dispatch`", pull_section)
