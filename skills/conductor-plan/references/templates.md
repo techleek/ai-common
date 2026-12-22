@@ -81,14 +81,18 @@ Valid `severity` values: `low`, `medium`, `high`, `critical`.
 
 ### Checklist Form
 
+*Note:* Conductor's Markdown parser stores every indented bullet (`  - ...`) under a checklist task as an `acceptance_criteria` item (stripping an optional `AC:` prefix). Use **`PlanProposal` JSON** when you need separate `description` and `acceptance_criteria` fields.
+
 ```markdown
 ## Milestone: M1 - Core Implementation (target: 2026-12-31)
 
 - [ ] [T-001] Define data model and validation (agent:coder/codex) [P0] [est:4h]
+  - AC: Out of scope: CLI wiring and UI
   - AC: Schema serializes/deserializes backward-compatibly
   - AC: Unit tests cover invalid input rejection
 - [ ] [T-002] Wire CLI command and integration tests (pool:backend) [P1] [est:4h] (depends: T-001)
-  - AC: CLI exits 0 on valid input and non-zero on invalid input
+  - AC: Out of scope: deployment scripts
+  - AC: CLI exits 0 on valid input and non-zero with clear error on invalid input
   - AC: Integration tests pass
 ```
 
@@ -96,13 +100,15 @@ Valid `severity` values: `low`, `medium`, `high`, `critical`.
 
 Supported column headers (case-insensitive): `ID` / `Task` / `Task ID`, `Title` / `Summary` / `Name`, `Owner` / `Assignee`, `Priority` / `Pri`, `Est*` / `Hours`, `Depend*` / `Deps`, `Milestone` / `MS`, `Description` / `Desc`.
 
+Tables have no dedicated `acceptance_criteria` column, so put scope boundaries and observable outcomes inside `Description` — or use **Checklist Form** / **`PlanProposal` JSON** whenever structured `acceptance_criteria` arrays are required.
+
 ```markdown
 ## Milestone: M1 - Core Implementation (target: 2026-12-31)
 
 | ID | Title | Owner | Priority | Est | Depends | Description |
 | --- | --- | --- | --- | --- | --- | --- |
-| T-001 | Define data model and validation | agent:coder/codex | P0 | 4h | - | Schema structs and unit tests |
-| T-002 | Wire CLI command and tests | pool:backend | P1 | 4h | T-001 | CLI flags and integration tests |
+| T-001 | Define data model and validation | agent:coder/codex | P0 | 4h | - | In scope: schema structs and unit tests. Out of scope: CLI/UI. Done when: backward-compatible serde and invalid-input tests pass. |
+| T-002 | Wire CLI command and tests | pool:backend | P1 | 4h | T-001 | In scope: CLI flags and integration tests. Out of scope: deploy scripts. Done when: exit code 0 on valid input, non-zero on invalid input, and integration tests pass. |
 ```
 
 ## 3. Task Decomposition Quality Rubric

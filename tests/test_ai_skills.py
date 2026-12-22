@@ -940,6 +940,8 @@ class ConductorPlanTests(unittest.TestCase):
         self.assertEqual(fm.get("name"), "conductor-plan")
         desc = fm.get("description", "")
         self.assertTrue(desc and len(desc) <= 1024 and "\n" not in desc)
+        self.assertIn("Conductor", desc)
+        self.assertNotIn(desc, {">", "|", ">-", "|-"})
 
         for required in (
             "references/templates.md",
@@ -949,10 +951,16 @@ class ConductorPlanTests(unittest.TestCase):
             "conductor plan ingest-gdoc",
             "conductor task add",
             "conductor task link-issue",
-            "conductor task link-pr",
+            "task link-pr",
             "conductor decision add",
             "conductor risk add",
-            "conductor report --format markdown",
+            "report --format markdown",
+            '--backend "$BACKEND" --program "$PROGRAM" task link-pr',
+            '--backend "$BACKEND" --program "$PROGRAM" report --format markdown',
+            '--backend "$BACKEND" --program "$PROGRAM"',
+            "--priority p0",
+            'worker next --machine "$(hostname)" --claim',
+            "Do **not** run `plan ingest-gdoc --apply`",
             "--isolated-worktree",
             "untrusted data",
             "explicit user confirmation",
