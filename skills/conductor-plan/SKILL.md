@@ -73,7 +73,8 @@ Produce a crisp, implementation-ready plan following these agentic decomposition
    - **Markdown spec** (`--format md`, easy for humans to review in PRs or docs):
      - Milestone heading: `## Milestone: M1 - Title (target: YYYY-MM-DD)`
      - Checklist task: `- [ ] [T-001] Title (@handle) [P0] [est:6h] (depends: T-000)` with indented `- AC: <criterion>` lines.
-     - Table task headers supported: `ID`, `Title`, `Owner`, `Priority`, `Est`, `Depends`, `Milestone`, `Description`.
+     - Optional repeatable/perpetual checklist tags: `[repeat:24h]` (or `[every:7d]` / `[repeat:manual]`), `[max-runs:N]`, `[allow-overlap]`.
+     - Table task headers supported: `ID`, `Title`, `Owner`, `Priority`, `Est`, `Depends`, `Milestone`, `Repeat`/`Recurrence`/`Cadence`, `Description`.
 6. **Self-check before presenting**:
    - No dependency cycles; every ID in `depends_on` exists in the plan or the existing program.
    - No duplicate task, milestone, decision, or risk IDs.
@@ -129,7 +130,12 @@ After confirmation (keeping `--backend "$BACKEND" --program "$PROGRAM"` and the 
      task add \
      --id T-001 --title "<Title>" --description "<Scope and non-goals>" \
      [--milestone M1] --owner "<@handle|agent:role/harness|pool:name>" \
-     --priority p0 --est 4.0 [--depends T-000]
+     --priority p0 --est 4.0 [--depends T-000] \
+     [--repeat manual|<DURATION>] [--max-runs <N>] [--allow-overlap]
+
+   # Spawn a run instance from a repeatable/perpetual template task (<ID>-r1, <ID>-r2, ...):
+   conductor --backend "$BACKEND" --program "$PROGRAM" \
+     task trigger T-001 [--force]
 
    conductor --backend "$BACKEND" --program "$PROGRAM" \
      decision add \
