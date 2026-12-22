@@ -928,5 +928,85 @@ class SetupConductorTests(unittest.TestCase):
         self.assertNotIn("default reviewer when invoked from Codex", text)
 
 
+class ConductorPlanTests(unittest.TestCase):
+    def test_conductor_plan_skill_valid_and_no_leaks(self):
+        skill_dir = ROOT / "skills" / "conductor-plan"
+        self.assertEqual(ai.validate_skill(skill_dir), [])
+        for path in skill_dir.rglob("*"):
+            self.assertFalse(path.is_symlink(), f"Unexpected symlink in skill: {path}")
+
+        text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+        fm = ai.parse_frontmatter(text)
+        self.assertEqual(fm.get("name"), "conductor-plan")
+        desc = fm.get("description", "")
+        self.assertTrue(desc and len(desc) <= 1024 and "\n" not in desc)
+
+        for required in (
+            "references/templates.md",
+            "conductor init",
+            "conductor plan apply",
+            "conductor plan prompt --gdoc",
+            "conductor plan ingest-gdoc",
+            "conductor task add",
+            "conductor task link-issue",
+            "conductor task link-pr",
+            "conductor decision add",
+            "conductor risk add",
+            "conductor report --format markdown",
+            "--isolated-worktree",
+            "untrusted data",
+            "explicit user confirmation",
+            "gh issue create",
+            "`PlanProposal` JSON",
+            "## Milestone: M1 - Title (target: YYYY-MM-DD)",
+        ):
+            self.assertIn(required, text)
+
+        templates_text = (skill_dir / "references" / "templates.md").read_text(encoding="utf-8")
+        for combined_text in (text, templates_text):
+            for leaked in (
+                "gen-lang-client-0753495309",
+                "732574360806",
+                "techleek.io@gmail.com",
+                "theguildiator",
+                "techleek",
+            ):
+                self.assertNotIn(leaked, combined_text)
+
+    def test_conductor_plan_json_template_is_valid_acyclic_proposal(self):
+        tpl_path = ROOT / "skills" / "conductor-plan" / "references" / "templates.md"
+        text = tpl_path.read_text(encoding="utf-8")
+        match = re.search(r"```json\n(.*?)```", text, re.S)
+        self.assertIsNotNone(match, "Expected a ```json template block")
+        proposal = json.loads(match.group(1))
+        for key in ("milestones", "tasks", "decisions", "risks"):
+            self.assertIsInstance(proposal.get(key), list)
+            self.assertTrue(proposal[key], f"Expected non-empty {key} in template")
+
+        task_ids = {t["id"] for t in proposal["tasks"]}
+        self.assertEqual(len(task_ids), len(proposal["tasks"]))
+        deps = {}
+        for task in proposal["tasks"]:
+            self.assertTrue(task.get("acceptance_criteria"))
+            self.assertIn(task.get("priority"), {"P0", "P1", "P2", "P3"})
+            self.assertIn(task["owner"].get("type"), {"human", "agent", "team_pool"})
+            for dep in task.get("depends_on", []):
+                self.assertIn(dep, task_ids)
+            deps[task["id"]] = set(task.get("depends_on", []))
+
+        # Verify template DAG is acyclic via Kahn's algorithm
+        ready = [tid for tid, d in deps.items() if not d]
+        visited = set()
+        while ready:
+            cur = ready.pop()
+            visited.add(cur)
+            for tid, d in deps.items():
+                if cur in d:
+                    d.remove(cur)
+                    if not d and tid not in visited:
+                        ready.append(tid)
+        self.assertEqual(visited, task_ids)
+
+
 if __name__ == "__main__":
     unittest.main()
