@@ -722,9 +722,15 @@ class SetupConductorTests(unittest.TestCase):
 
         skill_path = ROOT / "skills" / "setup-conductor" / "SKILL.md"
         text = skill_path.read_text(encoding="utf-8")
-        step2_start = text.index("## Step 2 — Mandatory Dry-Run Preview & Confirmation Gate")
+        step1_start = text.index("## Step 1 — Inspect Target State")
+        step2_start = text.index("## Step 2 — Mandatory Dry-Run Preview & Confirmation Gate", step1_start)
         step3_start = text.index("## Step 3 — Execute Live Setup", step2_start)
+        step1 = text[step1_start:step2_start]
         step2 = text[step2_start:step3_start]
+        self.assertIn(
+            'gcloud pubsub topics get-iam-policy "$TOPIC" --project="$PROJECT_ID" --format="json" --quiet',
+            step1,
+        )
         blocks = re.findall(r"```bash\n(.*?)```", step2, re.S)
         self.assertEqual(len(blocks), 4, "Expected 4 Step 2 preview bash blocks")
         for idx, block in enumerate(blocks):
@@ -788,6 +794,10 @@ class SetupConductorTests(unittest.TestCase):
         self.assertIn("--mode existing", step2)
         self.assertNotIn("`--topic` or `--subscription` with `fresh`", step2)
         self.assertIn("gcloud pubsub subscriptions describe", step2)
+        self.assertIn("gcloud pubsub topics get-iam-policy", step2)
+        self.assertIn("leaving the VM's installed `/opt/conductor-pilot/conductor` binary unchanged", step2)
+        self.assertIn("build a static `x86_64-unknown-linux-musl` binary from `$WORK_DIR` at `$RESOLVED_SHA`", step2)
+        self.assertIn("roles/pubsub.publisher` that `ALLOW_DIRECT_PUBSUB=0` will revoke", step2)
         self.assertIn("realpath", step2)
         self.assertIn("prebuilt static `x86_64-unknown-linux-musl`", step2)
         self.assertIn("ELF architecture", step2)
@@ -821,6 +831,11 @@ class SetupConductorTests(unittest.TestCase):
         self.assertIn("existing topic-level", step5)
         self.assertIn("only when Phase 2 webhook is deployed and installed", step5)
         self.assertIn("--phase1-only", step5)
+        self.assertIn("When local IAM inspection is unavailable (including Cloud Shell Handoff Mode)", step2)
+        self.assertIn("NOT_FOUND", step2)
+        self.assertIn("PERMISSION_DENIED", step2)
+        self.assertIn("starts `/address-feedback --watch` automatically in `hybrid` mode", step5)
+        self.assertIn("For manual hybrid triggers without the launcher", step5)
 
     def test_setup_conductor_ref_pinning_and_preflight(self):
         skill_path = ROOT / "skills" / "setup-conductor" / "SKILL.md"
@@ -892,7 +907,11 @@ class SetupConductorTests(unittest.TestCase):
             "_worker.json",
             "agy-tick",
             "cloud attach",
-            "independently defaults to `codex-cloud`",
+            "independently of `PILOT_DEFAULT_REVIEWER`",
+            "harness-aware",
+            "`agy-cloud` when invoked from **Codex**",
+            "--transport github",
+            "override-aware webhook deployment",
         ):
             self.assertIn(required_step4, step4)
         self.assertNotIn('"$CONDUCTOR_BIN" cloud policy --help', step4)
@@ -903,11 +922,10 @@ class SetupConductorTests(unittest.TestCase):
             "configured: false",
             "ask the operator",
             "cloud-platform",
+            "--transport github",
         ):
             self.assertIn(required_step5, step5)
-        self.assertNotIn("--transport github", text)
         self.assertNotIn("default reviewer when invoked from Codex", text)
-        self.assertNotIn("harness-appropriate", text)
 
 
 if __name__ == "__main__":
