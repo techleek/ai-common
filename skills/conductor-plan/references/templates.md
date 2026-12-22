@@ -77,6 +77,10 @@ Valid `owner` JSON variants:
 Valid `priority` values: `P0`, `P1`, `P2`, `P3`.
 Valid `severity` values: `low`, `medium`, `high`, `critical`.
 
+Optional `recurrence` object on a task (turns the task into a repeatable/perpetual template that stays active and spawns child run instances `<ID>-r1`, `<ID>-r2`, …):
+- Manual trigger: `"recurrence": { "mode": "manual", "max_runs": null, "skip_if_active": true }`
+- Fixed interval: `"recurrence": { "mode": "interval", "interval": "24h", "max_runs": 12, "skip_if_active": true }` (also accepts `interval_seconds` integer; durations support `s`, `m`, `h`, `d`, `w`).
+
 ## 2. Markdown Spec Template
 
 ### Checklist Form
@@ -94,21 +98,26 @@ Valid `severity` values: `low`, `medium`, `high`, `critical`.
   - AC: Out of scope: deployment scripts
   - AC: CLI exits 0 on valid input and non-zero with clear error on invalid input
   - AC: Integration tests pass
+- [ ] [T-003] Weekly dependency & security audit (agent:ops/codex) [P2] [est:2h] (depends: T-002) [repeat:7d]
+  - AC: Open PR with findings or confirm zero issues
 ```
+
+*(Optional checklist recurrence tags: `[repeat:manual]` or `[repeat:<DUR>]` / `[every:<DUR>]`, `[max-runs:N]`, `[allow-overlap]`.)*
 
 ### Table Form
 
-Supported column headers (case-insensitive): `ID` / `Task` / `Task ID`, `Title` / `Summary` / `Name`, `Owner` / `Assignee`, `Priority` / `Pri`, `Est*` / `Hours`, `Depend*` / `Deps`, `Milestone` / `MS`, `Description` / `Desc`.
+Supported column headers (case-insensitive): `ID` / `Task` / `Task ID`, `Title` / `Summary` / `Name`, `Owner` / `Assignee`, `Priority` / `Pri`, `Est*` / `Hours`, `Depend*` / `Deps`, `Milestone` / `MS`, `Repeat` / `Recurrence` / `Cadence`, `Description` / `Desc`.
 
 Tables have no dedicated `acceptance_criteria` column, so put scope boundaries and observable outcomes inside `Description` — or use **Checklist Form** / **`PlanProposal` JSON** whenever structured `acceptance_criteria` arrays are required.
 
 ```markdown
 ## Milestone: M1 - Core Implementation (target: 2026-12-31)
 
-| ID | Title | Owner | Priority | Est | Depends | Description |
-| --- | --- | --- | --- | --- | --- | --- |
-| T-001 | Define data model and validation | agent:coder/codex | P0 | 4h | - | In scope: schema structs and unit tests. Out of scope: CLI/UI. Done when: backward-compatible serde and invalid-input tests pass. |
-| T-002 | Wire CLI command and tests | pool:backend | P1 | 4h | T-001 | In scope: CLI flags and integration tests. Out of scope: deploy scripts. Done when: exit code 0 on valid input, non-zero on invalid input, and integration tests pass. |
+| ID | Title | Owner | Priority | Est | Depends | Repeat | Description |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| T-001 | Define data model and validation | agent:coder/codex | P0 | 4h | - | - | In scope: schema structs and unit tests. Out of scope: CLI/UI. Done when: backward-compatible serde and invalid-input tests pass. |
+| T-002 | Wire CLI command and tests | pool:backend | P1 | 4h | T-001 | - | In scope: CLI flags and integration tests. Out of scope: deploy scripts. Done when: exit code 0 on valid input, non-zero on invalid input, and integration tests pass. |
+| T-003 | Weekly dependency audit | agent:ops/codex | P2 | 2h | T-002 | 7d | Recurring template spawning `<ID>-rN` run tasks once per week when no prior run is active. |
 ```
 
 ## 3. Task Decomposition Quality Rubric
