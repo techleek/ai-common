@@ -722,9 +722,15 @@ class SetupConductorTests(unittest.TestCase):
 
         skill_path = ROOT / "skills" / "setup-conductor" / "SKILL.md"
         text = skill_path.read_text(encoding="utf-8")
-        step2_start = text.index("## Step 2 — Mandatory Dry-Run Preview & Confirmation Gate")
+        step1_start = text.index("## Step 1 — Inspect Target State")
+        step2_start = text.index("## Step 2 — Mandatory Dry-Run Preview & Confirmation Gate", step1_start)
         step3_start = text.index("## Step 3 — Execute Live Setup", step2_start)
+        step1 = text[step1_start:step2_start]
         step2 = text[step2_start:step3_start]
+        self.assertIn(
+            'gcloud pubsub topics get-iam-policy "$TOPIC" --project="$PROJECT_ID" --format="json" --quiet',
+            step1,
+        )
         blocks = re.findall(r"```bash\n(.*?)```", step2, re.S)
         self.assertEqual(len(blocks), 4, "Expected 4 Step 2 preview bash blocks")
         for idx, block in enumerate(blocks):
@@ -825,6 +831,11 @@ class SetupConductorTests(unittest.TestCase):
         self.assertIn("existing topic-level", step5)
         self.assertIn("only when Phase 2 webhook is deployed and installed", step5)
         self.assertIn("--phase1-only", step5)
+        self.assertIn("When local IAM inspection is unavailable (including Cloud Shell Handoff Mode)", step2)
+        self.assertIn("NOT_FOUND", step2)
+        self.assertIn("PERMISSION_DENIED", step2)
+        self.assertIn("starts `/address-feedback --watch` automatically in `hybrid` mode", step5)
+        self.assertIn("For manual hybrid triggers without the launcher", step5)
 
     def test_setup_conductor_ref_pinning_and_preflight(self):
         skill_path = ROOT / "skills" / "setup-conductor" / "SKILL.md"
