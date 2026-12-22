@@ -1015,6 +1015,26 @@ class ConductorPlanTests(unittest.TestCase):
                         ready.append(tid)
         self.assertEqual(visited, task_ids)
 
+    def test_conductor_plan_apply_targets(self):
+        text = (ROOT / "skills" / "conductor-plan" / "SKILL.md").read_text(encoding="utf-8")
+        # F7: destination confirmation and guardrails must cover CONDUCTOR_GCP_FALLBACK
+        self.assertIn("CONDUCTOR_GCP_FALLBACK", text)
+        self.assertIn("unset CONDUCTOR_GCP_FALLBACK", text)
+        self.assertIn("--gcp-fallback", text)
+
+        # F9: join shell continuation lines across fenced bash blocks and verify both `plan apply` examples
+        apply_cmds = []
+        for block in re.findall(r"```bash\n(.*?)```", text, re.S):
+            joined = re.sub(r"\\\n\s*", " ", block)
+            for line in joined.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("conductor ") and "plan apply" in stripped:
+                    apply_cmds.append(stripped)
+        self.assertEqual(len(apply_cmds), 2, f"Expected 2 plan apply commands, got: {apply_cmds}")
+        for cmd in apply_cmds:
+            self.assertIn('--backend "$BACKEND"', cmd)
+            self.assertIn('--program "$PROGRAM"', cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
