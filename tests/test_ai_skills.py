@@ -414,11 +414,12 @@ class StartReviewPilotTests(unittest.TestCase):
             for line in block.splitlines()
             if '"$CONDUCTOR_BIN"' in line and not line.strip().startswith("#")
         ]
-        self.assertEqual(len(conductor_lines), 4, f"Expected 4 read-only Conductor commands, got {conductor_lines}")
+        self.assertEqual(len(conductor_lines), 5, f"Expected 5 read-only Conductor commands, got {conductor_lines}")
         allowed = (
             '"$CONDUCTOR_BIN" --json task list',
             '"$CONDUCTOR_BIN" --json task show <TASK>',
             '"$CONDUCTOR_BIN" --json cloud status --poll-codex',
+            '"$CONDUCTOR_BIN" --json cloud quota status',
             '"$CONDUCTOR_BIN" --json report --format json',
         )
         self.assertCountEqual(conductor_lines, allowed)
