@@ -47,6 +47,11 @@ NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 HTTP_STATUS_RE = re.compile(r"^HTTP/\S+\s+(\d{3})")
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 VALID_AUTHOR_ACTIONS = {"fixed", "disagree", "wontfix", "needs_user"}
+SHIP_VERDICT_ALIASES = frozenset({"ship", "ship_it", "approve", "approved", "lgtm"})
+NEEDS_HUMAN_VERDICT_ALIASES = frozenset({"needs_human"})
+_VERDICT_LEAD_TRIM = " \t\r\n\"'`\u201c\u201d\u2018\u2019*_\u2705\u2714\u2713\u2611\U0001f44d\U0001f680\ufe0f\u200d\ufffd"
+_VERDICT_TRAIL_TRIM = _VERDICT_LEAD_TRIM + ".!,;:"
+_VERDICT_SEP_RE = re.compile(r"[\s_-]+")
 COMMENT_LIMIT = 64000
 
 
@@ -608,6 +613,22 @@ def author_matches_review(author_entry: dict[str, Any], review_entry: dict[str, 
     return in_reply_rev == rev and in_reply_cid == int(review_entry["comment_id"])
 
 
+def normalize_review_verdict(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if not text:
+        return ""
+    stripped = text.lstrip(_VERDICT_LEAD_TRIM).rstrip(_VERDICT_TRAIL_TRIM)
+    if stripped:
+        token = _VERDICT_SEP_RE.sub("_", stripped.lower())
+        if token in SHIP_VERDICT_ALIASES:
+            return "ship"
+        if token in NEEDS_HUMAN_VERDICT_ALIASES:
+            return "needs_human"
+    return text.lower()
+
+
 def compute_turn(
     pr_state: str,
     latest_review: dict[str, Any] | None,
@@ -631,7 +652,7 @@ def compute_turn(
     rev_turn = str(payload.get("turn") or "").lower()
     if rev_turn in ("author", "done", "human", "reviewer"):
         return rev_turn
-    verdict = str(payload.get("verdict") or "").lower()
+    verdict = normalize_review_verdict(payload.get("verdict"))
     if verdict == "ship":
         return "done"
     if verdict == "needs_human":
@@ -686,6 +707,11 @@ def analyze_comments(
                     untrusted_skipped += 1
                     print(f"warning: ignoring unauthorized review verdict comment {cid} from {login}", file=sys.stderr)
                 else:
+                    raw_verdict = payload.get("verdict")
+                    if isinstance(raw_verdict, str):
+                        norm_verdict = normalize_review_verdict(raw_verdict)
+                        if norm_verdict in ("ship", "needs_human") and raw_verdict != norm_verdict:
+                            payload = {**payload, "verdict": norm_verdict}
                     latest_review = {**meta, "payload": payload}
                     latest_author = None
                     latest_trigger = None
@@ -778,13 +804,18 @@ def cmd_post_review(a: argparse.Namespace) -> int:
     host, repo, number = resolve_pr_target(a.pr, a.repo, hostname=getattr(a, "hostname", None))
     op_id = uuid.uuid4().hex[:12]
     payload = {**state, "op_id": op_id}
+    raw_verdict = payload.get("verdict")
+    if isinstance(raw_verdict, str):
+        norm_verdict = normalize_review_verdict(raw_verdict)
+        if norm_verdict in ("ship", "needs_human") and raw_verdict != norm_verdict:
+            payload["verdict"] = norm_verdict
     body = compose_comment(report_text, "review", payload)
     resp = post_comment_idempotent(repo, number, body, op_id, hostname=host)
     _write_or_print({
         "comment_id": resp["id"],
         "html_url": resp.get("html_url", ""),
         "rev": state["rev"],
-        "verdict": state["verdict"],
+        "verdict": payload["verdict"],
         "turn": state["turn"],
     }, None)
     return 0
@@ -949,7 +980,7 @@ def _eval_wait_review(
         analyzed["latest_trigger"],
         cached_pr["head_sha"],
     )
-    verdict = str(payload.get("verdict") or "").lower()
+    verdict = normalize_review_verdict(payload.get("verdict"))
     reviewed_sha = str(payload.get("head_sha") or "")
     sha_moved = bool(reviewed_sha and cached_pr["head_sha"] and reviewed_sha != cached_pr["head_sha"])
     if turn == "author":
