@@ -1175,6 +1175,87 @@ class GhBridgeTest(unittest.TestCase):
             a = mod.build_parser().parse_args(["wait", "--pr", "o/r#9", "--for", "review"])
             self.assertEqual(a.timeout, 3300.0, path)
 
+    def test_ship_verdict_aliases_normalized_and_negative_cases_preserved(self):
+        for raw in ("ship", "SHIP", "APPROVE", "APPROVED", "APPROVE✅", "APPROVE\ufffd", "LGTM!", "ship-it", "ship it"):
+            self.assertEqual(gh_bridge.normalize_review_verdict(raw), "ship", raw)
+        for raw in ("needs_human", "needs human", "NEEDS-HUMAN"):
+            self.assertEqual(gh_bridge.normalize_review_verdict(raw), "needs_human", raw)
+        for raw in ("do not approve", "not approved", "approve with comments", "conditional approve", "fix first", "needs_fixes", ""):
+            self.assertNotEqual(gh_bridge.normalize_review_verdict(raw), "ship", raw)
+
+        # Trusted review envelope with APPROVE and omitted turn terminates wait with exit 3
+        for raw_verdict in ("APPROVE", "APPROVE\ufffd", "APPROVED", "LGTM"):
+            env = gh_bridge.encode_envelope(
+                "review",
+                {"head_sha": "sha1", "cycle": 1, "verdict": raw_verdict, "findings": []},
+            )
+            comments = [
+                {
+                    "id": 200,
+                    "user": {"login": "reviewer"},
+                    "author_association": "OWNER",
+                    "created_at": "2026-12-24T00:00:00Z",
+                    "html_url": "https://github.com/o/r/pull/1#issuecomment-200",
+                    "body": f"**{raw_verdict}**\n\n{env}",
+                }
+            ]
+            analyzed = gh_bridge.analyze_comments(
+                comments, pr_author="dev", viewer="dev", allow_users=set(), strict_users=False
+            )
+            self.assertEqual(analyzed["latest_review"]["payload"]["verdict"], "ship", raw_verdict)
+            turn = gh_bridge.compute_turn("OPEN", analyzed["latest_review"], None, None, "sha1")
+            self.assertEqual(turn, "done", raw_verdict)
+            res = gh_bridge._eval_wait_review(
+                100, {"state": "OPEN", "head_sha": "sha1"}, analyzed
+            )
+            self.assertIsNotNone(res, raw_verdict)
+            rc, ev, cid = res
+            self.assertEqual(rc, 3, raw_verdict)
+            self.assertEqual(ev["event"], "terminal", raw_verdict)
+            self.assertEqual(ev["verdict"], "ship", raw_verdict)
+            self.assertEqual(cid, 200)
+
+        # Qualified/negated approval phrasing must NOT become ship
+        neg_env = gh_bridge.encode_envelope(
+            "review",
+            {"head_sha": "sha1", "cycle": 1, "verdict": "do not approve", "findings": []},
+        )
+        neg_comments = [
+            {
+                "id": 201,
+                "user": {"login": "reviewer"},
+                "author_association": "OWNER",
+                "body": neg_env,
+            }
+        ]
+        neg_analyzed = gh_bridge.analyze_comments(
+            neg_comments, pr_author="dev", viewer="dev", allow_users=set(), strict_users=False
+        )
+        self.assertEqual(
+            gh_bridge.compute_turn("OPEN", neg_analyzed["latest_review"], None, None, "sha1"),
+            "author",
+        )
+        rc, ev, _ = gh_bridge._eval_wait_review(
+            100, {"state": "OPEN", "head_sha": "sha1"}, neg_analyzed
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(ev["event"], "review_ready")
+
+        # Untrusted commenter with APPROVE is still ignored
+        untrusted_env = gh_bridge.encode_envelope(
+            "review",
+            {"head_sha": "sha1", "cycle": 1, "verdict": "APPROVE", "findings": []},
+        )
+        untrusted_analyzed = gh_bridge.analyze_comments(
+            [{"id": 202, "user": {"login": "stranger"}, "author_association": "NONE", "body": untrusted_env}],
+            pr_author="dev",
+            viewer="dev",
+            allow_users=set(),
+            strict_users=False,
+        )
+        self.assertIsNone(untrusted_analyzed["latest_review"])
+        self.assertEqual(untrusted_analyzed["untrusted_skipped"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
