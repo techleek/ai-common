@@ -49,7 +49,8 @@ TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 VALID_AUTHOR_ACTIONS = {"fixed", "disagree", "wontfix", "needs_user"}
 SHIP_VERDICT_ALIASES = frozenset({"ship", "ship_it", "approve", "approved", "lgtm"})
 NEEDS_HUMAN_VERDICT_ALIASES = frozenset({"needs_human"})
-_VERDICT_EDGE_RE = re.compile(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$")
+_VERDICT_LEAD_TRIM = " \t\r\n\"'`\u201c\u201d\u2018\u2019*_\u2705\u2714\u2713\u2611\U0001f44d\U0001f680\ufe0f\u200d\ufffd"
+_VERDICT_TRAIL_TRIM = _VERDICT_LEAD_TRIM + ".!,;:"
 _VERDICT_SEP_RE = re.compile(r"[\s_-]+")
 COMMENT_LIMIT = 64000
 
@@ -613,10 +614,12 @@ def author_matches_review(author_entry: dict[str, Any], review_entry: dict[str, 
 
 
 def normalize_review_verdict(raw: Any) -> str:
-    text = str(raw or "").strip()
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
     if not text:
         return ""
-    stripped = _VERDICT_EDGE_RE.sub("", text)
+    stripped = text.lstrip(_VERDICT_LEAD_TRIM).rstrip(_VERDICT_TRAIL_TRIM)
     if stripped:
         token = _VERDICT_SEP_RE.sub("_", stripped.lower())
         if token in SHIP_VERDICT_ALIASES:

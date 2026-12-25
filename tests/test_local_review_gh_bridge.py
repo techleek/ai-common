@@ -1215,31 +1215,42 @@ class GhBridgeTest(unittest.TestCase):
             self.assertEqual(ev["verdict"], "ship", raw_verdict)
             self.assertEqual(cid, 200)
 
-        # Qualified/negated approval phrasing must NOT become ship
-        neg_env = gh_bridge.encode_envelope(
-            "review",
-            {"head_sha": "sha1", "cycle": 1, "verdict": "do not approve", "findings": []},
-        )
-        neg_comments = [
-            {
-                "id": 201,
-                "user": {"login": "reviewer"},
-                "author_association": "OWNER",
-                "body": neg_env,
-            }
-        ]
-        neg_analyzed = gh_bridge.analyze_comments(
-            neg_comments, pr_author="dev", viewer="dev", allow_users=set(), strict_users=False
-        )
-        self.assertEqual(
-            gh_bridge.compute_turn("OPEN", neg_analyzed["latest_review"], None, None, "sha1"),
-            "author",
-        )
-        rc, ev, _ = gh_bridge._eval_wait_review(
-            100, {"state": "OPEN", "head_sha": "sha1"}, neg_analyzed
-        )
-        self.assertEqual(rc, 0)
-        self.assertEqual(ev["event"], "review_ready")
+        # Qualified/negated approval phrasing, Unicode/symbol negations, and non-string values must NOT become ship
+        for bad_verdict in (
+            "do not approve",
+            "不要 ship",
+            "❌ APPROVE",
+            "APPROVE ❌",
+            "!APPROVE",
+            ["approve"],
+            {"verdict": "approve"},
+        ):
+            self.assertNotEqual(gh_bridge.normalize_review_verdict(bad_verdict), "ship", bad_verdict)
+            neg_env = gh_bridge.encode_envelope(
+                "review",
+                {"head_sha": "sha1", "cycle": 1, "verdict": bad_verdict, "findings": []},
+            )
+            neg_comments = [
+                {
+                    "id": 201,
+                    "user": {"login": "reviewer"},
+                    "author_association": "OWNER",
+                    "body": neg_env,
+                }
+            ]
+            neg_analyzed = gh_bridge.analyze_comments(
+                neg_comments, pr_author="dev", viewer="dev", allow_users=set(), strict_users=False
+            )
+            self.assertEqual(
+                gh_bridge.compute_turn("OPEN", neg_analyzed["latest_review"], None, None, "sha1"),
+                "author",
+                bad_verdict,
+            )
+            rc, ev, _ = gh_bridge._eval_wait_review(
+                100, {"state": "OPEN", "head_sha": "sha1"}, neg_analyzed
+            )
+            self.assertEqual(rc, 0, bad_verdict)
+            self.assertEqual(ev["event"], "review_ready", bad_verdict)
 
         # Untrusted commenter with APPROVE is still ignored
         untrusted_env = gh_bridge.encode_envelope(
