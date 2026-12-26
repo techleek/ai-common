@@ -172,7 +172,7 @@ Uses the coordinator host (`VM`, `VM_USER`, `PROJECT`, `ZONE`, `FLAGS`), `TRANSP
      gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet \
        "${GCS_STATUS_BASE}/${PROGRAM}.json"
      ```
-     If missing, fall back to checking `gs://${GCS_BUCKET}/${GCS_PREFIX:+$GCS_PREFIX/}programs/${PROGRAM}.json` or report that no pilot snapshot exists yet for `${PROGRAM}`. Clearly label the snapshot's `updated_at` timestamp and stop without watching.
+     If missing, fall back to checking `gs://${GCS_BUCKET}/${GCS_PREFIX:+$GCS_PREFIX/}programs/${PROGRAM}.json` or report that no pilot snapshot exists yet for `${PROGRAM}`. Report `provider_quotas`, `last_action`, `held`, `pending`, and `last_error` from `${PROGRAM}.json`; if `last_action` is `quota_blocked` or `quota_deferred`, explicitly note that the program is **not** held and the worker's periodic sweep will automatically retry once the cooldown or quota window resets (even if `_worker.json` already shows the provider healthy again). Clearly label the snapshot's `updated_at` timestamp and stop without watching.
 2. **Build `conductor.pilot.event.v1` JSON payload** (use `gh api user --jq .login --hostname "$PR_HOST"` for `actor`, and set `reviewer` / `author` from `REVIEWER` / `AUTHOR` resolved in Step 1.2 so Codex sessions send `"reviewer": "agy-cloud"` when `--reviewer` is omitted):
    ```json
    {

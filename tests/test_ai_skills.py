@@ -609,6 +609,20 @@ class StartReviewPilotTests(unittest.TestCase):
         self.assertIsNotNone(poll_line, "Missing awaiting_agy_host blocker check in Path A live polling")
         self.assertIn("last_event_id", poll_line)
 
+    def test_pubsub_status_program_quota_retry_guidance(self):
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+
+        path_a_start = text.index("### Path A: GCE Pub/Sub + GCS Transport")
+        path_b_start = text.index("### Path B: Local or IAP SSH Transport", path_a_start)
+        path_a = text[path_a_start:path_b_start]
+        status_start = path_a.index("1. **If `--status` was passed**")
+        payload_start = path_a.index("2. **Build `conductor.pilot.event.v1` JSON payload**", status_start)
+        path_a_status = path_a[status_start:payload_start]
+
+        for tok in ("provider_quotas", "last_action", "quota_blocked", "quota_deferred", "**not** held", "periodic sweep"):
+            self.assertIn(tok, path_a_status)
+
     def test_github_zero_gcp_transport_fallback(self):
         import re
 
