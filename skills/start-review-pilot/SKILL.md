@@ -99,7 +99,7 @@ Strictly read-only: never run `reconcile` (even with `--dry-run`, as it persists
      gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet \
        "${GCS_STATUS_BASE}/${PROGRAM}.json"
      ```
-     Also check `gs://${GCS_BUCKET}/${GCS_PREFIX:+$GCS_PREFIX/}programs/${PROGRAM}.json` if `${PROGRAM}.json` is not yet under `pilot-status/`. Report `_worker.json` heartbeat age (`updated_at`, `last_pull_ok_at`, `last_error`), `last_action`, `held`, `pending`, and `last_error` in `${PROGRAM}.json`.
+     Also check `gs://${GCS_BUCKET}/${GCS_PREFIX:+$GCS_PREFIX/}programs/${PROGRAM}.json` if `${PROGRAM}.json` is not yet under `pilot-status/`. Report `_worker.json` heartbeat age (`updated_at`, `last_pull_ok_at`, `last_error`), `provider_quotas` (health, 5h/7d window utilization, `cooldown_until` / `resets_at`), and `last_action`, `held`, `pending`, and `last_error` in `${PROGRAM}.json`.
    - If `TRANSPORT == "iap"` and `STATUS == "RUNNING"`, verify SSH access in read-only batch mode using an existing deployment identity (`-i "$SSH_IDENTITY_FILE"` or an SSH `Host` config matching `$VM` that preserves the instance name and keeps host-key verification enabled) and `gcloud compute start-iap-tunnel` as `ProxyCommand` using `%n` so the tunnel always targets the inspected `$VM` name (never `gcloud compute ssh`, which can generate and push a new SSH key):
      ```bash
      ssh -o BatchMode=yes ${SSH_IDENTITY_FILE:+-i "$SSH_IDENTITY_FILE"} \
@@ -108,15 +108,16 @@ Strictly read-only: never run `reconcile` (even with `--dry-run`, as it persists
      ```
      Classify failures from `stderr` before advising fixes: distinguish IAP tunnel/permission errors (`start-iap-tunnel` / IAP denial / `4033: 'not authorized'`) from host-key verification failures (`Host key verification failed`) and SSH public-key authentication failures (`Permission denied (publickey)` — which may only mean the deployment key was not passed via `-i` or loaded into `ssh-agent`).
 3. **Binary, `GH_HOST`, & required provider auth (on selected host):**
-   - In `pubsub` mode, inspect `preflight` from `_worker.json` or `${PROGRAM}.json` (`conductor`, `gh`, `codex_cloud`, `GH_HOST`).
+   - In `pubsub` mode, inspect `preflight` and `provider_quotas` from `_worker.json` or `${PROGRAM}.json` (`conductor`, `gh`, `codex_cloud`, `GH_HOST`, plus any active provider cooldowns or exhausted windows).
    - Locally or over IAP SSH, check `CONDUCTOR_BIN` (`--conductor-bin`, `CONDUCTOR_BIN`, or `command -v conductor`), verify `gh auth status` and `GH_HOST == PR_HOST` (or unset for `github.com`), and check only the providers required for the selected roles (`codex --version` + `codex login status`, `claude --version`, or `cloud_session` handoff metadata for `agy-cloud`).
 4. **Conductor stored state & live poll (with `CONDUCTOR_BACKEND` and `CONDUCTOR_PROGRAM`):**
-   - When using GCS snapshots (`pubsub`), report `revision`, `dispatch_queue`, `risk_alerts`, `tasks`, `cloud_status` (`codex_poll`), `held`, `pending`, and `last_error` from `${GCS_STATUS_BASE}/${PROGRAM}.json`.
+   - When using GCS snapshots (`pubsub`), report `revision`, `dispatch_queue`, `risk_alerts`, `tasks`, `cloud_status` (`codex_poll`), `provider_quotas`, `held`, `pending`, and `last_error` from `${GCS_STATUS_BASE}/${PROGRAM}.json`. If `last_action` is `quota_blocked` or `quota_deferred`, explain that the program is **not** held and the worker's periodic sweep will automatically retry once the cooldown or quota window resets.
    - Over IAP SSH or locally, run:
      ```bash
      "$CONDUCTOR_BIN" --json task list
      "$CONDUCTOR_BIN" --json task show <TASK>
      "$CONDUCTOR_BIN" --json cloud status --poll-codex
+     "$CONDUCTOR_BIN" --json cloud quota status
      "$CONDUCTOR_BIN" --json report --format json
      ```
    - From `task show <TASK>`, inspect `state`, `blocked.reason`, `blocked.detail`, `active_lease`, `review_pair.reviewer_lease`, `review_pair.author_lease`, `review_pair.turn`, `review_pair.needs_user_items`, `review_pair.reviewer_cloud_session.turn_attempts`, `review_pair.author_cloud_session.turn_attempts`, and `implementer_cloud_session.turn_attempts` (verifying that `review_pair` PR, SHA, revision, and source comment match the current turn before attributing attempts).
@@ -148,7 +149,7 @@ Uses the coordinator host (`VM`, `VM_USER`, `PROJECT`, `ZONE`, `FLAGS`), `TRANSP
 ### Selected Coordinator Preflight
 
 - **If `TARGET_HOST == "gce"` and `TRANSPORT == "pubsub"` (no IAP SSH needed):**
-  - Skip SSH. Read `${GCS_STATUS_BASE}/_worker.json` via `gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet` if present and report heartbeat age (`updated_at`) and `preflight` status (`conductor`, `gh`, `codex_cloud`), warning if `_worker.json` is stale or missing. For `--status` or `--dry-run`, report any missing provider readiness as informational only and proceed to Path A without blocking.
+  - Skip SSH. Read `${GCS_STATUS_BASE}/_worker.json` via `gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet` if present and report heartbeat age (`updated_at`), `preflight` status (`conductor`, `gh`, `codex_cloud`), and `provider_quotas` (if present), warning if `_worker.json` is stale/missing or if the selected `REVIEWER`/`AUTHOR` is currently `rate_limited` or `quota_exhausted` (noting whether `quota_on_exhausted=fallback` is expected to route to a healthy provider or offering an alternative `--reviewer`). For `--status` or `--dry-run`, report any missing provider readiness or active quota blocks as informational only and proceed to Path A without blocking.
   - On live launch:
     - Verify `_worker.json` at `${GCS_STATUS_BASE}/_worker.json` exists and matches `backend == "$BACKEND"` and `gcp_project == "$PROJECT"`. Also verify the worker's `subscription` (via `gcloud pubsub subscriptions describe "$SUBSCRIPTION" --project="$PROJECT" --billing-project="$PROJECT" --format='value(topic)' --quiet`, or `_worker.json`'s `topic` field if present) routes from `projects/$PROJECT/topics/$TOPIC`. If `--backend` or `--topic` was overridden and this binding is missing, mismatched, or unverifiable, stop and instruct the user to use a matching worker deployment or `--transport iap`.
     - **If `REVIEWER == "agy-cloud"` (or `AUTHOR == "agy-cloud"`):** verify that the worker supports Managed Agent push dispatch for `agy-cloud` or that an active compatible `agy-tick` pull host is running (note: workers without Managed Agent push support return `awaiting_agy_host` before dispatch, and `agy-tick` skips Managed Agent programs). If neither is confirmed, stop before publishing and offer direct Managed Agent dispatch over `--transport iap` or ask the user for an explicit supported `--reviewer`.
@@ -171,7 +172,7 @@ Uses the coordinator host (`VM`, `VM_USER`, `PROJECT`, `ZONE`, `FLAGS`), `TRANSP
      gcloud storage cat --project="$PROJECT" --billing-project="$PROJECT" --quiet \
        "${GCS_STATUS_BASE}/${PROGRAM}.json"
      ```
-     If missing, fall back to checking `gs://${GCS_BUCKET}/${GCS_PREFIX:+$GCS_PREFIX/}programs/${PROGRAM}.json` or report that no pilot snapshot exists yet for `${PROGRAM}`. Clearly label the snapshot's `updated_at` timestamp and stop without watching.
+     If missing, fall back to checking `gs://${GCS_BUCKET}/${GCS_PREFIX:+$GCS_PREFIX/}programs/${PROGRAM}.json` or report that no pilot snapshot exists yet for `${PROGRAM}`. Report `provider_quotas`, `last_action`, `held`, `pending`, and `last_error` from `${PROGRAM}.json`; if `last_action` is `quota_blocked` or `quota_deferred`, explicitly note that the program is **not** held and the worker's periodic sweep will automatically retry once the cooldown or quota window resets (even if `_worker.json` already shows the provider healthy again). Clearly label the snapshot's `updated_at` timestamp and stop without watching.
 2. **Build `conductor.pilot.event.v1` JSON payload** (use `gh api user --jq .login --hostname "$PR_HOST"` for `actor`, and set `reviewer` / `author` from `REVIEWER` / `AUTHOR` resolved in Step 1.2 so Codex sessions send `"reviewer": "agy-cloud"` when `--reviewer` is omitted):
    ```json
    {
@@ -206,7 +207,7 @@ Uses the coordinator host (`VM`, `VM_USER`, `PROJECT`, `ZONE`, `FLAGS`), `TRANSP
        --quiet
      ```
    - Poll `${GCS_STATUS_BASE}/${PROGRAM}.json` briefly (~20–30s every 4s) via `gcloud storage cat`:
-     - Only attribute `last_error`, `held: true`, `last_action == "awaiting_claude_attach"`, or `last_action == "awaiting_agy_host"` to this launch when `last_event_id` matches the published `event_id` (if matched with a blocker, surface the exact blocker and stop without publishing duplicates).
+     - Only attribute `last_error`, `held: true`, `last_action == "awaiting_claude_attach"`, `last_action == "awaiting_agy_host"`, `last_action == "quota_blocked"`, or `last_action == "quota_deferred"` to this launch when `last_event_id` matches the published `event_id` (if matched with a blocker, surface the exact blocker and stop without publishing duplicates; for `quota_blocked`/`quota_deferred`, also report `provider_quotas` reset/cooldown times and note that `pilot_worker.py` leaves `held: false` so its periodic sweep auto-retries once eligible).
      - If polling times out without seeing `last_event_id == "$EVENT_ID"` (whether still missing or overwritten by a newer event), report an **unconfirmed** delivery outcome with the exact `event_id` and observed `last_event_id`, and **stop** before entering `--watch` or retrying unless event-specific evidence confirms dispatch.
 
 *(Tip: Once the Phase 2 GitHub App webhook is installed on the target repositories, commenting `/local-review` or adding the `review-pilot` label on any PR publishes to the same `${TOPIC}` automatically with zero GCP credentials on the caller side.)*
