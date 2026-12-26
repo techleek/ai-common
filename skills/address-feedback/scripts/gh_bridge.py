@@ -599,6 +599,17 @@ def is_trusted_comment(
     return assoc in TRUSTED_ASSOCIATIONS
 
 
+def review_rev(payload: dict[str, Any]) -> Any:
+    """Return review revision number, accepting ``cycle`` as an alias for ``rev``."""
+    rev = payload.get("rev")
+    return rev if rev is not None else payload.get("cycle")
+
+
+def review_head_sha(payload: dict[str, Any]) -> str:
+    """Return reviewed commit SHA, accepting ``head`` as an alias for ``head_sha``."""
+    return str(payload.get("head_sha") or payload.get("head") or "")
+
+
 def author_matches_review(author_entry: dict[str, Any], review_entry: dict[str, Any]) -> bool:
     if int(author_entry.get("comment_id") or 0) <= int(review_entry.get("comment_id") or 0):
         return False
@@ -607,7 +618,7 @@ def author_matches_review(author_entry: dict[str, Any], review_entry: dict[str, 
     try:
         in_reply_rev = int(ap.get("in_reply_to_rev"))
         in_reply_cid = int(ap.get("in_reply_to_comment_id"))
-        rev = int(rp.get("rev"))
+        rev = int(review_rev(rp))
     except (TypeError, ValueError):
         return False
     return in_reply_rev == rev and in_reply_cid == int(review_entry["comment_id"])
@@ -646,7 +657,7 @@ def compute_turn(
     if author_newer or trig_newer:
         return "reviewer"
     payload = latest_review.get("payload") or {}
-    reviewed_sha = str(payload.get("head_sha") or "")
+    reviewed_sha = review_head_sha(payload)
     if reviewed_sha and pr_head_sha and reviewed_sha != pr_head_sha:
         return "reviewer"
     rev_turn = str(payload.get("turn") or "").lower()
@@ -981,14 +992,14 @@ def _eval_wait_review(
         cached_pr["head_sha"],
     )
     verdict = normalize_review_verdict(payload.get("verdict"))
-    reviewed_sha = str(payload.get("head_sha") or "")
+    reviewed_sha = review_head_sha(payload)
     sha_moved = bool(reviewed_sha and cached_pr["head_sha"] and reviewed_sha != cached_pr["head_sha"])
     if turn == "author":
         ev = {
             "event": "review_ready",
             "turn": turn,
             "verdict": verdict,
-            "rev": payload.get("rev"),
+            "rev": review_rev(payload),
             "comment_id": lr["comment_id"],
             "latest_review": lr,
             "pr": cached_pr,
@@ -999,7 +1010,7 @@ def _eval_wait_review(
             "event": "terminal",
             "turn": turn,
             "verdict": verdict,
-            "rev": payload.get("rev"),
+            "rev": review_rev(payload),
             "comment_id": lr["comment_id"],
             "latest_review": lr,
             "pr": cached_pr,

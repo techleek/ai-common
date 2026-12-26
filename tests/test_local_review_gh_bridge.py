@@ -1267,6 +1267,72 @@ class GhBridgeTest(unittest.TestCase):
         self.assertIsNone(untrusted_analyzed["latest_review"])
         self.assertEqual(untrusted_analyzed["untrusted_skipped"], 1)
 
+    def test_cycle_and_head_aliases_for_codex_review_envelopes(self):
+        # 1. cycle=0 matches in_reply_to_rev=0 and head detects unreviewed pushes
+        rev0 = gh_bridge.encode_envelope(
+            "review",
+            {"pr": 7, "head": "aaa111", "cycle": 0, "verdict": "fix first", "turn": "author"},
+        )
+        auth0 = gh_bridge.encode_envelope(
+            "author",
+            {
+                "kind": "author",
+                "in_reply_to_rev": 0,
+                "in_reply_to_comment_id": 10,
+                "head_sha": "bbb222",
+                "prev_head_sha": "aaa111",
+                "responses": [],
+            },
+        )
+        comments = [
+            {"id": 10, "user": {"login": "dev"}, "author_association": "OWNER", "body": rev0},
+            {"id": 11, "user": {"login": "dev"}, "author_association": "OWNER", "body": auth0},
+        ]
+        analyzed = gh_bridge.analyze_comments(
+            comments, pr_author="dev", viewer="dev", allow_users=set(), strict_users=False
+        )
+        self.assertFalse(analyzed["stale_author_skipped"])
+        self.assertIsNotNone(analyzed["latest_author"])
+        self.assertEqual(
+            gh_bridge.compute_turn("OPEN", analyzed["latest_review"], analyzed["latest_author"], None, "bbb222"),
+            "reviewer",
+        )
+
+        # 2. Without author reply, moving head SHA away from payload.head flips turn to reviewer
+        rev_only = gh_bridge.analyze_comments(
+            [comments[0]], pr_author="dev", viewer="dev", allow_users=set(), strict_users=False
+        )
+        self.assertEqual(
+            gh_bridge.compute_turn("OPEN", rev_only["latest_review"], None, None, "bbb222"),
+            "reviewer",
+        )
+        self.assertEqual(
+            gh_bridge.compute_turn("OPEN", rev_only["latest_review"], None, None, "aaa111"),
+            "author",
+        )
+
+        # 3. _eval_wait_review exposes cycle as rev and blocks terminal ship on stale head
+        rc_ready, ev_ready, _ = gh_bridge._eval_wait_review(
+            0, {"state": "OPEN", "head_sha": "aaa111"}, rev_only
+        )
+        self.assertEqual((rc_ready, ev_ready["rev"]), (0, 0))
+
+        ship_old = gh_bridge.encode_envelope(
+            "review",
+            {"pr": 9, "head": "oldsha", "cycle": 1, "verdict": "ship", "turn": "done"},
+        )
+        ship_analyzed = gh_bridge.analyze_comments(
+            [{"id": 20, "user": {"login": "dev"}, "author_association": "OWNER", "body": ship_old}],
+            pr_author="dev", viewer="dev", allow_users=set(), strict_users=False,
+        )
+        self.assertIsNone(
+            gh_bridge._eval_wait_review(0, {"state": "OPEN", "head_sha": "newsha"}, ship_analyzed)
+        )
+        rc_term, ev_term, _ = gh_bridge._eval_wait_review(
+            0, {"state": "OPEN", "head_sha": "oldsha"}, ship_analyzed
+        )
+        self.assertEqual((rc_term, ev_term["event"], ev_term["rev"]), (3, "terminal", 1))
+
 
 if __name__ == "__main__":
     unittest.main()
