@@ -20,3 +20,6 @@ Unrelated refactors, renames or formatting go in separate commits. *Why:* review
 
 ### GEN-7 Tests accompany behaviour changes
 A behaviour change comes with a test that fails without it. *Why:* it proves the change and guards against regressions.
+
+### GEN-8 Bump a capability version with every allowlist change
+When a version number advertises which keys or features a deployed component accepts, bump it in the same change that extends the accepted set; never gate on a version that shipped both with and without the feature. *Why:* A reused version makes the gate pass on deployments that still reject the new key.
