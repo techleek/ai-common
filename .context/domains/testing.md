@@ -5,4 +5,6 @@
 
 ## Facts (Stack-Ranked)
 
-- **[F-002]** Tests in `tests/test_ai_skills.py` must isolate the user environment: the `Base` fixture sets AI_SKILLS_HOME_DIR (fake home) and AI_COMMON_HOME (temp checkout), which `home()`/`checkout()` in `scripts/ai_skills.py` honor. Without them tests would touch the real `~/.claude/skills` and settings.json. Script modules (including `skills/local-review/scripts/ledger.py`) are loaded by file path via importlib, not as packages. `[+1 | 2026-12-08 | refs:#8]`
+_Always-loaded `testing` facts in `AGENTS.md`: `F-002`._
+
+- **[F-010]** Tests mutating `os.environ` (see `tests/test_install_agent_context.py`) must snapshot and restore every `GIT_CONFIG_KEY_n`/`VALUE_n`, not just `GIT_CONFIG_COUNT`, or later `git` calls fail in cloud containers. `[+1 | scope:domain | 2026-12-27 | refs:#42]`
