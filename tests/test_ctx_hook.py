@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import stat
 import subprocess
@@ -27,12 +28,19 @@ def _make_fake_ctx(venv_dir: Path, label: str) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     ctx = bin_dir / "ctx"
     ctx.write_text(
-        f"#!/usr/bin/env bash\n"
-        f'if [ "${{1:-}}" = "hook" ] && [ "${{2:-}}" = "--help" ]; then echo "usage: ctx hook"; exit 0; fi\n'
-        f'echo "FAKE_CTX:{label}:$*"\n',
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args == ['hook', '--help']:\n"
+        "    print('usage: ctx hook')\n"
+        "    raise SystemExit(0)\n"
+        f"print(json.dumps({{'label': {label!r}, 'argv': args}}))\n",
         encoding="utf-8",
     )
     ctx.chmod(ctx.stat().st_mode | stat.S_IXUSR)
+
+
+EXPECTED_ARGV = ["--repo-root", str(ROOT), "hook", "--harness", "claude", "--event", "session_start"]
 
 
 class CtxHookCacheDiscoveryTest(unittest.TestCase):
@@ -71,7 +79,7 @@ class CtxHookCacheDiscoveryTest(unittest.TestCase):
             (cache / "venvs" / h).symlink_to(f"{h}.v.abc123")
 
             out = self._run_hook(cache, "--harness", "claude", "--event", "session_start")
-            self.assertIn("FAKE_CTX:hashed:", out)
+            self.assertEqual(json.loads(out), {"label": "hashed", "argv": EXPECTED_ARGV})
 
     def test_rejects_outside_hashed_symlink_and_falls_back_to_current_venv(self) -> None:
         h = _source_hash(_default_install_source())
@@ -87,7 +95,7 @@ class CtxHookCacheDiscoveryTest(unittest.TestCase):
             (cache / "current-venv").symlink_to(good)
 
             out = self._run_hook(cache, "--harness", "claude", "--event", "session_start")
-            self.assertIn("FAKE_CTX:current:", out)
+            self.assertEqual(json.loads(out), {"label": "current", "argv": EXPECTED_ARGV})
 
     def test_falls_back_to_current_venv_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -97,19 +105,19 @@ class CtxHookCacheDiscoveryTest(unittest.TestCase):
             (cache / "current-venv").symlink_to(good)
 
             out = self._run_hook(cache, "--harness", "claude", "--event", "session_start")
-            self.assertIn("FAKE_CTX:current-only:", out)
+            self.assertEqual(json.loads(out), {"label": "current-only", "argv": EXPECTED_ARGV})
 
     def test_preserves_legacy_venv_and_direct_cache_dir_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "cache"
             _make_fake_ctx(cache / "venv", "legacy-sub")
             out = self._run_hook(cache, "--harness", "claude", "--event", "session_start")
-            self.assertIn("FAKE_CTX:legacy-sub:", out)
+            self.assertEqual(json.loads(out), {"label": "legacy-sub", "argv": EXPECTED_ARGV})
 
             direct = Path(tmp) / "direct-venv"
             _make_fake_ctx(direct, "legacy-direct")
             out2 = self._run_hook(direct, "--harness", "claude", "--event", "session_start")
-            self.assertIn("FAKE_CTX:legacy-direct:", out2)
+            self.assertEqual(json.loads(out2), {"label": "legacy-direct", "argv": EXPECTED_ARGV})
 
     def test_fails_open_when_no_cache_exists(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

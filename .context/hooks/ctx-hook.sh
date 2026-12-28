@@ -123,6 +123,7 @@ _hook_is_trusted_cache_venv() {
 
 _hook_try_cache_venv() {
   local venv="$1" parent="${2:-}" req_hash="${3:-}"
+  shift 3 || return 1
   [ -n "$venv" ] || return 1
   if _hook_is_trusted_cache_venv "$venv" "$parent" "$req_hash"; then
     if "$venv/bin/ctx" hook --help </dev/null >/dev/null 2>&1; then
