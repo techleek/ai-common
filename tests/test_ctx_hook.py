@@ -109,10 +109,19 @@ class CtxHookCacheDiscoveryTest(unittest.TestCase):
 
     def test_preserves_legacy_venv_and_direct_cache_dir_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cache = Path(tmp) / "cache"
-            _make_fake_ctx(cache / "venv", "legacy-sub")
-            out = self._run_hook(cache, "--harness", "claude", "--event", "session_start")
-            self.assertEqual(json.loads(out), {"label": "legacy-sub", "argv": EXPECTED_ARGV})
+            xdg = Path(tmp) / "xdg"
+            _make_fake_ctx(xdg / "agent-context" / "venv", "legacy-sub")
+            env_legacy = self._env(Path(tmp) / "unused", {"XDG_CACHE_HOME": str(xdg)})
+            env_legacy.pop("CTX_CACHE_DIR", None)
+            proc = subprocess.run(
+                ["bash", str(HOOK), "--harness", "claude", "--event", "session_start"],
+                env=env_legacy,
+                input="{}",
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(proc.stdout.strip()), {"label": "legacy-sub", "argv": EXPECTED_ARGV})
 
             direct = Path(tmp) / "direct-venv"
             _make_fake_ctx(direct, "legacy-direct")
@@ -121,8 +130,14 @@ class CtxHookCacheDiscoveryTest(unittest.TestCase):
 
     def test_fails_open_when_no_cache_exists(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            out = self._run_hook(Path(tmp) / "missing", "--harness", "claude", "--event", "session_start")
-            self.assertEqual(out, "{}")
+            missing = Path(tmp) / "missing"
+            out_start = self._run_hook(missing, "--harness", "claude", "--event", "session_start")
+            payload = json.loads(out_start)
+            self.assertIn("systemMessage", payload)
+            self.assertEqual(payload["hookSpecificOutput"]["hookEventName"], "SessionStart")
+
+            out_pre = self._run_hook(missing, "--harness", "claude", "--event", "pre_tool")
+            self.assertEqual(out_pre, "{}")
 
 
 if __name__ == "__main__":

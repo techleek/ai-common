@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": ".context/hooks/ctx-hook.sh --harness codex --event session_start"
+            "command": "s=\"$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git rev-parse --show-superproject-working-tree 2>/dev/null || true)\"; [ -n \"$s\" ] && [ -x \"$s/.context/hooks/ctx-hook.sh\" ] && exec \"$s/.context/hooks/ctx-hook.sh\" --harness codex --event session_start; g=\"$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git rev-parse --show-toplevel 2>/dev/null || true)\"; [ -n \"$g\" ] && [ -x \"$g/.context/hooks/ctx-hook.sh\" ] && exec \"$g/.context/hooks/ctx-hook.sh\" --harness codex --event session_start; printf '{}\\n'"
           }
         ]
       }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": ".context/hooks/ctx-hook.sh --harness codex --event post_tool"
+            "command": "s=\"$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git rev-parse --show-superproject-working-tree 2>/dev/null || true)\"; [ -n \"$s\" ] && [ -x \"$s/.context/hooks/ctx-hook.sh\" ] && exec \"$s/.context/hooks/ctx-hook.sh\" --harness codex --event post_tool; g=\"$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git rev-parse --show-toplevel 2>/dev/null || true)\"; [ -n \"$g\" ] && [ -x \"$g/.context/hooks/ctx-hook.sh\" ] && exec \"$g/.context/hooks/ctx-hook.sh\" --harness codex --event post_tool; printf '{}\\n'"
           }
         ]
       }
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": ".context/hooks/ctx-hook.sh --harness codex --event pre_tool"
+            "command": "s=\"$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git rev-parse --show-superproject-working-tree 2>/dev/null || true)\"; [ -n \"$s\" ] && [ -x \"$s/.context/hooks/ctx-hook.sh\" ] && exec \"$s/.context/hooks/ctx-hook.sh\" --harness codex --event pre_tool; g=\"$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git rev-parse --show-toplevel 2>/dev/null || true)\"; [ -n \"$g\" ] && [ -x \"$g/.context/hooks/ctx-hook.sh\" ] && exec \"$g/.context/hooks/ctx-hook.sh\" --harness codex --event pre_tool; printf '{}\\n'"
           }
         ]
       }
