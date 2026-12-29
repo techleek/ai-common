@@ -2,39 +2,341 @@ name: Validate Agent Context
 
 on:
   pull_request:
-    paths:
-      - "AGENTS.md"
-      - ".context/**"
+  push:
+    branches:
+      - "main"
 
 permissions:
   contents: read
+
+env:
+  AGENT_CONTEXT_REF: "9fa45c6bd06d88a061ca4b01d05ac9b497e86fee"
 
 jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - name: Install agent-context CLI
+      - name: Check agent-context CLI token
+        id: install-ctx
         env:
           AGENT_CONTEXT_TOKEN: ${{ secrets.AGENT_CONTEXT_TOKEN }}
+          IS_UNPRIVILEGED_PR: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]') }}
         run: |
           if [ -n "${AGENT_CONTEXT_TOKEN:-}" ]; then
-            GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="url.https://x-access-token:${AGENT_CONTEXT_TOKEN}@github.com/techleek/agent-context.git.insteadOf" \
-            GIT_CONFIG_VALUE_0="https://github.com/techleek/agent-context.git" \
-            pip install "git+https://github.com/techleek/agent-context.git@ce1937589a4ef2865263bd804457a407bc62a0a0"
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          elif [ "${IS_UNPRIVILEGED_PR:-false}" = "true" ]; then
+            echo "::notice::Skipping full agent-context validation on unprivileged PR (fork or Dependabot) because secret AGENT_CONTEXT_TOKEN is unavailable; running static checks."
+            echo "installed=false" >> "$GITHUB_OUTPUT"
           else
-            pip install "git+https://github.com/techleek/agent-context.git@ce1937589a4ef2865263bd804457a407bc62a0a0"
+            echo "::error::Missing Actions secret AGENT_CONTEXT_TOKEN required to install private agent-context package."
+            exit 1
           fi
 
+      - name: Checkout agent-context CLI
+        if: steps.install-ctx.outputs.installed == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: techleek/agent-context
+          ref: ${{ env.AGENT_CONTEXT_REF }}
+          token: ${{ secrets.AGENT_CONTEXT_TOKEN }}
+          path: .agent-context-cli-src
+          persist-credentials: false
+
+      - name: Install agent-context CLI
+        if: steps.install-ctx.outputs.installed == 'true'
+        run: |
+          trap 'rm -rf .agent-context-cli-src' EXIT
+          pip install --quiet ./.agent-context-cli-src
+
+      - name: Static unprivileged PR checks
+        if: steps.install-ctx.outputs.installed != 'true'
+        run: |
+          python3 - <<'PY'
+          import json, os, re, shutil, subprocess, tomllib
+          from pathlib import Path
+          root = Path('.').resolve()
+          errs = []
+          bash_exe = shutil.which('bash')
+          sh_exe = shutil.which('sh')
+          MARKER = '.context/hooks/ctx-hook.sh'
+          def strip_dot_slash(raw):
+              while raw.startswith('./'):
+                  raw = raw[2:]
+              return raw
+          def safe_rel(rel, key):
+              if not rel or any(ch in rel for ch in ('\n', '\r', '\0')) or Path(rel).is_absolute() or '..' in Path(rel).parts:
+                  errs.append(f'.context/config.toml: unsafe [sync].{key}: {rel!r}')
+                  return False
+              return True
+          def check_nosym(rel):
+              raw = root / rel
+              if not raw.exists() and not raw.is_symlink():
+                  return None
+              cur = root
+              for part in Path(rel).parts:
+                  cur = cur / part
+                  if cur.is_symlink():
+                      errs.append(f'{rel}: symlink not allowed at {cur}')
+                      return None
+              try:
+                  res = raw.resolve(strict=True)
+              except OSError as exc:
+                  errs.append(f'{rel}: {exc}')
+                  return None
+              if not res.is_relative_to(root):
+                  errs.append(f'{rel}: resolves outside repo root')
+                  return None
+              if not res.is_file():
+                  errs.append(f'{rel}: not a regular file')
+                  return None
+              return res
+          skill_rel = '.agents/skills/agent-context/SKILL.md'
+          claude_md_rel = 'CLAUDE.md'
+          cursor_rules_rel = '.cursor/rules'
+          cfg_path = check_nosym('.context/config.toml')
+          if cfg_path is not None:
+              try:
+                  cfg_data = tomllib.loads(cfg_path.read_text(encoding='utf-8'))
+              except (OSError, tomllib.TOMLDecodeError) as exc:
+                  errs.append(f'.context/config.toml: invalid TOML: {exc}')
+              else:
+                  sync_cfg = cfg_data.get('sync')
+                  if isinstance(sync_cfg, dict):
+                      if isinstance(sync_cfg.get('skill_path'), str) and sync_cfg['skill_path'].strip():
+                          skill_rel = strip_dot_slash(sync_cfg['skill_path'].strip())
+                      if isinstance(sync_cfg.get('claude_file'), str) and sync_cfg['claude_file'].strip():
+                          claude_md_rel = strip_dot_slash(sync_cfg['claude_file'].strip())
+                      if isinstance(sync_cfg.get('cursor_rules_dir'), str) and sync_cfg['cursor_rules_dir'].strip():
+                          cursor_rules_rel = strip_dot_slash(sync_cfg['cursor_rules_dir'].strip()).rstrip('/')
+          skill_ok = safe_rel(skill_rel, 'skill_path')
+          claude_ok = safe_rel(claude_md_rel, 'claude_file')
+          cursor_ok = safe_rel(cursor_rules_rel, 'cursor_rules_dir')
+          skill_wrapper_rel = strip_dot_slash((Path(skill_rel).parent / 'scripts' / 'ctx').as_posix()) if skill_ok else None
+          found_scripts = set()
+          script_candidates = ([skill_wrapper_rel] if skill_wrapper_rel else []) + [MARKER]
+          for rel in script_candidates:
+              path = check_nosym(rel)
+              if path is not None:
+                  found_scripts.add(rel)
+                  if os.name == 'posix' and not os.access(path, os.X_OK):
+                      errs.append(f'{rel}: not executable')
+                  if not bash_exe:
+                      errs.append(f'{rel}: bash not found on PATH for syntax check')
+                  else:
+                      p = subprocess.run([bash_exe, '-n', str(path)], capture_output=True, text=True, check=False)
+                      if p.returncode != 0:
+                          errs.append(f'{rel}: bash -n failed: {(p.stderr or p.stdout).strip()}')
+          if skill_ok:
+              skill_raw = root / skill_rel
+              if skill_wrapper_rel in found_scripts and not skill_raw.exists() and not skill_raw.is_symlink():
+                  errs.append(f'{skill_rel}: missing while {skill_wrapper_rel} exists')
+              elif skill_raw.exists() or skill_raw.is_symlink():
+                  check_nosym(skill_rel)
+          if claude_ok:
+              claude_md = root / claude_md_rel
+              if claude_md.exists() or claude_md.is_symlink():
+                  try:
+                      res = claude_md.resolve(strict=True)
+                  except OSError as exc:
+                      errs.append(f'{claude_md_rel}: broken symlink ({exc})')
+                  else:
+                      if not res.is_relative_to(root):
+                          errs.append(f'{claude_md_rel}: resolves outside repo root')
+                      elif not res.is_file():
+                          errs.append(f'{claude_md_rel}: target is not a regular file')
+          if skill_ok:
+              claude_skills_dir = Path(os.path.abspath(root / '.claude' / 'skills'))
+              skill_file_abs = Path(os.path.abspath(root / skill_rel))
+              if not skill_file_abs.is_relative_to(claude_skills_dir):
+                  cs_rel = f'.claude/skills/{Path(skill_rel).parent.name}'
+                  cs_raw = root / cs_rel
+                  if cs_raw.exists() or cs_raw.is_symlink():
+                      parent_ok = True
+                      if cs_raw.parent.exists() or cs_raw.parent.is_symlink():
+                          try:
+                              p_res = cs_raw.parent.resolve(strict=True)
+                              if not p_res.is_relative_to(root):
+                                  errs.append(f'{cs_rel}: parent resolves outside repo root')
+                                  parent_ok = False
+                          except OSError as exc:
+                              errs.append(f'{cs_rel}: parent is a broken symlink ({exc})')
+                              parent_ok = False
+                      if parent_ok:
+                          try:
+                              res = cs_raw.resolve(strict=True)
+                          except OSError as exc:
+                              errs.append(f'{cs_rel}: broken symlink ({exc})')
+                          else:
+                              if not res.is_relative_to(root):
+                                  errs.append(f'{cs_rel}: resolves outside repo root')
+                              elif not res.is_dir():
+                                  errs.append(f'{cs_rel}: target is not a directory')
+                              else:
+                                  skill_md = res / 'SKILL.md'
+                                  if not skill_md.exists() and not skill_md.is_symlink():
+                                      errs.append(f'{cs_rel}: missing SKILL.md')
+                                  else:
+                                      try:
+                                          md_res = skill_md.resolve(strict=True)
+                                          if not md_res.is_relative_to(root):
+                                              errs.append(f'{cs_rel}/SKILL.md: resolves outside repo root')
+                                          elif not md_res.is_file():
+                                              errs.append(f'{cs_rel}/SKILL.md: not a regular file')
+                                      except OSError as exc:
+                                          errs.append(f'{cs_rel}/SKILL.md: broken symlink ({exc})')
+          if cursor_ok:
+              cr = root / cursor_rules_rel
+              if cr.exists() or cr.is_symlink():
+                  try:
+                      cr_res = cr.resolve(strict=True)
+                  except OSError as exc:
+                      errs.append(f'{cursor_rules_rel}: broken symlink ({exc})')
+                  else:
+                      if not cr_res.is_relative_to(root):
+                          errs.append(f'{cursor_rules_rel}: resolves outside repo root')
+                      elif not cr_res.is_dir():
+                          errs.append(f'{cursor_rules_rel}: not a directory')
+                      else:
+                          for item in sorted(cr_res.iterdir()):
+                              if item.name.startswith('ctx-') and (item.exists() or item.is_symlink()):
+                                  try:
+                                      item_res = item.resolve(strict=True)
+                                      if not item_res.is_relative_to(root):
+                                          errs.append(f'{cursor_rules_rel}/{item.name}: resolves outside repo root')
+                                      elif not item_res.is_file():
+                                          errs.append(f'{cursor_rules_rel}/{item.name}: not a regular file')
+                                  except OSError as exc:
+                                      errs.append(f'{cursor_rules_rel}/{item.name}: broken symlink ({exc})')
+          referenced_hook = [False]
+          def entry_has_marker(item):
+              if MARKER in str(item.get('command', '')):
+                  return True
+              inner = item.get('hooks')
+              return isinstance(inner, list) and any(isinstance(sub, dict) and MARKER in str(sub.get('command', '')) for sub in inner)
+          def is_valid_hook_cmd(cmd_str):
+              stripped = cmd_str.strip()
+              if not stripped or MARKER not in stripped:
+                  return False
+              return (
+                  stripped.lstrip(chr(39) + chr(34)).startswith('/')
+                  or '$CLAUDE_PROJECT_DIR' in stripped
+                  or '${CLAUDE_PROJECT_DIR' in stripped
+                  or '$CURSOR_PROJECT_DIR' in stripped
+                  or '${CURSOR_PROJECT_DIR' in stripped
+                  or 'git rev-parse --show-toplevel' in stripped
+                  or bool(re.search(r'\bgit\b.*\brev-parse\s+--show-toplevel\b', stripped))
+              )
+          def check_hook_cmd(loc, cmd_str, invalid_msg):
+              if not is_valid_hook_cmd(cmd_str):
+                  errs.append(invalid_msg)
+                  return
+              if not sh_exe:
+                  errs.append(f'{loc}: sh not found on PATH for hook command syntax check')
+                  return
+              p = subprocess.run([sh_exe, '-n', '-c', cmd_str], capture_output=True, text=True, check=False)
+              if p.returncode != 0:
+                  errs.append(f'{loc}: sh -n failed: {(p.stderr or p.stdout).strip()}')
+          for rel, root_key, flat_evs in (('.claude/settings.json', 'hooks', set()), ('.codex/hooks.json', 'hooks', set()), ('.agents/hooks.json', 'agent-context', {'SessionStart', 'Stop'})):
+              path = check_nosym(rel)
+              if path is None:
+                  continue
+              try:
+                  data = json.loads(path.read_text(encoding='utf-8'))
+              except (OSError, json.JSONDecodeError) as exc:
+                  errs.append(f'{rel}: invalid JSON: {exc}')
+                  continue
+              if not isinstance(data, dict):
+                  errs.append(f'{rel}: top-level JSON value must be an object')
+                  continue
+              if root_key not in data:
+                  continue
+              cont = data[root_key]
+              if not isinstance(cont, dict):
+                  errs.append(f'{rel}: {root_key} must be a JSON object')
+                  continue
+              for ev, val in cont.items():
+                  if not isinstance(val, list):
+                      errs.append(f'{rel}: event {ev} must be a JSON array')
+                      continue
+                  for idx_item, item in enumerate(val):
+                      if not isinstance(item, dict) or not entry_has_marker(item):
+                          continue
+                      referenced_hook[0] = True
+                      if ev in flat_evs:
+                          if 'hooks' in item:
+                              errs.append(f'{rel}: {ev}[{idx_item}] must use flat command schema without hooks group')
+                              continue
+                          cmd_str = item.get('command')
+                          if item.get('type') != 'command' or not isinstance(cmd_str, str):
+                              errs.append(f'{rel}: {ev}[{idx_item}] must specify type "command" and string command')
+                          else:
+                              check_hook_cmd(f'{rel}: {ev}[{idx_item}]', cmd_str, f'{rel}: {ev}[{idx_item}] command must not use a bare relative path: {cmd_str!r}')
+                      else:
+                          if rel == '.agents/hooks.json' and ev in {'PreToolUse', 'PostToolUse'}:
+                              mv = item.get('matcher')
+                              if not isinstance(mv, str) or not mv.strip():
+                                  errs.append(f'{rel}: {ev}[{idx_item}] must include a non-empty matcher string')
+                          inner = item.get('hooks')
+                          if not isinstance(inner, list) or not inner:
+                              errs.append(f'{rel}: {ev}[{idx_item}] must contain a non-empty hooks array')
+                              continue
+                          for idx_sub, sub in enumerate(inner):
+                              if not isinstance(sub, dict):
+                                  errs.append(f'{rel}: {ev}[{idx_item}].hooks[{idx_sub}] must be a JSON object')
+                                  continue
+                              cmd_str = sub.get('command')
+                              if MARKER not in str(cmd_str or ''):
+                                  continue
+                              if sub.get('type') != 'command' or not isinstance(cmd_str, str):
+                                  errs.append(f'{rel}: {ev}[{idx_item}].hooks[{idx_sub}] must use type "command" and string command')
+                              else:
+                                  check_hook_cmd(f'{rel}: {ev}[{idx_item}].hooks[{idx_sub}]', cmd_str, f'{rel}: {ev}[{idx_item}].hooks[{idx_sub}] command must not use a bare relative path: {cmd_str!r}')
+          c_path = check_nosym('.cursor/hooks.json')
+          if c_path is not None:
+              try:
+                  c_data = json.loads(c_path.read_text(encoding='utf-8'))
+              except (OSError, json.JSONDecodeError) as exc:
+                  errs.append(f'.cursor/hooks.json: invalid JSON: {exc}')
+              else:
+                  if not isinstance(c_data, dict):
+                      errs.append('.cursor/hooks.json: top-level JSON value must be an object')
+                  else:
+                      ver = c_data.get('version')
+                      if not isinstance(ver, int) or isinstance(ver, bool):
+                          errs.append('.cursor/hooks.json: integer version field is required')
+                      ch = c_data.get('hooks')
+                      if not isinstance(ch, dict):
+                          errs.append('.cursor/hooks.json: hooks must be a JSON object')
+                      else:
+                          for ev, val in ch.items():
+                              if not isinstance(val, list):
+                                  errs.append(f'.cursor/hooks.json: hooks.{ev} must be a JSON array')
+                                  continue
+                              for idx_item, item in enumerate(val):
+                                  if not isinstance(item, dict) or not entry_has_marker(item):
+                                      continue
+                                  referenced_hook[0] = True
+                                  cmd_str = item.get('command')
+                                  if not isinstance(cmd_str, str):
+                                      errs.append(f'.cursor/hooks.json: hooks.{ev}[{idx_item}] command must not use a bare relative path: {cmd_str!r}')
+                                  else:
+                                      check_hook_cmd(f'.cursor/hooks.json: hooks.{ev}[{idx_item}]', cmd_str, f'.cursor/hooks.json: hooks.{ev}[{idx_item}] command must not use a bare relative path: {cmd_str!r}')
+          if referenced_hook[0] and MARKER not in found_scripts and not any(MARKER in e for e in errs):
+              errs.append(f'hook config references {MARKER}, but the script is missing')
+          if errs:
+              raise SystemExit('\n'.join(errs))
+          PY
+
       - name: Validate knowledge files, character budgets, and code anchors
-        run: ctx validate --check-anchors
+        if: steps.install-ctx.outputs.installed == 'true'
+        run: ctx validate --check-anchors --check-hooks --exec-hook-smoke

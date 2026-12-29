@@ -4,9 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       provider:
-        description: "LLM provider override (auto, anthropic, openai, gemini, heuristic)"
+        description: "LLM provider override (config uses .context/config.toml)"
+        type: choice
         required: false
-        default: "auto"
+        default: "config"
+        options:
+          - config
+          - auto
+          - anthropic
+          - openai
+          - gemini
+          - heuristic
       dry_run:
         description: "Run without opening a PR"
         type: boolean
@@ -19,34 +27,51 @@ permissions:
   discussions: read
   pull-requests: write
 
+concurrency:
+  group: context-curate
+  cancel-in-progress: false
+
+env:
+  AGENT_CONTEXT_REF: "9fa45c6bd06d88a061ca4b01d05ac9b497e86fee"
+
 jobs:
   curate:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - name: Install agent-context CLI
+      - name: Check agent-context CLI token
         env:
           AGENT_CONTEXT_TOKEN: ${{ secrets.AGENT_CONTEXT_TOKEN }}
         run: |
-          if [ -n "${AGENT_CONTEXT_TOKEN:-}" ]; then
-            GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="url.https://x-access-token:${AGENT_CONTEXT_TOKEN}@github.com/techleek/agent-context.git.insteadOf" \
-            GIT_CONFIG_VALUE_0="https://github.com/techleek/agent-context.git" \
-            pip install "git+https://github.com/techleek/agent-context.git@ce1937589a4ef2865263bd804457a407bc62a0a0"
-          else
-            pip install "git+https://github.com/techleek/agent-context.git@ce1937589a4ef2865263bd804457a407bc62a0a0"
+          if [ -z "${AGENT_CONTEXT_TOKEN:-}" ]; then
+            echo "::error::Missing Actions secret AGENT_CONTEXT_TOKEN required to install private agent-context package."
+            exit 1
           fi
+
+      - name: Checkout agent-context CLI
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: techleek/agent-context
+          ref: ${{ env.AGENT_CONTEXT_REF }}
+          token: ${{ secrets.AGENT_CONTEXT_TOKEN }}
+          path: .agent-context-cli-src
+          persist-credentials: false
+
+      - name: Install agent-context CLI
+        run: |
+          trap 'rm -rf .agent-context-cli-src' EXIT
+          pip install --quiet ./.agent-context-cli-src
 
       - name: Run periodic context curation
         env:
@@ -57,9 +82,16 @@ jobs:
           INPUT_PROVIDER: ${{ inputs.provider }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          PROVIDER="${INPUT_PROVIDER:-auto}"
-          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
-            ctx curate --provider "$PROVIDER" --dry-run
-          else
-            ctx curate --provider "$PROVIDER" --open-pr
+          ARGS=()
+          if [ -n "${INPUT_PROVIDER:-}" ] && [ "${INPUT_PROVIDER}" != "config" ]; then
+            ARGS+=(--provider "$INPUT_PROVIDER")
           fi
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            ARGS+=(--dry-run)
+          else
+            ARGS+=(--open-pr)
+          fi
+          ctx curate "${ARGS[@]}"
+
+      - name: Validate curated knowledge base
+        run: ctx validate --check-anchors --check-hooks --exec-hook-smoke

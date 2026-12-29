@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": ".context/hooks/ctx-hook.sh --harness claude --event session_start"
+            "command": "d=\"${CLAUDE_PROJECT_DIR:-}\"; if [ -n \"$d\" ]; then [ -x \"$d/.context/hooks/ctx-hook.sh\" ] && exec \"$d/.context/hooks/ctx-hook.sh\" --harness claude --event session_start; r=\"$d\"; else r=\".\"; fi; s=\"$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git -C \"$r\" rev-parse --show-superproject-working-tree 2>/dev/null || true)\"; [ -n \"$s\" ] && [ -x \"$s/.context/hooks/ctx-hook.sh\" ] && exec \"$s/.context/hooks/ctx-hook.sh\" --harness claude --event session_start; g=\"$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git -C \"$r\" rev-parse --show-toplevel 2>/dev/null || true)\"; [ -n \"$g\" ] && [ -x \"$g/.context/hooks/ctx-hook.sh\" ] && exec \"$g/.context/hooks/ctx-hook.sh\" --harness claude --event session_start; printf '{}\\n'"
           }
         ]
       }
@@ -16,18 +16,18 @@
         "hooks": [
           {
             "type": "command",
-            "command": ".context/hooks/ctx-hook.sh --harness claude --event post_tool"
+            "command": "d=\"${CLAUDE_PROJECT_DIR:-}\"; if [ -n \"$d\" ]; then [ -x \"$d/.context/hooks/ctx-hook.sh\" ] && exec \"$d/.context/hooks/ctx-hook.sh\" --harness claude --event post_tool; r=\"$d\"; else r=\".\"; fi; s=\"$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git -C \"$r\" rev-parse --show-superproject-working-tree 2>/dev/null || true)\"; [ -n \"$s\" ] && [ -x \"$s/.context/hooks/ctx-hook.sh\" ] && exec \"$s/.context/hooks/ctx-hook.sh\" --harness claude --event post_tool; g=\"$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git -C \"$r\" rev-parse --show-toplevel 2>/dev/null || true)\"; [ -n \"$g\" ] && [ -x \"$g/.context/hooks/ctx-hook.sh\" ] && exec \"$g/.context/hooks/ctx-hook.sh\" --harness claude --event post_tool; printf '{}\\n'"
           }
         ]
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|mcp__.*[Gg][Ii][Tt][Hh][Uu][Bb].*",
         "hooks": [
           {
             "type": "command",
-            "command": ".context/hooks/ctx-hook.sh --harness claude --event pre_tool"
+            "command": "d=\"${CLAUDE_PROJECT_DIR:-}\"; if [ -n \"$d\" ]; then [ -x \"$d/.context/hooks/ctx-hook.sh\" ] && exec \"$d/.context/hooks/ctx-hook.sh\" --harness claude --event pre_tool; r=\"$d\"; else r=\".\"; fi; s=\"$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git -C \"$r\" rev-parse --show-superproject-working-tree 2>/dev/null || true)\"; [ -n \"$s\" ] && [ -x \"$s/.context/hooks/ctx-hook.sh\" ] && exec \"$s/.context/hooks/ctx-hook.sh\" --harness claude --event pre_tool; g=\"$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git -C \"$r\" rev-parse --show-toplevel 2>/dev/null || true)\"; [ -n \"$g\" ] && [ -x \"$g/.context/hooks/ctx-hook.sh\" ] && exec \"$g/.context/hooks/ctx-hook.sh\" --harness claude --event pre_tool; printf '{}\\n'"
           }
         ]
       }
