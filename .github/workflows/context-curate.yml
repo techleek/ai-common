@@ -26,6 +26,7 @@ permissions:
   issues: read
   discussions: read
   pull-requests: write
+  id-token: write
 
 concurrency:
   group: context-curate
@@ -36,7 +37,7 @@ env:
 
 jobs:
   curate:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.GCP_RUNNER_LABELS || '["ubuntu-latest"]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -50,21 +51,75 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Check agent-context CLI token
+      - name: Authenticate to GCP for broker token mint
+        id: broker-gcp-auth
+        if: >-
+          vars.PILOT_BROKER_URL != '' &&
+          vars.BROKER_CI_WIF_PROVIDER != '' &&
+          vars.BROKER_CI_CALLER_SA != ''
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: ${{ vars.BROKER_CI_WIF_PROVIDER }}
+          service_account: ${{ vars.BROKER_CI_CALLER_SA }}
+          token_format: id_token
+          id_token_audience: ${{ vars.PILOT_BROKER_URL }}
+          id_token_include_email: true
+
+      - name: Resolve agent-context CLI token
+        id: install-ctx
         env:
+          PILOT_BROKER_URL: ${{ vars.PILOT_BROKER_URL }}
+          GCP_ID_TOKEN: ${{ steps.broker-gcp-auth.outputs.id_token }}
           AGENT_CONTEXT_TOKEN: ${{ secrets.AGENT_CONTEXT_TOKEN }}
         run: |
-          if [ -z "${AGENT_CONTEXT_TOKEN:-}" ]; then
-            echo "::error::Missing Actions secret AGENT_CONTEXT_TOKEN required to install private agent-context package."
+          set -euo pipefail
+          RESOLVED_TOKEN=""
+          if [ -n "${GCP_ID_TOKEN:-}" ] && [ -n "${PILOT_BROKER_URL:-}" ]; then
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+              echo "::error::Missing GitHub OIDC request environment for broker token mint."
+              exit 1
+            fi
+            sep="&"
+            case "$ACTIONS_ID_TOKEN_REQUEST_URL" in
+              *\?*) sep="&" ;;
+              *) sep="?" ;;
+            esac
+            gh_oidc_json="$(curl -fsSL --connect-timeout 10 --max-time 20 \
+              -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              -H "Accept: application/json; api-version=2.0" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=https%3A%2F%2Fconductor-gh-broker")"
+            gh_oidc_token="$(python3 -c 'import json,sys; v=str(json.load(sys.stdin).get("value") or "").strip(); assert v; print(v)' <<< "$gh_oidc_json")"
+            echo "::add-mask::${gh_oidc_token}"
+            mint_resp="$(curl -fsSL --connect-timeout 10 --max-time 20 \
+              -X POST \
+              -H "Authorization: Bearer ${GCP_ID_TOKEN}" \
+              -H "X-GitHub-OIDC-Token: ${gh_oidc_token}" \
+              -H "Content-Type: application/json" \
+              -d '{"profile":"agent-context-read","repo":"techleek/agent-context"}' \
+              "${PILOT_BROKER_URL%/}/v1/tokens/mint")"
+            RESOLVED_TOKEN="$(python3 -c 'import json,sys; t=str(json.load(sys.stdin).get("token") or "").strip(); assert t; print(t)' <<< "$mint_resp")"
+            echo "::add-mask::${RESOLVED_TOKEN}"
+          elif [ -n "${AGENT_CONTEXT_TOKEN:-}" ]; then
+            RESOLVED_TOKEN="${AGENT_CONTEXT_TOKEN}"
+          fi
+
+          if [ -z "${RESOLVED_TOKEN:-}" ]; then
+            echo "::error::Missing broker OIDC configuration (PILOT_BROKER_URL, BROKER_CI_WIF_PROVIDER, BROKER_CI_CALLER_SA) and legacy secret AGENT_CONTEXT_TOKEN."
             exit 1
           fi
+          delim="EOF_$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
+          {
+            echo "token<<${delim}"
+            echo "${RESOLVED_TOKEN}"
+            echo "${delim}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Checkout agent-context CLI
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: techleek/agent-context
           ref: ${{ env.AGENT_CONTEXT_REF }}
-          token: ${{ secrets.AGENT_CONTEXT_TOKEN }}
+          token: ${{ steps.install-ctx.outputs.token }}
           path: .agent-context-cli-src
           persist-credentials: false
 
