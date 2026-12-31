@@ -2,7 +2,7 @@
 # Docs: https://github.com/techleek/agent-context
 
 [medium]
-type = "github-issues"  # github-issues | github-discussions | local
+type = "mcp"  # github-issues | github-discussions | local | mcp
 repo = "techleek/ai-common"  # owner/repo (leave blank to auto-detect from git remote)
 label = "agent-context"
 discussion_category = "Agent Context"
@@ -12,6 +12,7 @@ close_curated_threads = false
 # (logins match case-insensitively). Run `ctx curate --full` after widening this.
 trusted_associations = ["OWNER", "MEMBER", "COLLABORATOR"]
 trusted_users = []
+mcp_url = "https://agent-ctx-board.cloud.run/mcp?board=techleek/ai-common"
 
 [budgets]
 top_level_chars = 8000
