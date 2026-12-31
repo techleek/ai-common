@@ -457,7 +457,7 @@ class StartReviewPilotTests(unittest.TestCase):
         skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
         text = skill_path.read_text(encoding="utf-8")
         for tok in (
-            "--transport auto|pubsub|iap",
+            "--transport auto|mcp|pubsub|iap|github",
             "--topic <name>",
             "conductor-pilot-events",
             "${GCS_STATUS_BASE}/_worker.json",
@@ -628,14 +628,14 @@ class StartReviewPilotTests(unittest.TestCase):
 
         skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
         text = skill_path.read_text(encoding="utf-8")
-        self.assertIn("--transport auto|pubsub|iap|github", text)
+        self.assertIn("--transport auto|mcp|pubsub|iap|github", text)
 
         # Check explicit --transport github, top-level --transport auto, and GCE --transport auto branches separately
         step1_4_start = text.index("4. Resolve coordinator host target")
         step1_5_start = text.index("5. **If `--diagnose` was passed:**", step1_4_start)
         step1_4 = text[step1_4_start:step1_5_start]
 
-        explicit_gh_start = step1_4.index("- If `--transport github` was explicitly passed:")
+        explicit_gh_start = step1_4.index("- Else if `--transport github` was explicitly passed:")
         local_start = step1_4.index("- Else if `--local` or `--vm \"\"` was passed:", explicit_gh_start)
         explicit_gh_branch = step1_4[explicit_gh_start:local_start]
 
@@ -662,6 +662,8 @@ class StartReviewPilotTests(unittest.TestCase):
         path_c_start = text.index("### Path C: Zero-GCP GitHub Trigger")
         step4_start = text.index("## Step 4: Next Actions & Watch Handoff", path_c_start)
         path_c = text[path_c_start:step4_start]
+        self.assertIn("Never attempt to bypass", path_c)
+        self.assertIn("Path M", path_c)
 
         status_start = path_c.index("1. **If `--status` was passed**")
         dry_start = path_c.index("2. **If `--dry-run` was passed**", status_start)
@@ -679,6 +681,7 @@ class StartReviewPilotTests(unittest.TestCase):
         for tok in (
             'COMMENT_BODY="/local-review --mode ${MODE:-hybrid} --reviewer ${REVIEWER}"',
             '--author ${AUTHOR:-codex-cloud}',
+            '--clear-hold',
             'gh pr comment "${PR_NUM}" -R "${PR_HOST}/${OWNER_REPO}" --body "${COMMENT_BODY}"',
         ):
             self.assertIn(tok, live_bash)
@@ -691,6 +694,62 @@ class StartReviewPilotTests(unittest.TestCase):
         auto_section = step4[auto_start:]
         self.assertIn('TRANSPORT == "github"', auto_section)
         self.assertIn("--transport github --status", auto_section)
+
+    def test_mcp_remote_connector_transport(self):
+        skill_path = ROOT / "skills" / "start-review-pilot" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+
+        self.assertIn("--transport auto|mcp|pubsub|iap|github", text)
+        self.assertIn("--clear-hold", text)
+
+        step1_4_start = text.index("4. Resolve coordinator host target")
+        step1_5_start = text.index("5. **If `--diagnose` was passed:**", step1_4_start)
+        step1_4 = text[step1_4_start:step1_5_start]
+
+        explicit_mcp_start = step1_4.index("- If `--transport mcp` was explicitly passed:")
+        explicit_gh_start = step1_4.index("- Else if `--transport github` was explicitly passed:", explicit_mcp_start)
+        explicit_mcp_branch = step1_4[explicit_mcp_start:explicit_gh_start]
+
+        for tok in (
+            'TARGET_HOST="mcp"',
+            'TRANSPORT="mcp"',
+            "conductor_review_start",
+            "conductor_task_status",
+            "--mode autonomous",
+            "--program",
+            "--codex-env",
+            "--backend",
+            "--conductor-bin",
+        ):
+            self.assertIn(tok, explicit_mcp_branch)
+
+        # Path M appears before Path C and keeps status/dry-run read-only
+        path_m_start = text.index("### Path M: Conductor Remote MCP Connector")
+        path_c_start = text.index("### Path C: Zero-GCP GitHub Trigger", path_m_start)
+        path_m = text[path_m_start:path_c_start]
+
+        for tok in ("deploy/setup-mcp-oauth.sh", "deploy/setup-mcp-connector.sh", "OAuth 2.1"):
+            self.assertIn(tok, path_m)
+
+        status_start = path_m.index("1. **If `--status` was passed**")
+        dry_start = path_m.index("2. **If `--dry-run` was passed**", status_start)
+        live_start = path_m.index("3. **On live launch**:", dry_start)
+        status_section = path_m[status_start:dry_start]
+        dry_section = path_m[dry_start:live_start]
+        live_section = path_m[live_start:]
+
+        self.assertIn("conductor_task_status", status_section)
+        self.assertNotIn("conductor_review_start", status_section)
+        self.assertIn("never calls `conductor_review_start`", dry_section)
+        for tok in ("conductor_review_start", "clear_hold=true", "last_event_id", "unconfirmed"):
+            self.assertIn(tok, live_section)
+
+        # Diagnose mode explicitly forbids calling conductor_review_start
+        diag_start = text.index("## Diagnose Mode (`--diagnose`)")
+        diag_end = text.index("\n## ", diag_start + 1)
+        diag_section = text[diag_start:diag_end]
+        self.assertIn("conductor_review_start", diag_section)
+        self.assertIn("conductor_task_status", diag_section)
 
 
 class SetupConductorTests(unittest.TestCase):
