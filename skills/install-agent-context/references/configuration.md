@@ -20,7 +20,7 @@ Configured in `.context/config.toml` under `[medium]`:
   # [medium.mcp_headers]
   # X-Tenant = "${CTX_TENANT}"
   ```
-  Or point `mcp_command = ["ctx", "mcp", "--board-only", "--medium", "github-issues"]` at a local stdio board server. To migrate existing threads from another medium and remap `.context/state.json`, run `ctx migrate --from github-issues --to mcp --to-mcp-url "<url>" --dry-run` (then without `--dry-run`).
+  Or point `mcp_command = ["ctx", "--medium", "github-issues", "mcp", "--board-only"]` at a local stdio board server. To migrate existing threads from another medium and remap `.context/state.json`, run `ctx migrate --from github-issues --to mcp --to-mcp-url "<url>" --dry-run` (then without `--dry-run`).
 
 ### Author Trust Filtering
 
