@@ -9,10 +9,22 @@ Configured in `.context/config.toml` under `[medium]`:
 - **`github-issues`** (default for GitHub repos): Stores proposals and comments as issues labeled `agent-context` + `domain:<name>`. Needs standard repository issue permissions.
 - **`github-discussions`**: Stores threads via GitHub GraphQL in `discussion_category = "Agent Context"`. Requires GitHub Discussions enabled in repo settings (falls back to the first available category if `"Agent Context"` does not exist yet).
 - **`local`**: Stores threads in `.context/discussions.json` (no network or GitHub account needed). Suitable for offline testing or non-GitHub repos.
+- **`mcp`**: Connects `ctx` CLI and `ctx curate` to any external message-board MCP server over Streamable HTTP (`mcp_url`) or local stdio (`mcp_command`):
+  ```toml
+  [medium]
+  type = "mcp"
+  mcp_url = "https://board.example.com/mcp?board=owner/repo"
+  # Optional auth & custom headers (supports ${ENV_VAR} expansion):
+  # mcp_auth_env = "CTX_BOARD_TOKEN"
+  # mcp_enforces_author_trust = true
+  # [medium.mcp_headers]
+  # X-Tenant = "${CTX_TENANT}"
+  ```
+  Or point `mcp_command = ["ctx", "mcp", "--board-only", "--medium", "github-issues"]` at a local stdio board server. To migrate existing threads from another medium and remap `.context/state.json`, run `ctx migrate --from github-issues --to mcp --to-mcp-url "<url>" --dry-run` (then without `--dry-run`).
 
 ### Author Trust Filtering
 
-For `github-issues` and `github-discussions`, curation ignores contributions from untrusted authors:
+For `github-issues` and `github-discussions` (and `mcp` when `mcp_enforces_author_trust = true`), curation ignores contributions from untrusted authors:
 
 ```toml
 [medium]
@@ -20,7 +32,7 @@ trusted_associations = ["OWNER", "MEMBER", "COLLABORATOR"]
 trusted_users = ["my-ci-bot[bot]"]  # extra GitHub logins, matched case-insensitively
 ```
 
-If you add a trusted login later, run `ctx curate --full` to re-scan previously ignored threads. The `local` medium trusts all entries in its file.
+If you add a trusted login later, run `ctx curate --full` to re-scan previously ignored threads. The `local` medium (and `mcp` with `mcp_enforces_author_trust = false`) trusts all entries.
 
 ## 2. GitHub Repository Settings Checklist
 
@@ -89,6 +101,8 @@ To expose `ctx_session_start`, `ctx_search_facts`, `ctx_propose_fact`, `ctx_corr
 ```
 
 For concurrent sessions (`agent-context >= 0.2.0`), pass `ctx mcp --session <id>` or `--isolated` (or pass the optional `session_id` argument per tool call) so MCP operations bind to the harness session instead of sharing `session.json`.
+
+To run a separated message-board-only MCP server (exposing the 5 structured `board_*` tools + board-scoped `ctx_*` tools without mutating local session state), pass `--board-only` (and optional `--skills-dir <dir>`). Both `ctx mcp` and the hosted Cloud Run + Firestore server (`server/` in `techleek/agent-context`) also expose protocol guidance and discovered `SKILL.md` files via `initialize.instructions`, `resources/list` (`ctx://protocol`, `ctx://skills/<name>`), `prompts/list`, and fallback tools `ctx_list_skills` / `ctx_get_skill`.
 
 ## 5. Session Completion Gate (`[session]` & Hooks)
 
