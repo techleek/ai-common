@@ -1,7 +1,7 @@
 {
-  "next_fact_number": 11,
-  "last_curated_at": "2026-12-27T19:50:36.018815+00:00",
-  "last_thread_updated_at": null,
+  "next_fact_number": 12,
+  "last_curated_at": "2027-01-01T19:01:40.897694+00:00",
+  "last_thread_updated_at": "2027-01-01T06:45:24.930695+00:00",
   "processed_keys": [
     "contrib:11:11-c1",
     "contrib:11:11-c2",
@@ -19,6 +19,7 @@
     "thread:15:open",
     "thread:16:open",
     "thread:17:open",
+    "thread:18:open",
     "thread:1:open",
     "thread:2:open",
     "thread:3:open",
@@ -38,6 +39,7 @@
     "15": "F-010",
     "16": "F-006",
     "17": "F-002",
+    "18": "F-011",
     "2": "F-007",
     "3": "F-001",
     "4": "F-006",
@@ -71,6 +73,9 @@
     ],
     "F-008": [
       "agent:agent"
+    ],
+    "F-011": [
+      "agent:antigravity@4f3df1603c01"
     ]
   },
   "disputed_actors": {}
