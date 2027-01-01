@@ -11,7 +11,7 @@ permissions:
   id-token: write
 
 env:
-  AGENT_CONTEXT_REF: "84eedaecf86aaa0ac4a9582408454966375011d0"
+  AGENT_CONTEXT_REF: "617270713d0dd2e82712c1923b6bd91520179fef"
 
 jobs:
   validate:
