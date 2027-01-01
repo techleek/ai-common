@@ -33,7 +33,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  AGENT_CONTEXT_REF: "617270713d0dd2e82712c1923b6bd91520179fef"
+  AGENT_CONTEXT_REF: "f659377969374e90d2825f5d2af3242e5c87b394"
 
 jobs:
   curate:
