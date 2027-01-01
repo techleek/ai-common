@@ -797,15 +797,20 @@ def cmd_record_run(a: argparse.Namespace) -> None:
         sys.exit("record-run: pass --role <role> or --batch '[...]'")
 
     added = 0
-    rev_planner_model = _planner_model_for_rev(led, rev) or _detect_env_model()
+    current_rev = int(led.get("revision", 1) or 1)
     warned_placeholders: set[str] = set()
     for item in items:
         if isinstance(item, dict):
             raw_m = item.get("model")
             if isinstance(raw_m, str):
                 low = raw_m.strip().lower()
-                if low in _INHERIT_MODEL_TOKENS and rev_planner_model:
-                    item = dict(item, model=rev_planner_model)
+                item_rev_val = _sanitize_nonneg_int(item.get("rev"))
+                item_rev = item_rev_val if (item_rev_val is not None and item_rev_val >= 1) else rev
+                item_planner_model = _planner_model_for_rev(led, item_rev)
+                if item_planner_model is None and item_rev == current_rev:
+                    item_planner_model = _detect_env_model()
+                if low in _INHERIT_MODEL_TOKENS and item_planner_model:
+                    item = dict(item, model=item_planner_model)
                 elif low in _PLACEHOLDER_MODELS and low not in warned_placeholders:
                     warned_placeholders.add(low)
                     print(

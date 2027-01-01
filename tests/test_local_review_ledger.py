@@ -1759,6 +1759,38 @@ class LedgerTest(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+        # 2. Mixed-revision batch resolves inherited models using each row's effective revision
+        sub_mixed = self.wd / "mixed-rev-inherit"
+        sub_mixed.mkdir()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ledger.main([
+                "init", str(sub_mixed), "--base", "abc1234", "--head", "def5678",
+                "--target", "PR #11", "--panel", "bug-hunter,quality", "--model", "gpt-6.2-sol",
+            ])
+            ledger.main([
+                "rev-start", str(sub_mixed), "--head", "9999aaa", "--model", "gemini-4-neon",
+            ])
+            ledger.main([
+                "record-run", str(sub_mixed), "--round", "1", "--batch", json.dumps([
+                    {"rev": 1, "role": "finder", "angle": "bug-hunter", "model": "inherit"},
+                    {"rev": 2, "role": "finder", "angle": "quality", "model": "inherit"},
+                    {"role": "refuter", "angle": "quality", "model": "inherit"},
+                ]),
+            ])
+        led_mixed = ledger.load(sub_mixed)
+        rev1_tel = ledger._build_rev_telemetry(led_mixed, 1)
+        rev2_tel = ledger._build_rev_telemetry(led_mixed, 2)
+        self.assertEqual(rev1_tel["planner_model"], "gpt-6.2-sol")
+        self.assertEqual(rev1_tel["models"], ["gpt-6.2-sol"])
+        rev1_finder = next(r for r in rev1_tel["roles"] if r["role"] == "finder")
+        self.assertEqual(rev1_finder["model"], "gpt-6.2-sol")
+        self.assertEqual(rev2_tel["planner_model"], "gemini-4-neon")
+        self.assertEqual(rev2_tel["models"], ["gemini-4-neon"])
+        rev2_finder = next(r for r in rev2_tel["roles"] if r["role"] == "finder")
+        rev2_refuter = next(r for r in rev2_tel["roles"] if r["role"] == "refuter")
+        self.assertEqual(rev2_finder["model"], "gemini-4-neon")
+        self.assertEqual(rev2_refuter["model"], "gemini-4-neon")
+
     def test_partial_usage_not_merged_with_complete_totals_both_orders(self):
         for order_idx, batch_items in enumerate([
             [
