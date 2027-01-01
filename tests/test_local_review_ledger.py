@@ -1720,6 +1720,77 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(s2["telemetry"]["models"], ["gemini-4-neon"])
         self.assertEqual([r["role"] for r in s2["telemetry"]["roles"]], ["planner", "verifier"])
 
+    def test_placeholder_models_rejected_and_env_or_inherit_resolved(self):
+        import os
+        # 1. Placeholder models are rejected and warned; env var fills concrete planner model
+        sub_env = self.wd / "env-fallback"
+        sub_env.mkdir()
+        prev = {k: os.environ.get(k) for k in ledger._MODEL_ENV_VARS}
+        try:
+            for k in ledger._MODEL_ENV_VARS:
+                os.environ.pop(k, None)
+            os.environ["ANTHROPIC_MODEL"] = "claude-opus-4-6"
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                ledger.main([
+                    "init", str(sub_env), "--base", "abc1234", "--head", "def5678",
+                    "--target", "PR #10", "--panel", "bug-hunter", "--model", "runtime-selected",
+                ])
+                ledger.main([
+                    "record-run", str(sub_env), "--round", "1", "--batch", json.dumps([
+                        {"role": "finder", "angle": "bug-hunter", "tier": "deep", "model": "inherit"},
+                        {"role": "refuter", "angle": "bug-hunter", "tier": "standard", "model": "runtime-selected"},
+                    ]),
+                ])
+                out_p = sub_env / "state.json"
+                ledger.main(["export-state", str(sub_env), "--out", str(out_p), "--cycle", "1"])
+            self.assertIn("runtime-selected", err.getvalue())
+            tel = json.loads(out_p.read_text())["telemetry"]
+            self.assertEqual(tel["planner_model"], "claude-opus-4-6")
+            self.assertEqual(tel["models"], ["claude-opus-4-6"])
+            finder_row = next(r for r in tel["roles"] if r["role"] == "finder")
+            self.assertEqual(finder_row["model"], "claude-opus-4-6")
+            refuter_row = next(r for r in tel["roles"] if r["role"] == "refuter")
+            self.assertNotIn("model", refuter_row)
+        finally:
+            for k, v in prev.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # 2. Mixed-revision batch resolves inherited models using each row's effective revision
+        sub_mixed = self.wd / "mixed-rev-inherit"
+        sub_mixed.mkdir()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ledger.main([
+                "init", str(sub_mixed), "--base", "abc1234", "--head", "def5678",
+                "--target", "PR #11", "--panel", "bug-hunter,quality", "--model", "gpt-6.2-sol",
+            ])
+            ledger.main([
+                "rev-start", str(sub_mixed), "--head", "9999aaa", "--model", "gemini-4-neon",
+            ])
+            ledger.main([
+                "record-run", str(sub_mixed), "--round", "1", "--batch", json.dumps([
+                    {"rev": 1, "role": "finder", "angle": "bug-hunter", "model": "inherit"},
+                    {"rev": 2, "role": "finder", "angle": "quality", "model": "inherit"},
+                    {"role": "refuter", "angle": "quality", "model": "inherit"},
+                ]),
+            ])
+        led_mixed = ledger.load(sub_mixed)
+        rev1_tel = ledger._build_rev_telemetry(led_mixed, 1)
+        rev2_tel = ledger._build_rev_telemetry(led_mixed, 2)
+        self.assertEqual(rev1_tel["planner_model"], "gpt-6.2-sol")
+        self.assertEqual(rev1_tel["models"], ["gpt-6.2-sol"])
+        rev1_finder = next(r for r in rev1_tel["roles"] if r["role"] == "finder")
+        self.assertEqual(rev1_finder["model"], "gpt-6.2-sol")
+        self.assertEqual(rev2_tel["planner_model"], "gemini-4-neon")
+        self.assertEqual(rev2_tel["models"], ["gemini-4-neon"])
+        rev2_finder = next(r for r in rev2_tel["roles"] if r["role"] == "finder")
+        rev2_refuter = next(r for r in rev2_tel["roles"] if r["role"] == "refuter")
+        self.assertEqual(rev2_finder["model"], "gemini-4-neon")
+        self.assertEqual(rev2_refuter["model"], "gemini-4-neon")
+
     def test_partial_usage_not_merged_with_complete_totals_both_orders(self):
         for order_idx, batch_items in enumerate([
             [
