@@ -132,16 +132,18 @@ about as much as a generalist.
 When unsure, leave the angle out and say so in the panel line; ask the user only if the change
 is centred on that area. `--angles` always wins.
 
-Run `L init WORKDIR --base SHA [--head $(git rev-parse HEAD)] --target "<desc>" --panel a,b,... --min-severity <s>` (include `--head` whenever `HEAD` exists so follow-ups and exported state record the starting commit),
+Run `L init WORKDIR --base SHA [--head $(git rev-parse HEAD)] [--model <planner_model>] --target "<desc>" --panel a,b,... --min-severity <s>` (include `--head` whenever `HEAD` exists so follow-ups and exported state record the starting commit, and `--model` with your active concrete model ID when known),
 and tell the user the panel in one line, including what you skipped and why.
 
 ## Step 2: Find
 
 Spawn **one finder per angle, all at once**: dispatch prompt from `references/briefs/README.md`
-with role `finder`, model tier from `references/runtime.md`. Each writes
+with role `finder`, explicitly selecting the concrete model and effort for that angle's tier from `references/runtime.md`. Each writes
 `WORKDIR/r<N>-find-<angle>.json` and replies with a single line. For a diff over
 about 1500 changed lines, give each angle several finders split by area
 (`r<N>-find-<angle>-<area>.json`).
+Record the spawned finders (with their explicit `model`, `tier`, `effort`, and `usd` / `input_tokens` / `output_tokens` if your tool surfaces subagent usage) in one call:
+`L record-run WORKDIR --round N --batch '[{"role":"finder","angle":"...","tier":"...","model":"...","effort":"..."}]'`.
 
 Then run `L ingest WORKDIR --round N --phase find`, which assigns IDs and merges
 duplicates across angles. Skim `L summary WORKDIR`. If two findings are the same
@@ -161,12 +163,13 @@ so one serious finding doesn't move a whole packet to the deep tier. `route` pri
 
 ## Step 3: Refute
 
-Spawn **one refuter per packet, all at once** (role `refuter`, `PACKET` = the packet file): deep tier for `-deep` packets,
+Spawn **one refuter per packet, all at once** (role `refuter`, `PACKET` = the packet file), explicitly selecting the concrete model and effort for the packet's tier: deep tier for `-deep` packets,
 standard for the rest, fast for `lowsev`. A refuter reads
 its packet and the cited code, then takes one stance per finding: `refute` /
 `endorse` / `conflict` / `abstain`. A stance without a `file:line` or guide
 citation counts as `abstain`. It writes the packet name with `packet-refute` replaced by
 `refute` (e.g. `r1-refute-bug-hunter-deep.json`).
+Log the spawned refuters (plus optional `usd`/tokens if reported) in one `L record-run WORKDIR --round N --batch '[...]'` call.
 
 Then run `L ingest WORKDIR --round N --phase refute` and `L triage WORKDIR --round N`.
 Triage:
@@ -178,11 +181,12 @@ Triage:
 
 ## Step 4: Owners (only if triage produced owner packets)
 
-Spawn **one owner per angle that has a packet**, all at once (role `owner`). An
+Spawn **one owner per angle that has a packet**, all at once (role `owner`, deep tier with explicit model/effort). An
 owner is a fresh agent with that angle's mandate. It weighs the finding against
 its refutations and decides `uphold` (the refutation is wrong; say why with
 evidence), `amend` (partly right; adjust severity, scope or fix), `retract`, or
 `unsure`. It writes `r<N>-owner-<angle>.json`.
+Log the spawned owners (plus optional `usd`/tokens) with `L record-run WORKDIR --round N --batch '[...]'`.
 
 Then run `L ingest WORKDIR --round N --phase owner`.
 
@@ -194,7 +198,7 @@ Then run `L ingest WORKDIR --round N --phase owner`.
    `L resolve WORKDIR F7 --status confirmed|rejected|disputed --note "<one line>"`.
    If a finding can be settled by reading a line or two, do it yourself. Otherwise, or
    if a probe is needed, send all such findings to **one arbiter** (a deep-tier worker;
-   role `arbiter` with `IDS`) and apply its decisions with `L resolve`. Your context is the most expensive
+   role `arbiter` with `IDS`, explicit model/effort, logged via `L record-run`) and apply its decisions with `L resolve`. Your context is the most expensive
    one in the review, because every later turn re-reads it, so keep probe output and code out of it.
    Keep `disputed` only for questions about intent that only the user can answer.
    Also spot-check owner `uphold` decisions on high and critical findings, because

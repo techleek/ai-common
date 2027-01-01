@@ -100,6 +100,7 @@ Notes:
   refused or a name doesn't exist, fall back to the nearest tier you have, and note
   it in the report.
 - If the user names models (`--models deep=X,standard=Y,fast=Z`), those win over this table.
+- **Explicit model selection & telemetry recording:** Whenever your tool's spawn mechanism accepts a model parameter, pass the resolved concrete model ID explicitly rather than leaving it implicit. Record the planner model (`L init ... --model <model>` / `L rev-start ... --model <model>`) and log each phase's spawned subagents via `L record-run WORKDIR --round <N> --batch '[...]'` with `role`, `angle` (when applicable), `tier`, concrete `model`, `effort`, and—when the tool reports subagent usage/cost—`usd`, `input_tokens`, `output_tokens`, and `cached_input_tokens`. If subagents inherit the session model or run in-context, still log the role and active session model so `L report` and `L export-state` capture accurate role/model coverage.
 
 ## Adapting to the tool
 

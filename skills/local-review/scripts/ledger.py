@@ -10,7 +10,8 @@ Worker files the planner has workers write into WORKDIR (round N):
     rN-owner-<angle>.json              owners: list of {id, decision, reason, amended, guide?}
 
 Commands (each prints a short summary for the planner):
-    init         WORKDIR --base SHA --target TEXT --panel a,b,c [--min-severity medium] [--head SHA]
+    init         WORKDIR --base SHA --target TEXT --panel a,b,c [--min-severity medium] [--head SHA] [--model MODEL]
+    record-run   WORKDIR (--role ROLE [...] | --batch JSON) [--round N] [--rev R]   (log spawned roles/models/costs)
     ingest       WORKDIR --round N --phase find|refute|owner
     route        WORKDIR --round N [--max-judges 2] [--batch 10]   -> rN-packet-refute-<judge>[-deep][-k].json
     triage       WORKDIR --round N                                 -> rN-packet-owner-*.json, tradeoffs
@@ -18,7 +19,7 @@ Commands (each prints a short summary for the planner):
     merge        WORKDIR DUP_ID --into KEEP_ID                     (duplicate the script missed)
     panel        WORKDIR --set a,b,c                               (change panel for next round)
     guide        WORKDIR list|add|edit|drop|mark-applied ...       (manage style/best-practice proposals)
-    rev-start    WORKDIR --head SHA [--base SHA] [--delta-files ...] [--delta-patch PATH] [--author-json PATH]
+    rev-start    WORKDIR --head SHA [--base SHA] [--delta-files ...] [--delta-patch PATH] [--author-json PATH] [--model MODEL]
     verify-ingest WORKDIR --rev R
     export-state WORKDIR [--out PATH] [--cycle N] [--max-cycles 10]
     import-state WORKDIR --state-json PATH
@@ -32,6 +33,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import sys
@@ -456,6 +458,219 @@ def guide_line(g: dict) -> str:
     return f"{g['id']} [{g['status']}|{g['scope']}|{g['action']}] target={g['target']}{refs}: {summary}"
 
 
+_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
+_ROLE_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
+_SECRET_PREFIXES = ("AIza", "sk-", "ghp_", "github_pat_")
+MAX_TELEMETRY_ROLES = 32
+MAX_TELEMETRY_MODELS = 16
+
+
+def _sanitize_model(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or s.startswith("-") or any(s.startswith(p) for p in _SECRET_PREFIXES):
+        return None
+    if not _MODEL_RE.match(s):
+        return None
+    return s
+
+
+def _sanitize_role_token(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().lower()
+    if not s or not _ROLE_TOKEN_RE.match(s):
+        return None
+    return s
+
+
+def _sanitize_usd(raw: object) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0 or val > 10000.0:
+        return None
+    return round(val, 6)
+
+
+def _sanitize_nonneg_int(raw: object) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if val < 0:
+        return None
+    return val
+
+
+def _normalize_invocation(item: dict, *, default_rev: int, default_round: int | None = None) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    role = _sanitize_role_token(item.get("role"))
+    if not role:
+        return None
+    rev_val = _sanitize_nonneg_int(item.get("rev"))
+    rev = rev_val if (rev_val is not None and rev_val >= 1) else default_rev
+    out: dict = {"rev": rev, "role": role}
+    rnd_val = _sanitize_nonneg_int(item.get("round"))
+    if rnd_val is None and default_round is not None and default_round >= 1:
+        rnd_val = default_round
+    if rnd_val is not None and rnd_val >= 1:
+        out["round"] = rnd_val
+    angle = _sanitize_role_token(item.get("angle"))
+    if angle:
+        out["angle"] = angle
+    tier = _sanitize_role_token(item.get("tier"))
+    if tier:
+        out["tier"] = tier
+    model = _sanitize_model(item.get("model"))
+    if model:
+        out["model"] = model
+    effort = _sanitize_role_token(item.get("effort"))
+    if effort:
+        out["effort"] = effort
+    cnt = _sanitize_nonneg_int(item.get("count"))
+    if cnt is not None and cnt > 1:
+        out["count"] = cnt
+    usd = _sanitize_usd(item.get("usd"))
+    if usd is None:
+        usd = _sanitize_usd(item.get("cost_usd"))
+    if usd is not None:
+        out["usd"] = usd
+    inp = _sanitize_nonneg_int(item.get("input_tokens"))
+    if inp is not None:
+        out["input_tokens"] = inp
+    out_tok = _sanitize_nonneg_int(item.get("output_tokens"))
+    if out_tok is not None:
+        out["output_tokens"] = out_tok
+    cac = _sanitize_nonneg_int(item.get("cached_input_tokens"))
+    if cac is None:
+        cac = _sanitize_nonneg_int(item.get("cached_tokens"))
+    if cac is not None:
+        out["cached_input_tokens"] = cac
+    return out
+
+
+def _append_invocation(led: dict, item: dict, *, default_rev: int | None = None, default_round: int | None = None) -> dict | None:
+    rev = default_rev if default_rev is not None else int(led.get("revision", 1) or 1)
+    norm = _normalize_invocation(item, default_rev=rev, default_round=default_round)
+    if norm is None:
+        return None
+    led.setdefault("invocations", []).append(norm)
+    return norm
+
+
+def _build_rev_telemetry(led: dict, rev: int) -> dict | None:
+    raw = led.get("invocations")
+    if not isinstance(raw, list) or not raw:
+        return None
+    scoped = [r for r in raw if isinstance(r, dict) and int(r.get("rev", rev) or rev) == rev]
+    if not scoped:
+        return None
+
+    # Aggregate identical (role, angle, tier, model, effort) rows while preserving first-seen order.
+    agg_order: list[tuple] = []
+    agg: dict[tuple, dict] = {}
+    models: list[str] = []
+    seen_models: set[str] = set()
+    planner_model: str | None = None
+
+    for item in scoped:
+        norm = _normalize_invocation(item, default_rev=rev)
+        if norm is None:
+            continue
+        m = norm.get("model")
+        if m:
+            if norm["role"] == "planner" and planner_model is None:
+                planner_model = m
+            if m not in seen_models and len(models) < MAX_TELEMETRY_MODELS:
+                seen_models.add(m)
+                models.append(m)
+        key = (
+            norm["role"],
+            norm.get("angle") or "",
+            norm.get("tier") or "",
+            m or "",
+            norm.get("effort") or "",
+            "usd" in norm,
+            "input_tokens" in norm,
+            "output_tokens" in norm,
+            "cached_input_tokens" in norm,
+        )
+        if key not in agg:
+            if len(agg_order) >= MAX_TELEMETRY_ROLES:
+                continue
+            row: dict = {"role": norm["role"]}
+            for k in ("angle", "tier", "model", "effort"):
+                if k in norm:
+                    row[k] = norm[k]
+            row["count"] = norm.get("count", 1)
+            for k in ("usd", "input_tokens", "output_tokens", "cached_input_tokens"):
+                if k in norm:
+                    row[k] = norm[k]
+            agg[key] = row
+            agg_order.append(key)
+        else:
+            row = agg[key]
+            row["count"] = row.get("count", 1) + norm.get("count", 1)
+            if "usd" in norm:
+                row["usd"] = round(float(row.get("usd", 0.0)) + float(norm["usd"]), 6)
+            for k in ("input_tokens", "output_tokens", "cached_input_tokens"):
+                if k in norm:
+                    row[k] = int(row.get(k, 0)) + int(norm[k])
+
+    roles_out: list[dict] = []
+    for key in agg_order:
+        row = dict(agg[key])
+        if row.get("count", 1) <= 1:
+            row.pop("count", None)
+        roles_out.append(row)
+
+    if not roles_out and not models:
+        return None
+    out: dict = {}
+    if planner_model:
+        out["planner_model"] = planner_model
+    if models:
+        out["models"] = models
+    if roles_out:
+        out["roles"] = roles_out
+    return out
+
+
+def _format_telemetry_line(telemetry: dict | None) -> str | None:
+    if not isinstance(telemetry, dict):
+        return None
+    parts: list[str] = []
+    models = telemetry.get("models") or []
+    if models:
+        parts.append("models: " + ", ".join(models))
+    roles = telemetry.get("roles") or []
+    if roles:
+        role_bits: list[str] = []
+        for r in roles:
+            label = f"{r['role']}:{r['angle']}" if r.get("angle") else r["role"]
+            cnt = r.get("count", 1)
+            if cnt and cnt > 1:
+                label += f" x{cnt}"
+            extras: list[str] = []
+            if r.get("model"):
+                extras.append(r["model"])
+            if r.get("usd") is not None:
+                extras.append(f"${r['usd']:.4f}" if r["usd"] < 0.01 else f"${r['usd']:.2f}")
+            if extras:
+                label += f" ({', '.join(extras)})"
+            role_bits.append(label)
+        parts.append("roles: " + ", ".join(role_bits))
+    return " · ".join(parts) if parts else None
+
+
 # --------------------------------------------------------------------------- #
 def cmd_init(a) -> None:
     wd = Path(a.workdir)
@@ -465,9 +680,54 @@ def cmd_init(a) -> None:
                "panel": [p.strip() for p in a.panel.split(",") if p.strip()],
                "revision": 1,
                "revisions": [{"rev": 1, "base": a.base, "head": head, "prev_head": "", "delta_files": []}],
-               "next_id": 1, "next_guide_id": 1, "findings": [], "guide_proposals": [], "rounds": []}
+               "next_id": 1, "next_guide_id": 1, "findings": [], "guide_proposals": [], "rounds": [],
+               "invocations": []}
+        planner_model = getattr(a, "model", None)
+        if planner_model:
+            _append_invocation(led, {"role": "planner", "model": planner_model}, default_rev=1)
         save(wd, led)
     print(f"ledger initialised in {wd}; panel: {', '.join(led['panel'])}")
+
+
+def cmd_record_run(a: argparse.Namespace) -> None:
+    wd = Path(a.workdir)
+    led = load(wd)
+    rev = a.rev if a.rev is not None else int(led.get("revision", 1) or 1)
+    default_round = a.round
+    items: list[dict] = []
+    if a.batch:
+        try:
+            raw_batch = json.loads(a.batch)
+        except json.JSONDecodeError as e:
+            sys.exit(f"record-run: invalid --batch JSON: {e}")
+        if not isinstance(raw_batch, list):
+            sys.exit("record-run: --batch must be a JSON array of role objects")
+        items.extend(raw_batch)
+    if a.role:
+        items.append({
+            "role": a.role,
+            "angle": a.angle,
+            "tier": a.tier,
+            "model": a.model,
+            "effort": a.effort,
+            "round": a.round,
+            "rev": rev,
+            "usd": a.usd,
+            "input_tokens": a.input_tokens,
+            "output_tokens": a.output_tokens,
+            "cached_input_tokens": a.cached_tokens,
+        })
+    if not items:
+        sys.exit("record-run: pass --role <role> or --batch '[...]'")
+
+    added = 0
+    for item in items:
+        if _append_invocation(led, item, default_rev=rev, default_round=default_round) is not None:
+            added += 1
+    if added == 0:
+        sys.exit("record-run: no valid invocations recorded (check role/model values)")
+    save(wd, led)
+    print(f"recorded {added} invocation(s) for rev {rev}")
 
 
 def ingest_find(wd: Path, led: dict, rnd: int) -> None:
@@ -795,6 +1055,9 @@ def cmd_rev_start(a: argparse.Namespace) -> None:
         "delta_files": delta_list,
     }
     revisions.append(rev_entry)
+    planner_model = getattr(a, "model", None)
+    if planner_model:
+        _append_invocation(led, {"role": "planner", "model": planner_model}, default_rev=new_rev)
 
     responded_ids: set[str] = set()
     if a.author_json:
@@ -1376,6 +1639,19 @@ def cmd_export_state(a: argparse.Namespace) -> None:
         "tradeoffs": san_tradeoffs(led.get("tradeoffs")),
         "guide_proposals": san_proposals(led.get("guide_proposals")),
     }
+    telemetry = _build_rev_telemetry(led, rev)
+    if telemetry:
+        state["telemetry"] = telemetry
+
+    if _compact_bytes(state) > MAX_STATE_BYTES and "telemetry" in state:
+        # Preserve active finding evidence before optional telemetry.
+        slim_tel = {k: v for k, v in state["telemetry"].items() if k in ("planner_model", "models") and v}
+        if slim_tel:
+            state["telemetry"] = slim_tel
+        else:
+            state.pop("telemetry", None)
+    if _compact_bytes(state) > MAX_STATE_BYTES and "telemetry" in state:
+        state.pop("telemetry", None)
 
     if _compact_bytes(state) > MAX_STATE_BYTES:
         for item in state["findings"]:
@@ -1737,16 +2013,20 @@ def cmd_report(a) -> None:
     rounds = max([f["round_found"] for f in led["findings"]] or [1])
     panels = " · ".join(f"R{r['n']}: {', '.join(r.get('finders') or r['panel'])}" for r in led.get("rounds", []))
 
+    telemetry_line = _format_telemetry_line(_build_rev_telemetry(led, rev))
     if rev == 1:
         out = [f"# Local review: {led['target']} (base {led['base'][:10]})", "",
                f"**Verdict:** {verdict} · {len(conf)} confirmed ({counts or 'none'}) · {len(disp)} disputed · {len(rej)} rejected/retracted",
-               f"**Rounds:** {rounds} · Finders: {panels or ', '.join(led['panel'])}", "", "## Confirmed"]
+               f"**Rounds:** {rounds} · Finders: {panels or ', '.join(led['panel'])}"]
     else:
         head_s = (led.get("head") or "")[:10]
         base_str = f"base {led['base'][:10]}" + (f", head {head_s}" if head_s else "")
         out = [f"# Local review (Rev {rev}): {led['target']} ({base_str})", "",
                f"**Verdict:** {verdict} · {len(conf)} confirmed ({counts or 'none'}) · {len(fixed)} fixed · {len(disp)} disputed · {len(rej)} rejected/retracted",
-               f"**Rounds:** {rounds} · Finders: {panels or ', '.join(led['panel'])}", "", "## Confirmed"]
+               f"**Rounds:** {rounds} · Finders: {panels or ', '.join(led['panel'])}"]
+    if telemetry_line:
+        out.append(f"**Models & roles:** {telemetry_line}")
+    out += ["", "## Confirmed"]
 
     major = [f for f in conf if SEV[f["severity"]] >= SEV["medium"]]
     minor = [f for f in conf if SEV[f["severity"]] < SEV["medium"]]
@@ -1869,7 +2149,7 @@ def cmd_report(a) -> None:
 
 
 LOCKED_MUTATING_CMDS = {
-    "ingest", "route", "triage", "resolve", "merge", "panel",
+    "record-run", "ingest", "route", "triage", "resolve", "merge", "panel",
     "rev-start", "verify-ingest", "guide", "status", "report",
 }
 
@@ -1880,6 +2160,14 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("init"); p.add_argument("workdir"); p.add_argument("--base", required=True)
     p.add_argument("--target", required=True); p.add_argument("--panel", required=True)
     p.add_argument("--min-severity", default="medium"); p.add_argument("--head", default="")
+    p.add_argument("--model")
+    p = sub.add_parser("record-run"); p.add_argument("workdir")
+    p.add_argument("--role"); p.add_argument("--angle"); p.add_argument("--tier")
+    p.add_argument("--model"); p.add_argument("--effort")
+    p.add_argument("--round", type=int); p.add_argument("--rev", type=int)
+    p.add_argument("--usd", type=float); p.add_argument("--input-tokens", type=int)
+    p.add_argument("--output-tokens", type=int); p.add_argument("--cached-tokens", type=int)
+    p.add_argument("--batch")
     p = sub.add_parser("ingest"); p.add_argument("workdir"); p.add_argument("--round", type=int, required=True)
     p.add_argument("--phase", choices=["find", "refute", "owner"], required=True)
     p = sub.add_parser("route"); p.add_argument("workdir"); p.add_argument("--round", type=int, required=True)
@@ -1892,7 +2180,7 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("panel"); p.add_argument("workdir"); p.add_argument("--set", required=True)
     p = sub.add_parser("rev-start"); p.add_argument("workdir"); p.add_argument("--head", required=True)
     p.add_argument("--base"); p.add_argument("--delta-files"); p.add_argument("--delta-patch")
-    p.add_argument("--author-json")
+    p.add_argument("--author-json"); p.add_argument("--model")
     p = sub.add_parser("verify-ingest"); p.add_argument("workdir"); p.add_argument("--rev", type=int, required=True)
     p = sub.add_parser("export-state"); p.add_argument("workdir"); p.add_argument("--out")
     p.add_argument("--cycle", type=int); p.add_argument("--max-cycles", type=int, default=10)
