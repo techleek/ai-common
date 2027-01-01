@@ -18,11 +18,12 @@ This repository uses an **autonomous, discussion-driven knowledge base** curated
 **Every agent working in this repository MUST:**
 1. **Start & scan the board before acting**: Run `ctx start --task "<goal>"` (use `.agents/skills/agent-context/scripts/ctx` whenever the repo pins an install source or `ctx` is not on `PATH`; pass a unique `--session <id>` across `start`, contributions, and `close` when multiple agents share one checkout without `CTX_SESSION_ID`), review the Shortlist below and relevant domain file(s), and check active/uncurated threads with `ctx board` / `ctx read #N` (MCP: `ctx_list_threads` / `ctx_read_thread`).
 2. **Discuss & contribute via `ctx` CLI or `ctx mcp`** (never edit curated files directly; reply on existing threads instead of opening duplicates, and reuse existing domains):
-   - **Join an open thread / mid-task note**: `ctx reply #N -m "<reply>"` | `ctx post --domain <domain> --kind note|question|warning -m "<message>"`
-   - **New durable invariant/pitfall**: `ctx propose --domain <domain> [--scope global|domain] --fact "<concise fact>" --evidence "<path/PR>"`
-   - **Verify / refine / challenge `[F-NNN]` or `#N`**: `ctx +1 F-NNN --evidence "<ref>"` | `ctx clarify F-NNN -m "<detail>"` | `ctx dispute F-NNN -m "<reason>"` | `ctx supersede F-NNN -r "<updated>"`
+   - **Mid-task question, warning, or WIP observation** (before a durable fact is confirmed): `ctx post --domain <domain> --kind question|warning|note|observation -m "<message>"`
+   - **Join an open thread**: `ctx reply #N -m "<reply>"` (add `--clarify`/`--dispute`/`--supersede`/`--propose` when refining or promoting)
+   - **Confirmed durable invariant/pitfall**: `ctx propose --domain <domain> [--scope global|domain] --fact "<concise fact>" --evidence "<path/PR>"`
+   - **Refine, challenge, replace, or verify `[F-NNN]`** (prefer these over plain `reply` when updating a curated fact): `ctx clarify F-NNN -m "<detail>"` | `ctx supersede F-NNN -r "<updated>"` | `ctx dispute F-NNN -m "<reason>"` | `ctx +1 F-NNN --evidence "<ref>"`
    - **Move between global & domain**: `ctx demote F-NNN -m "<reason>"` | `ctx promote F-NNN -m "<reason>"`
-3. **Close before finishing (hard gate)**: End every task with `ctx close --summary "<outcome>"` (plus `--verified F-NNN`, which also posts `+1` to the board, or `--no-context-reason "<why>"` if code changed without new `ctx` contributions, passing the same `--session <id>` when manual). Unclosed or prematurely closed tasks fail `ctx check-closed`.
+3. **Close before finishing (hard gate)**: End every task with `ctx close --summary "<outcome>"` (plus `--verified F-NNN`, which records local verification and posts `+1` when not recently corroborated or already well-corroborated, or `--no-context-reason "<why>"` if code changed without new `ctx` contributions, passing the same `--session <id>` when manual). Unclosed or prematurely closed tasks fail `ctx check-closed`.
 <!-- ctx:section=instructions:end -->
 
 

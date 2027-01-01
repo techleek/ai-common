@@ -628,7 +628,7 @@ SELF_REAL="$(_realpath "$0" 2>/dev/null || printf '%s' "$0")"
 # 3. VENV_ROOT="$CACHE_ROOT/venvs", CACHE_VENV="$VENV_ROOT/$SOURCE_HASH" -> relative symlink "${SOURCE_HASH}.v.<suffix>".
 # 4. Bootstrap lock path is LOCK_FILE="${CACHE_VENV}.flock".
 # 5. Best-effort fallback symlink is CURRENT_LINK="$CACHE_ROOT/current-venv" -> "$CACHE_VENV".
-INSTALL_SOURCE="${CTX_INSTALL_SOURCE:-git+https://github.com/techleek/agent-context.git@617270713d0dd2e82712c1923b6bd91520179fef}"
+INSTALL_SOURCE="${CTX_INSTALL_SOURCE:-git+https://github.com/techleek/agent-context.git@f659377969374e90d2825f5d2af3242e5c87b394}"
 TOKEN_ENV="${CTX_TOKEN_ENV-AGENT_CONTEXT_TOKEN}"
 PY_BIN="$(_find_python311 || true)"
 
