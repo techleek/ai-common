@@ -1667,6 +1667,59 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual((s3["verdict"], s3["turn"]), ("fix first", "author"))
         self.assertEqual((s10["verdict"], s10["turn"]), ("needs_human", "human"))
 
+    def test_record_run_and_export_telemetry_per_revision(self):
+        self.run_cmd(
+            "init", "--base", "abc1234", "--head", "def5678",
+            "--target", "PR #1", "--panel", "correctness-reliability,bug-hunter,quality",
+            "--model", "gpt-6.2-sol",
+        )
+        batch = json.dumps([
+            {"role": "finder", "angle": "bug-hunter", "tier": "deep", "model": "gpt-6.2-sol", "effort": "high", "usd": 0.125, "input_tokens": 12000, "output_tokens": 1500},
+            {"role": "finder", "angle": "quality", "tier": "standard", "model": "gpt-6.2-terra", "effort": "medium", "usd": 0.04},
+            {"role": "refuter", "angle": "bug-hunter", "tier": "standard", "model": "gpt-6.2-terra", "effort": "medium", "usd": 0.02},
+            {"role": "refuter", "angle": "bug-hunter", "tier": "standard", "model": "gpt-6.2-terra", "effort": "medium", "usd": 0.03},
+            # Secret-like model name should be stripped (role still recorded without secret)
+            {"role": "owner", "angle": "security", "tier": "deep", "model": "sk-secret-key-123"},
+        ])
+        self.run_cmd("record-run", "--round", "1", "--batch", batch)
+        self.run_cmd(
+            "record-run", "--role", "arbiter", "--tier", "deep", "--model", "claude-opus-5-5",
+            "--effort", "high", "--usd", "0.08", "--input-tokens", "5000", "--output-tokens", "800",
+        )
+
+        # Report should include Models & roles line
+        rep = self.wd / "report.md"
+        self.run_cmd("report", "--out", str(rep))
+        rep_text = rep.read_text()
+        self.assertIn("**Models & roles:**", rep_text)
+        self.assertIn("gpt-6.2-sol", rep_text)
+        self.assertIn("refuter:bug-hunter x2", rep_text)
+        self.assertNotIn("sk-secret-key-123", rep_text)
+
+        # Export state for rev 1
+        s1_path = self.wd / "state-rev1.json"
+        self.run_cmd("export-state", "--out", str(s1_path), "--cycle", "1")
+        s1 = json.loads(s1_path.read_text())
+        tel = s1["telemetry"]
+        self.assertEqual(tel["planner_model"], "gpt-6.2-sol")
+        self.assertEqual(tel["models"], ["gpt-6.2-sol", "gpt-6.2-terra", "claude-opus-5-5"])
+        roles = tel["roles"]
+        ref_row = next(r for r in roles if r["role"] == "refuter")
+        self.assertEqual(ref_row["count"], 2)
+        self.assertAlmostEqual(ref_row["usd"], 0.05)
+        owner_row = next(r for r in roles if r["role"] == "owner")
+        self.assertNotIn("model", owner_row)
+
+        # Rev 2 should scope telemetry strictly to rev 2
+        self.run_cmd("rev-start", "--head", "9999aaa", "--model", "gemini-4-neon")
+        self.run_cmd("record-run", "--role", "verifier", "--tier", "deep", "--model", "gemini-4-neon")
+        s2_path = self.wd / "state-rev2.json"
+        self.run_cmd("export-state", "--out", str(s2_path), "--cycle", "2")
+        s2 = json.loads(s2_path.read_text())
+        self.assertEqual(s2["telemetry"]["planner_model"], "gemini-4-neon")
+        self.assertEqual(s2["telemetry"]["models"], ["gemini-4-neon"])
+        self.assertEqual([r["role"] for r in s2["telemetry"]["roles"]], ["planner", "verifier"])
+
 
 if __name__ == "__main__":
     unittest.main()

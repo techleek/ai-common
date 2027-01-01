@@ -41,17 +41,17 @@ Shorthands:
    - Run the repo's targeted or fast test suite once on `HEAD` (keeping only `tail -15` in planner context) and note any change in `WORKDIR/context.md`.
 3. **Start revision & verify prior findings:**
    - Run:
-     `L rev-start WORKDIR --head <head_sha> [--base <merge_base>] --delta-patch WORKDIR/rev<R>-delta.patch [--author-json WORKDIR/gh-state.json]`
-     (pass `--author-json` whenever `gh-state.json` has a `latest_author` comment newer than `latest_review`). Note `next_round` and any `rev<R>-packet-verify*.json` files printed.
-   - Spawn **one `verifier` worker per packet** in parallel (`-deep` on deep tier, standard packet on standard tier), passing `REV=<R>`, `PACKET=<packet>`, `DELTA=rev<R>-delta.patch`.
+     `L rev-start WORKDIR --head <head_sha> [--base <merge_base>] [--model <planner_model>] --delta-patch WORKDIR/rev<R>-delta.patch [--author-json WORKDIR/gh-state.json]`
+     (pass `--author-json` whenever `gh-state.json` has a `latest_author` comment newer than `latest_review`, and `--model` with your active concrete model ID when known). Note `next_round` and any `rev<R>-packet-verify*.json` files printed.
+   - Spawn **one `verifier` worker per packet** in parallel (`-deep` on deep tier, standard packet on standard tier, selecting the concrete model/effort explicitly), passing `REV=<R>`, `PACKET=<packet>`, `DELTA=rev<R>-delta.patch`, and log them via `L record-run WORKDIR --rev <R> --batch '[...]'` (with `usd`/tokens if reported).
    - Run `L verify-ingest WORKDIR --rev <R>`.
-   - If any verifier returned `disputed`, arbitrate as in Step 5 (use an arbiter if a probe is needed).
+   - If any verifier returned `disputed`, arbitrate as in Step 5 (use an arbiter if a probe is needed, logged via `L record-run`).
 4. **Scaled-down delta bug hunt (ratchet rule):**
    - If `rev<R>-delta.patch` is empty (author only replied with rebuttals), skip finders.
    - Otherwise, pick a lean delta panel: `bug-hunter,quality` for small fixes (`<= 80` lines) or `correctness-reliability,bug-hunter,quality`, adding conditional angles (`concurrency`, `security`, `performance`, `api-compat`) **only** when `rev<R>-delta.patch` directly changes behavior in that area.
-   - Run `L panel WORKDIR --set <delta_panel>` and spawn fresh `finder` workers with `ROUND=<next_round>`, `REV=<R>`, `DELTA=rev<R>-delta.patch`, and `FOCUS="Focus on bugs and regressions introduced by rev<R>-delta.patch; ignore low/nit items on untouched lines."`.
+   - Run `L panel WORKDIR --set <delta_panel>` and spawn fresh `finder` workers (explicit model/effort per tier) with `ROUND=<next_round>`, `REV=<R>`, `DELTA=rev<R>-delta.patch`, and `FOCUS="Focus on bugs and regressions introduced by rev<R>-delta.patch; ignore low/nit items on untouched lines."`. Log the spawned finders via `L record-run WORKDIR --round <next_round> --rev <R> --batch '[...]'`.
    - Run `L ingest WORKDIR --round <next_round> --phase find`.
-   - Route, refute, and triage any new findings `>= min_severity` (`L route`, refuters, `L triage`, owners/arbiter). Do not re-open infinite low/nit churn on untouched lines; leave unrelated minor items out or mark resolved if out of scope.
+   - Route, refute, and triage any new findings `>= min_severity` (`L route`, refuters, `L triage`, owners/arbiter, logging each spawned phase with `L record-run`). Do not re-open infinite low/nit churn on untouched lines; leave unrelated minor items out or mark resolved if out of scope.
 5. **Draft report, hygiene check, export state, and post:**
    - Run `L report WORKDIR --out WORKDIR/report-rev<R>.md` and edit it in place to add a brief summary, trade-off recommendations, and coverage notes.
    - Run `L export-state WORKDIR --out WORKDIR/state-rev<R>.json --cycle <cycle> --max-cycles <M>`.
