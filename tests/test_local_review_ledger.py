@@ -1720,6 +1720,45 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(s2["telemetry"]["models"], ["gemini-4-neon"])
         self.assertEqual([r["role"] for r in s2["telemetry"]["roles"]], ["planner", "verifier"])
 
+    def test_placeholder_models_rejected_and_env_or_inherit_resolved(self):
+        import os
+        # 1. Placeholder models are rejected and warned; env var fills concrete planner model
+        sub_env = self.wd / "env-fallback"
+        sub_env.mkdir()
+        prev = {k: os.environ.get(k) for k in ledger._MODEL_ENV_VARS}
+        try:
+            for k in ledger._MODEL_ENV_VARS:
+                os.environ.pop(k, None)
+            os.environ["ANTHROPIC_MODEL"] = "claude-opus-4-6"
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                ledger.main([
+                    "init", str(sub_env), "--base", "abc1234", "--head", "def5678",
+                    "--target", "PR #10", "--panel", "bug-hunter", "--model", "runtime-selected",
+                ])
+                ledger.main([
+                    "record-run", str(sub_env), "--round", "1", "--batch", json.dumps([
+                        {"role": "finder", "angle": "bug-hunter", "tier": "deep", "model": "inherit"},
+                        {"role": "refuter", "angle": "bug-hunter", "tier": "standard", "model": "runtime-selected"},
+                    ]),
+                ])
+                out_p = sub_env / "state.json"
+                ledger.main(["export-state", str(sub_env), "--out", str(out_p), "--cycle", "1"])
+            self.assertIn("runtime-selected", err.getvalue())
+            tel = json.loads(out_p.read_text())["telemetry"]
+            self.assertEqual(tel["planner_model"], "claude-opus-4-6")
+            self.assertEqual(tel["models"], ["claude-opus-4-6"])
+            finder_row = next(r for r in tel["roles"] if r["role"] == "finder")
+            self.assertEqual(finder_row["model"], "claude-opus-4-6")
+            refuter_row = next(r for r in tel["roles"] if r["role"] == "refuter")
+            self.assertNotIn("model", refuter_row)
+        finally:
+            for k, v in prev.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
     def test_partial_usage_not_merged_with_complete_totals_both_orders(self):
         for order_idx, batch_items in enumerate([
             [
