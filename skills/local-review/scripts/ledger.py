@@ -598,6 +598,10 @@ def _build_rev_telemetry(led: dict, rev: int) -> dict | None:
             norm.get("tier") or "",
             m or "",
             norm.get("effort") or "",
+            "usd" in norm,
+            "input_tokens" in norm,
+            "output_tokens" in norm,
+            "cached_input_tokens" in norm,
         )
         if key not in agg:
             if len(agg_order) >= MAX_TELEMETRY_ROLES:
@@ -1638,6 +1642,16 @@ def cmd_export_state(a: argparse.Namespace) -> None:
     telemetry = _build_rev_telemetry(led, rev)
     if telemetry:
         state["telemetry"] = telemetry
+
+    if _compact_bytes(state) > MAX_STATE_BYTES and "telemetry" in state:
+        # Preserve active finding evidence before optional telemetry.
+        slim_tel = {k: v for k, v in state["telemetry"].items() if k in ("planner_model", "models") and v}
+        if slim_tel:
+            state["telemetry"] = slim_tel
+        else:
+            state.pop("telemetry", None)
+    if _compact_bytes(state) > MAX_STATE_BYTES and "telemetry" in state:
+        state.pop("telemetry", None)
 
     if _compact_bytes(state) > MAX_STATE_BYTES:
         for item in state["findings"]:

@@ -1720,6 +1720,77 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(s2["telemetry"]["models"], ["gemini-4-neon"])
         self.assertEqual([r["role"] for r in s2["telemetry"]["roles"]], ["planner", "verifier"])
 
+    def test_partial_usage_not_merged_with_complete_totals_both_orders(self):
+        for order_idx, batch_items in enumerate([
+            [
+                {"role": "finder", "angle": "bug-hunter", "tier": "deep", "model": "gpt-6.2-sol", "usd": 0.05},
+                {"role": "finder", "angle": "bug-hunter", "tier": "deep", "model": "gpt-6.2-sol"},
+            ],
+            [
+                {"role": "finder", "angle": "bug-hunter", "tier": "deep", "model": "gpt-6.2-sol"},
+                {"role": "finder", "angle": "bug-hunter", "tier": "deep", "model": "gpt-6.2-sol", "usd": 0.05},
+            ],
+        ]):
+            sub_wd = self.wd / f"order-{order_idx}"
+            sub_wd.mkdir()
+            with contextlib.redirect_stdout(io.StringIO()):
+                ledger.main(["init", str(sub_wd), "--base", "abc1234", "--head", "def5678", "--target", "PR #2", "--panel", "bug-hunter"])
+                ledger.main(["record-run", str(sub_wd), "--round", "1", "--batch", json.dumps(batch_items)])
+                out_p = sub_wd / "state.json"
+                ledger.main(["export-state", str(sub_wd), "--out", str(out_p), "--cycle", "1"])
+            tel = json.loads(out_p.read_text())["telemetry"]
+            self.assertEqual(len(tel["roles"]), 2)
+            with_usd = [r for r in tel["roles"] if "usd" in r]
+            without_usd = [r for r in tel["roles"] if "usd" not in r]
+            self.assertEqual(len(with_usd), 1)
+            self.assertEqual(len(without_usd), 1)
+            self.assertNotIn("count", with_usd[0])
+            self.assertNotIn("count", without_usd[0])
+            self.assertAlmostEqual(with_usd[0]["usd"], 0.05)
+
+    def test_export_state_trims_telemetry_before_compacting_active_evidence(self):
+        self.run_cmd("init", "--base", "abc1234", "--head", "def5678", "--target", "PR #3", "--panel", "bug-hunter,quality")
+        # Create confirmed findings whose total serialized size sits just below MAX_STATE_BYTES (28KB)
+        ev_text = "E" * 800
+        findings = [
+            {
+                "title": f"Bug {i}",
+                "file": f"src/mod_{i}.py",
+                "line": 10 + i,
+                "severity": "high",
+                "scenario": "S" * 800,
+                "evidence": ev_text,
+                "suggested_fix": "F" * 800,
+            }
+            for i in range(10)
+        ]
+        self.write("r1-find-bug-hunter.json", findings)
+        self.run_cmd("ingest", "--round", "1", "--phase", "find")
+        for i in range(1, 11):
+            self.run_cmd("resolve", f"F{i}", "--status", "confirmed", "--note", "confirmed")
+
+        base_path = self.wd / "state-no-tel.json"
+        self.run_cmd("export-state", "--out", str(base_path), "--cycle", "1")
+        base_state = json.loads(base_path.read_text())
+        self.assertGreater(ledger._compact_bytes(base_state), 26000)
+        self.assertLess(ledger._compact_bytes(base_state), ledger.MAX_STATE_BYTES)
+        self.assertFalse(base_state.get("state_compacted", False))
+        base_evidences = [f["evidence"] for f in base_state["findings"]]
+        self.assertTrue(all(len(e) == 800 for e in base_evidences))
+
+        # Add 12 telemetry rows with usage that push total size past 28KB
+        batch = [
+            {"role": "finder", "angle": f"angle-{i}", "tier": "deep", "model": f"gpt-6.2-sol-{i}",
+             "effort": "high", "usd": 0.12, "input_tokens": 10000, "output_tokens": 2000, "cached_input_tokens": 5000}
+            for i in range(12)
+        ]
+        self.run_cmd("record-run", "--round", "1", "--batch", json.dumps(batch))
+        with_tel_path = self.wd / "state-with-tel.json"
+        self.run_cmd("export-state", "--out", str(with_tel_path), "--cycle", "1")
+        with_tel_state = json.loads(with_tel_path.read_text())
+        self.assertFalse(with_tel_state.get("state_compacted", False))
+        self.assertEqual([f["evidence"] for f in with_tel_state["findings"]], base_evidences)
+
 
 if __name__ == "__main__":
     unittest.main()
