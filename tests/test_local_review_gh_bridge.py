@@ -1475,6 +1475,50 @@ class GhBridgeTest(unittest.TestCase):
             self.assertIsNone(gh_bridge.parse_envelope(deep_fenced))
             self.assertIsNone(gh_bridge.parse_envelope(deep_inline))
 
+        # 9. F18/F19/F20/F22: unclosed fence, <!-- inside closed fence, inline backticks, and skip warning
+        unclosed_with_real = (
+            "```python\nprint(1)\n\n"
+            '<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
+        )
+        self.assertEqual(gh_bridge.parse_envelope(unclosed_with_real)[1]["verdict"], "ship")
+        open_comment_in_fence = (
+            "```html\n<!-- unclosed comment in code block\n```\n\n"
+            '<!-- local-review:review:v1\n{"verdict":"fix first","turn":"author","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
+        )
+        self.assertEqual(gh_bridge.parse_envelope(open_comment_in_fence)[1]["verdict"], "fix first")
+        inline_ticks = (
+            "```inline``` not a fence opener\n\n"
+            '<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
+        )
+        self.assertEqual(gh_bridge.parse_envelope(inline_ticks)[1]["verdict"], "ship")
+        err_skip = io.StringIO()
+        with contextlib.redirect_stderr(err_skip):
+            self.assertIsNone(gh_bridge.parse_envelope("```\n<!-- local-review:review:v1 {\"verdict\":\"ship\"} -->\n```\n"))
+        self.assertIn("skipped local-review envelope inside a fenced code block", err_skip.getvalue())
+
+        # 10. F24 & F26: usd=None falls back to cost_usd; human table preserved by shedding telemetry before truncation
+        tel24 = gh_bridge._build_author_telemetry(
+            "claude-opus-5-6",
+            json.dumps([{"role": "fixer", "usd": None, "cost_usd": 0.5}]),
+        )
+        self.assertEqual(tel24["roles"][1]["usd"], 0.5)
+        table_md = "## Author response\n\n" + ("row-data\n" * 60)
+        payload26 = {
+            "schema": 1,
+            "kind": "author",
+            "op_id": "op26",
+            "responses": [],
+            "telemetry": {
+                "planner_model": "claude-opus-5-6",
+                "models": ["claude-opus-5-6"],
+                "roles": [{"role": "fixer", "angle": f"a{i}", "model": "claude-opus-5-6"} for i in range(20)],
+            },
+        }
+        with contextlib.redirect_stderr(io.StringIO()):
+            out26 = gh_bridge._compose_author_comment_with_telemetry_fallback(table_md, payload26, limit=900)
+        self.assertNotIn("Report truncated", out26)
+        self.assertIn("row-data", out26)
+
 
 if __name__ == "__main__":
     unittest.main()

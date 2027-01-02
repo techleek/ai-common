@@ -775,12 +775,22 @@ def cmd_init(a) -> None:
                "next_id": 1, "next_guide_id": 1, "findings": [], "guide_proposals": [], "rounds": [],
                "invocations": []}
         raw_planner_model = getattr(a, "model", None)
-        planner_model = _sanitize_model(raw_planner_model) or _detect_env_model()
-        if raw_planner_model and _is_placeholder_model(raw_planner_model):
-            print(
-                f"init: ignored placeholder --model {raw_planner_model!r}; pass the actual concrete model ID (e.g. claude-opus-4-6, gpt-6.2-sol, gemini-4-neon)",
-                file=sys.stderr,
-            )
+        raw_stripped = raw_planner_model.strip() if isinstance(raw_planner_model, str) else ""
+        is_placeholder = bool(raw_stripped and _is_placeholder_model(raw_stripped))
+        planner_model = _sanitize_model(raw_stripped) if raw_stripped else None
+        if raw_stripped and planner_model is None:
+            if is_placeholder:
+                print(
+                    f"init: ignored placeholder --model {raw_stripped!r}; pass the actual concrete model ID (e.g. claude-opus-5-6, gpt-6.2-sol, gemini-4-neon)",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"init: warning: ignored invalid --model {raw_stripped!r}; not falling back to environment model",
+                    file=sys.stderr,
+                )
+        if planner_model is None and (not raw_stripped or is_placeholder):
+            planner_model = _detect_env_model()
         if planner_model:
             _append_invocation(led, {"role": "planner", "model": planner_model}, default_rev=1)
         elif raw_planner_model:
@@ -1175,12 +1185,22 @@ def cmd_rev_start(a: argparse.Namespace) -> None:
     }
     revisions.append(rev_entry)
     raw_planner_model = getattr(a, "model", None)
-    planner_model = _sanitize_model(raw_planner_model) or _detect_env_model()
-    if raw_planner_model and _is_placeholder_model(raw_planner_model):
-        print(
-            f"rev-start: ignored placeholder --model {raw_planner_model!r}; pass the actual concrete model ID (e.g. claude-opus-4-6, gpt-6.2-sol, gemini-4-neon)",
-            file=sys.stderr,
-        )
+    raw_stripped = raw_planner_model.strip() if isinstance(raw_planner_model, str) else ""
+    is_placeholder = bool(raw_stripped and _is_placeholder_model(raw_stripped))
+    planner_model = _sanitize_model(raw_stripped) if raw_stripped else None
+    if raw_stripped and planner_model is None:
+        if is_placeholder:
+            print(
+                f"rev-start: ignored placeholder --model {raw_stripped!r}; pass the actual concrete model ID (e.g. claude-opus-5-6, gpt-6.2-sol, gemini-4-neon)",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"rev-start: warning: ignored invalid --model {raw_stripped!r}; not falling back to environment model",
+                file=sys.stderr,
+            )
+    if planner_model is None and (not raw_stripped or is_placeholder):
+        planner_model = _detect_env_model()
     if planner_model:
         _append_invocation(led, {"role": "planner", "model": planner_model}, default_rev=new_rev)
     elif raw_planner_model:

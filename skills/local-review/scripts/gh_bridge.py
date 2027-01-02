@@ -106,19 +106,32 @@ def encode_envelope(kind: str, payload: dict[str, Any]) -> str:
 
 
 def _compute_fenced_ranges(text: str) -> list[tuple[int, int]]:
-    """Return (start, end) byte ranges of outer markdown fenced code blocks."""
+    """Return (start, end) byte ranges of properly closed outer markdown fenced code blocks."""
     ranges: list[tuple[int, int]] = []
     open_char: str | None = None
     open_len = 0
     open_start = 0
     offset = 0
     for line in text.splitlines(keepends=True):
-        stripped = line.lstrip(" \t")
+        # CommonMark: up to 3 leading spaces (optional blockquote `>` prefixes allowed)
+        s = line
+        while True:
+            leading_spaces = len(s) - len(s.lstrip(" "))
+            if leading_spaces <= 3 and s[leading_spaces:].startswith(">"):
+                s = s[leading_spaces + 1:]
+                if s.startswith(" "):
+                    s = s[1:]
+                continue
+            break
+        leading_spaces = len(s) - len(s.lstrip(" "))
+        stripped = s[leading_spaces:] if leading_spaces <= 3 else ""
         if open_char is None:
             if stripped.startswith(("```", "~~~")):
                 ch = stripped[0]
                 run = len(stripped) - len(stripped.lstrip(ch))
-                if run >= 3:
+                info = stripped[run:].rstrip("\r\n")
+                # Backtick fence info strings cannot contain backticks (CommonMark)
+                if run >= 3 and (ch != "`" or "`" not in info):
                     open_char = ch
                     open_len = run
                     open_start = offset
@@ -130,18 +143,17 @@ def _compute_fenced_ranges(text: str) -> list[tuple[int, int]]:
                     open_char = None
                     open_len = 0
         offset += len(line)
-    if open_char is not None:
-        ranges.append((open_start, len(text)))
+    # Intentionally ignore unclosed fences so a stray/truncated opener never hides a trailing envelope (F18/F20).
     return ranges
 
 
-def _inside_ranges(pos: int, ranges: list[tuple[int, int]]) -> bool:
+def _enclosing_range_end(pos: int, ranges: list[tuple[int, int]]) -> int | None:
     for s, e in ranges:
         if pos < s:
-            return False
+            return None
         if s <= pos < e:
-            return True
-    return False
+            return e
+    return None
 
 
 def _parse_following_fenced_json(after: str) -> tuple[dict[str, Any], int] | None:
@@ -183,17 +195,22 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
     fenced_ranges = _compute_fenced_ranges(text)
     pos = 0
     n = len(text)
-    last: tuple[str, dict[str, Any]] | None = None
+    last_inline: tuple[str, dict[str, Any]] | None = None
+    last_fenced: tuple[str, dict[str, Any]] | None = None
+    skipped_fenced_marker = False
     while pos < n:
         start = text.find("<!--", pos)
         if start == -1:
             break
+        range_end = _enclosing_range_end(start, fenced_ranges)
+        if range_end is not None:
+            if "local-review:" in text[start:range_end]:
+                skipped_fenced_marker = True
+            pos = range_end
+            continue
         end = text.find("-->", start + 4)
         if end == -1:
             break
-        if _inside_ranges(start, fenced_ranges):
-            pos = end + 3
-            continue
         inner = text[start + 4:end].lstrip()
         kind: str | None = None
         rest = ""
@@ -215,7 +232,7 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
             if fenced is not None:
                 obj, consumed = fenced
                 pos += consumed
-                last = (kind, obj)
+                last_fenced = (kind, obj)
             else:
                 print(
                     f"warning: malformed local-review:{kind}:v1 envelope (empty or missing fenced JSON); ignored",
@@ -230,8 +247,11 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
         if not isinstance(obj, dict):
             print(f"warning: non-object local-review:{kind}:v1 envelope; ignored", file=sys.stderr)
             continue
-        last = (kind, obj)
-    return last
+        last_inline = (kind, obj)
+    result = last_inline if last_inline is not None else last_fenced
+    if result is None and skipped_fenced_marker:
+        print("warning: skipped local-review envelope inside a fenced code block; ignored", file=sys.stderr)
+    return result
 
 
 def _strip_html_comments(body: str) -> str:
@@ -1133,14 +1153,15 @@ def _build_author_telemetry(raw_model: str | None, raw_roles_json: str | None) -
                     if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
                         entry[tok_field] = tv
                         break
-            raw_usd = item.get("usd") if "usd" in item else item.get("cost_usd")
-            if isinstance(raw_usd, (int, float)) and not isinstance(raw_usd, bool):
-                try:
-                    f_usd = float(raw_usd)
-                except (OverflowError, ValueError, TypeError):
-                    f_usd = float("nan")
-                if math.isfinite(f_usd) and 0.0 <= f_usd <= 10000.0:
-                    entry["usd"] = round(f_usd, 6)
+            for raw_usd in (item.get("usd"), item.get("cost_usd")):
+                if isinstance(raw_usd, (int, float)) and not isinstance(raw_usd, bool):
+                    try:
+                        f_usd = float(raw_usd)
+                    except (OverflowError, ValueError, TypeError):
+                        f_usd = float("nan")
+                    if math.isfinite(f_usd) and 0.0 <= f_usd <= 10000.0:
+                        entry["usd"] = round(f_usd, 6)
+                        break
             roles.append(entry)
 
     if author_model and not any(r.get("role") in ("author", "planner") for r in roles):
@@ -1154,25 +1175,28 @@ def _build_author_telemetry(raw_model: str | None, raw_roles_json: str | None) -
     return tel
 
 
-def _compose_author_comment_with_telemetry_fallback(md: str, payload: dict[str, Any]) -> str:
-    """Compose an author comment, shedding optional telemetry before failing comment size limits."""
-    try:
-        return compose_comment(md, "author", payload)
-    except ValueError:
-        tel = payload.get("telemetry")
-        if not isinstance(tel, dict):
-            raise
-    if tel.get("roles"):
-        trimmed_tel = {k: v for k, v in tel.items() if k != "roles"}
-        trimmed_payload = {**payload, "telemetry": trimmed_tel}
-        try:
-            print("post-author: warning: comment exceeded size limit; omitting telemetry.roles", file=sys.stderr)
-            return compose_comment(md, "author", trimmed_payload)
-        except ValueError:
-            pass
-    stripped_payload = {k: v for k, v in payload.items() if k != "telemetry"}
-    print("post-author: warning: comment exceeded size limit; omitting optional telemetry", file=sys.stderr)
-    return compose_comment(md, "author", stripped_payload)
+def _compose_author_comment_with_telemetry_fallback(md: str, payload: dict[str, Any], limit: int = COMMENT_LIMIT) -> str:
+    """Compose an author comment, shedding optional telemetry before truncating the human table or failing limits."""
+    def _fits_untruncated(p: dict[str, Any]) -> bool:
+        env = encode_envelope("author", p)
+        clean_md = (md or "").rstrip()
+        full = f"{clean_md}\n\n{env}\n" if clean_md else f"{env}\n"
+        return len(full) <= limit
+
+    if _fits_untruncated(payload):
+        return compose_comment(md, "author", payload, limit=limit)
+    tel = payload.get("telemetry")
+    if isinstance(tel, dict):
+        if tel.get("roles"):
+            trimmed_tel = {k: v for k, v in tel.items() if k != "roles"}
+            trimmed_payload = {**payload, "telemetry": trimmed_tel}
+            if _fits_untruncated(trimmed_payload):
+                print("post-author: warning: comment exceeded size limit; omitting telemetry.roles", file=sys.stderr)
+                return compose_comment(md, "author", trimmed_payload, limit=limit)
+        stripped_payload = {k: v for k, v in payload.items() if k != "telemetry"}
+        print("post-author: warning: comment exceeded size limit; omitting optional telemetry", file=sys.stderr)
+        return compose_comment(md, "author", stripped_payload, limit=limit)
+    return compose_comment(md, "author", payload, limit=limit)
 
 
 def cmd_post_author(a: argparse.Namespace) -> int:
