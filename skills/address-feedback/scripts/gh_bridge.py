@@ -105,81 +105,11 @@ def encode_envelope(kind: str, payload: dict[str, Any]) -> str:
     return f"<!-- local-review:{kind}:v1\n{raw}\n-->"
 
 
-_LIST_MARKER_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+")
-
-
-def _parse_line_container(line: str) -> tuple[int, str]:
-    """Return (blockquote_depth, stripped_content_after_container_prefixes)."""
-    s = line
-    depth = 0
-    while True:
-        leading_spaces = len(s) - len(s.lstrip(" "))
-        if leading_spaces <= 3 and s[leading_spaces:].startswith(">"):
-            depth += 1
-            s = s[leading_spaces + 1:]
-            if s.startswith(" "):
-                s = s[1:]
-            continue
-        break
-    leading_spaces = len(s) - len(s.lstrip(" "))
-    if leading_spaces <= 3:
-        s = s[leading_spaces:]
-        m = _LIST_MARKER_RE.match(s)
-        if m:
-            s = s[m.end():]
-    else:
-        # Allow list-item content indentation (4-7 spaces) for closed fenced examples inside lists (F29)
-        s = s[leading_spaces:] if leading_spaces <= 7 else ""
-    return depth, s
-
-
-def _compute_fenced_ranges(text: str) -> list[tuple[int, int]]:
-    """Return (start, end) byte ranges of properly closed outer markdown fenced code blocks."""
-    ranges: list[tuple[int, int]] = []
-    open_char: str | None = None
-    open_len = 0
-    open_depth = 0
-    open_start = 0
-    offset = 0
-    for line in text.splitlines(keepends=True):
-        depth, stripped = _parse_line_container(line)
-        if open_char is not None and depth < open_depth:
-            # Blockquote container ended: close the quoted fence at the previous line boundary (F27/F33).
-            ranges.append((open_start, offset))
-            open_char = None
-            open_len = 0
-            open_depth = 0
-        if open_char is None:
-            if stripped.startswith(("```", "~~~")):
-                ch = stripped[0]
-                run = len(stripped) - len(stripped.lstrip(ch))
-                info = stripped[run:].rstrip("\r\n")
-                # Backtick fence info strings cannot contain backticks (CommonMark)
-                if run >= 3 and (ch != "`" or "`" not in info):
-                    open_char = ch
-                    open_len = run
-                    open_depth = depth
-                    open_start = offset
-        else:
-            if depth == open_depth and stripped.startswith(open_char):
-                run = len(stripped) - len(stripped.lstrip(open_char))
-                if run >= open_len and not stripped[run:].strip():
-                    ranges.append((open_start, offset + len(line)))
-                    open_char = None
-                    open_len = 0
-                    open_depth = 0
-        offset += len(line)
-    # Intentionally ignore unclosed top-level fences so a stray/truncated opener never hides a trailing envelope.
-    return ranges
-
-
-def _enclosing_range_end(pos: int, ranges: list[tuple[int, int]]) -> int | None:
-    for s, e in ranges:
-        if pos < s:
-            return None
-        if s <= pos < e:
-            return e
-    return None
+def _is_top_level_marker_line(text: str, pos: int) -> bool:
+    """Return True if pos starts on a top-level line (at most 3 leading spaces, no blockquote/list/prose prefix)."""
+    line_start = text.rfind("\n", 0, pos) + 1
+    prefix = text[line_start:pos]
+    return len(prefix) <= 3 and all(ch == " " for ch in prefix)
 
 
 def _parse_following_fenced_json(after: str) -> tuple[dict[str, Any], int] | None:
@@ -198,7 +128,7 @@ def _parse_following_fenced_json(after: str) -> tuple[dict[str, Any], int] | Non
     body = after_open[body_start:]
     offset = 0
     close_span: tuple[int, int] | None = None
-    for line in body.splitlines(keepends=True):
+    for line in re.findall(r"[^\n]*\n|[^\n]+", body):
         s = line.lstrip(" \t")
         if s.startswith("```") and not s[3:].strip():
             close_span = (offset, offset + len(line))
@@ -217,24 +147,22 @@ def _parse_following_fenced_json(after: str) -> tuple[dict[str, Any], int] | Non
 
 
 def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
+    """Parse the last valid `<!-- local-review:(review|author):v1 {...} -->` envelope.
+
+    Inline envelopes are parsed identically to base (no Markdown fence modelling).
+    The fenced-JSON fallback (`<!-- local-review:(review|author):v1 -->` followed by ```json)
+    is accepted only when no valid inline envelope exists and the marker + fenced block is at
+    top level (<= 3 leading spaces) as the final non-whitespace content of the comment.
+    """
     text = body or ""
-    fenced_ranges = _compute_fenced_ranges(text)
     pos = 0
     n = len(text)
     last_inline: tuple[str, dict[str, Any]] | None = None
-    last_fenced: tuple[str, dict[str, Any]] | None = None
-    last_fenced_at_end = False
-    skipped_fenced_marker = False
+    last_trailing_fenced: tuple[str, dict[str, Any]] | None = None
     while pos < n:
         start = text.find("<!--", pos)
         if start == -1:
             break
-        range_end = _enclosing_range_end(start, fenced_ranges)
-        if range_end is not None:
-            if "local-review:" in text[start:range_end]:
-                skipped_fenced_marker = True
-            pos = range_end
-            continue
         end = text.find("-->", start + 4)
         if end == -1:
             break
@@ -249,41 +177,39 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
                     kind = k
                     rest = after.strip()
                 break
+        next_open = text.find("<!--", start + 4, end)
+        next_pos_on_fail = next_open if next_open != -1 else end + 3
         if kind is None:
-            next_open = text.find("<!--", start + 4, end)
-            pos = next_open if next_open != -1 else end + 3
+            pos = next_pos_on_fail
             continue
         pos = end + 3
         if not rest:
-            fenced = _parse_following_fenced_json(text[pos:])
-            if fenced is not None:
-                obj, consumed = fenced
-                pos += consumed
-                last_fenced = (kind, obj)
-                last_fenced_at_end = not text[pos:].strip()
-            else:
-                print(
-                    f"warning: malformed local-review:{kind}:v1 envelope (empty or missing fenced JSON); ignored",
-                    file=sys.stderr,
-                )
+            if _is_top_level_marker_line(text, start):
+                fenced = _parse_following_fenced_json(text[pos:])
+                if fenced is not None:
+                    obj, consumed = fenced
+                    after_fenced = pos + consumed
+                    if not text[after_fenced:].strip():
+                        last_trailing_fenced = (kind, obj)
+                    pos = after_fenced
+                else:
+                    print(
+                        f"warning: malformed local-review:{kind}:v1 envelope (empty or missing fenced JSON); ignored",
+                        file=sys.stderr,
+                    )
             continue
         try:
             obj = json.loads(rest)
         except (ValueError, RecursionError) as e:
             print(f"warning: malformed local-review:{kind}:v1 envelope ({e}); ignored", file=sys.stderr)
+            pos = next_pos_on_fail
             continue
         if not isinstance(obj, dict):
             print(f"warning: non-object local-review:{kind}:v1 envelope; ignored", file=sys.stderr)
+            pos = next_pos_on_fail
             continue
         last_inline = (kind, obj)
-        last_fenced_at_end = False
-    result = last_inline if last_inline is not None else last_fenced
-    # F27/F28: if a marker + fenced JSON is the final content of the comment, always honour it.
-    if last_fenced is not None and last_fenced_at_end:
-        result = last_fenced
-    if result is None and skipped_fenced_marker:
-        print("warning: skipped local-review envelope inside a fenced code block; ignored", file=sys.stderr)
-    return result
+    return last_inline if last_inline is not None else last_trailing_fenced
 
 
 def _strip_html_comments(body: str) -> str:

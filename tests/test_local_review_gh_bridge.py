@@ -1334,12 +1334,13 @@ class GhBridgeTest(unittest.TestCase):
         self.assertEqual((rc_term, ev_term["event"], ev_term["rev"]), (3, "terminal", 1))
 
     def test_fenced_json_envelope_and_author_telemetry(self):
-        # 1. Fenced JSON immediately after empty marker is parsed cleanly
+        # 1. Trailing top-level fenced JSON immediately after empty marker is parsed cleanly
         fenced = (
+            "**Ship**\n\n"
             "<!-- local-review:review:v1 -->\n"
             "```json\n"
             '{"verdict": "ship", "turn": "done", "head_sha": "abc123", "findings": []}\n'
-            "```\n\n**Ship**"
+            "```\n"
         )
         parsed = gh_bridge.parse_envelope(fenced)
         self.assertIsNotNone(parsed)
@@ -1475,26 +1476,19 @@ class GhBridgeTest(unittest.TestCase):
             self.assertIsNone(gh_bridge.parse_envelope(deep_fenced))
             self.assertIsNone(gh_bridge.parse_envelope(deep_inline))
 
-        # 9. F18/F19/F20/F22: unclosed fence, <!-- inside closed fence, inline backticks, and skip warning
-        unclosed_with_real = (
-            "```python\nprint(1)\n\n"
-            '<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
-        )
-        self.assertEqual(gh_bridge.parse_envelope(unclosed_with_real)[1]["verdict"], "ship")
-        open_comment_in_fence = (
-            "```html\n<!-- unclosed comment in code block\n```\n\n"
-            '<!-- local-review:review:v1\n{"verdict":"fix first","turn":"author","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
-        )
-        self.assertEqual(gh_bridge.parse_envelope(open_comment_in_fence)[1]["verdict"], "fix first")
-        inline_ticks = (
-            "```inline``` not a fence opener\n\n"
-            '<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
-        )
-        self.assertEqual(gh_bridge.parse_envelope(inline_ticks)[1]["verdict"], "ship")
-        err_skip = io.StringIO()
-        with contextlib.redirect_stderr(err_skip):
-            self.assertIsNone(gh_bridge.parse_envelope("```\n<!-- local-review:review:v1 {\"verdict\":\"ship\"} -->\n```\n"))
-        self.assertIn("skipped local-review envelope inside a fenced code block", err_skip.getvalue())
+        # 9. Base-parity table: inline envelopes parse identically to base (no Markdown fence modelling),
+        # including unclosed fences, list-item fences, YAML 4-space fences, inline backticks, U+2028,
+        # and unterminated <!-- markers before the real envelope.
+        for shape in (
+            '```python\nprint(1)\n\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n',
+            '```html\n<!-- unclosed comment in code block\n```\n\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n',
+            '```html\n<!-- local-review:review:v1 {"verdict":"fix first"\n```\n\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n',
+            '```inline``` not a fence opener\n\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n',
+            '- ```rust\n  let x = 1;\n  ```\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n```\ntrailing\n```\n',
+            '```yaml\nexample: |\n    ```\n    inner\n```\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n```text\nlater\n```\n',
+            'note\u2028```python\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n```\nlater\n```\n',
+        ):
+            self.assertEqual(gh_bridge.parse_envelope(shape)[1]["verdict"], "ship")
 
         # 10. F24 & F26: usd=None falls back to cost_usd; human table preserved by shedding telemetry before truncation
         tel24 = gh_bridge._build_author_telemetry(
@@ -1519,40 +1513,46 @@ class GhBridgeTest(unittest.TestCase):
         self.assertNotIn("Report truncated", out26)
         self.assertIn("row-data", out26)
 
-        # 11. F33 & F35: container-aware blockquote fences + backtick-info with later closer + mixed inline/fenced precedence
-        bq_inside_top = (
-            '<!-- local-review:review:v1\n{"verdict":"fix first","turn":"author","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
-            "```md\n"
-            "> ```\n"
-            '<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":2,"head_sha":"h1","findings":[]}\n-->\n'
+        # 11. Replan: fenced-JSON fallback accepted only at top level as final content when no inline envelope exists
+        trailing_fenced_after_unclosed = (
+            "- ```py\n  print(1)\n\n"
+            "<!-- local-review:review:v1 -->\n"
+            "```json\n"
+            '{"verdict":"fix first","turn":"author","rev":1,"head_sha":"h1","findings":[]}\n'
             "```\n"
         )
-        self.assertEqual(gh_bridge.parse_envelope(bq_inside_top)[1]["verdict"], "fix first")
+        self.assertEqual(gh_bridge.parse_envelope(trailing_fenced_after_unclosed)[1]["verdict"], "fix first")
 
-        unclosed_bq_then_real = (
-            "> ```\n> quoted text\n\n"
-            '<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
+        # Quoted fenced example inside outer ````md ... ```` or followed by prose is rejected (not final content)
+        quoted_fenced_only = (
+            "````md\n"
+            "<!-- local-review:review:v1 -->\n"
+            "```json\n"
+            '{"verdict":"ship","turn":"done","rev":2,"head_sha":"h1","findings":[]}\n'
             "```\n"
+            "````\n"
         )
-        self.assertEqual(gh_bridge.parse_envelope(unclosed_bq_then_real)[1]["verdict"], "ship")
+        self.assertIsNone(gh_bridge.parse_envelope(quoted_fenced_only))
 
-        backtick_info_with_later_close = (
-            "```inline``` text\n"
-            '<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
-            "```\n"
-        )
-        self.assertEqual(gh_bridge.parse_envelope(backtick_info_with_later_close)[1]["verdict"], "ship")
+        # Non-top-level fenced examples (4-space indented, blockquoted, list-prefixed) are rejected
+        for prefix in ("    ", "> ", "- "):
+            non_top = (
+                f"{prefix}<!-- local-review:review:v1 -->\n"
+                f"{prefix}```json\n"
+                f'{prefix}{{"verdict":"ship"}}\n'
+                f"{prefix}```\n"
+            )
+            self.assertIsNone(gh_bridge.parse_envelope(non_top))
 
-        # Non-trailing fenced example does not beat inline; trailing fenced envelope at end DOES win (F27/F28)
-        mixed_inline_beats_nontrailing_fenced = (
+        # Real inline envelope always beats any trailing fenced example (base parity, F38)
+        inline_beats_trailing_fenced = (
             '<!-- local-review:review:v1\n{"verdict":"fix first","turn":"author","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
             '<!-- local-review:review:v1 -->\n```json\n{"verdict":"ship","turn":"done","rev":2,"head_sha":"h1","findings":[]}\n```\n'
-            "trailing prose\n"
         )
-        self.assertEqual(gh_bridge.parse_envelope(mixed_inline_beats_nontrailing_fenced)[1]["verdict"], "fix first")
+        self.assertEqual(gh_bridge.parse_envelope(inline_beats_trailing_fenced)[1]["verdict"], "fix first")
 
-        # 12. F30 & F35: ledger init/rev-start invalid --model does not fall back to ANTHROPIC_MODEL,
-        # and record-run --model inherit does not sneak env model back in
+        # 12. F30, F35 & F43: ledger init AND rev-start invalid --model do not fall back to ANTHROPIC_MODEL,
+        # record-run --model inherit respects model_rejected, and a model-less planner record (F43) does NOT block inheritance
         prev3 = {k: os.environ.get(k) for k in gh_bridge._MODEL_ENV_VARS}
         try:
             for k in gh_bridge._MODEL_ENV_VARS:
@@ -1569,10 +1569,38 @@ class GhBridgeTest(unittest.TestCase):
                     "record-run", str(wd_led), "--round", "1",
                     "--batch", json.dumps([{"role": "finder", "angle": "bug-hunter", "model": "inherit"}]),
                 ])
+                # F35: also test rev-start with invalid --model
+                ledger_mod.main([
+                    "rev-start", str(wd_led), "--head", "ghi", "--model", "Invalid Rev Model",
+                ])
+                ledger_mod.main([
+                    "record-run", str(wd_led), "--round", "1",
+                    "--batch", json.dumps([{"role": "finder", "angle": "bug-hunter", "model": "inherit"}]),
+                ])
             led_data = ledger_mod.load(wd_led)
-            tel_led = ledger_mod._build_rev_telemetry(led_data, 1)
-            self.assertNotIn("planner_model", tel_led)
-            self.assertEqual(tel_led.get("models", []), [])
+            for rev_n in (1, 2):
+                tel_led = ledger_mod._build_rev_telemetry(led_data, rev_n)
+                self.assertNotIn("planner_model", tel_led)
+                self.assertEqual(tel_led.get("models", []), [])
+
+            # F43: model-less planner record (--usd only, no rejected --model) must still allow env-model inheritance
+            wd_led2 = self.td / "led-modelless-planner"
+            wd_led2.mkdir()
+            os.environ.pop("ANTHROPIC_MODEL", None)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                ledger_mod.main([
+                    "init", str(wd_led2), "--base", "abc", "--head", "def",
+                    "--target", "PR #74", "--panel", "bug-hunter",
+                ])
+                os.environ["ANTHROPIC_MODEL"] = "claude-opus-5-6"
+                ledger_mod.main(["record-run", str(wd_led2), "--role", "planner", "--usd", "1.0"])
+                ledger_mod.main([
+                    "record-run", str(wd_led2), "--round", "1",
+                    "--batch", json.dumps([{"role": "finder", "angle": "bug-hunter", "model": "inherit"}]),
+                ])
+            led_data2 = ledger_mod.load(wd_led2)
+            tel_led2 = ledger_mod._build_rev_telemetry(led_data2, 1)
+            self.assertIn("claude-opus-5-6", tel_led2.get("models", []))
         finally:
             for k, v in prev3.items():
                 if v is None:

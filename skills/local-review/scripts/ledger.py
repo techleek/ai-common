@@ -785,6 +785,7 @@ def cmd_init(a) -> None:
                     file=sys.stderr,
                 )
             else:
+                led["revisions"][0]["model_rejected"] = True
                 print(
                     f"init: warning: ignored invalid --model {raw_stripped!r}; not falling back to environment model",
                     file=sys.stderr,
@@ -832,6 +833,11 @@ def cmd_record_run(a: argparse.Namespace) -> None:
 
     added = 0
     current_rev = int(led.get("revision", 1) or 1)
+    rejected_revs = {
+        int(r.get("rev", 0) or 0)
+        for r in (led.get("revisions") or [])
+        if isinstance(r, dict) and r.get("model_rejected")
+    }
     warned_placeholders: set[str] = set()
     for item in items:
         if isinstance(item, dict):
@@ -841,13 +847,7 @@ def cmd_record_run(a: argparse.Namespace) -> None:
                 item_rev_val = _sanitize_nonneg_int(item.get("rev"))
                 item_rev = item_rev_val if (item_rev_val is not None and item_rev_val >= 1) else rev
                 item_planner_model = _planner_model_for_rev(led, item_rev)
-                has_planner_for_rev = any(
-                    isinstance(inv, dict)
-                    and int(inv.get("rev", item_rev) or item_rev) == item_rev
-                    and _sanitize_role_token(inv.get("role")) == "planner"
-                    for inv in (led.get("invocations") or [])
-                )
-                if item_planner_model is None and item_rev == current_rev and not has_planner_for_rev:
+                if item_planner_model is None and item_rev == current_rev and item_rev not in rejected_revs:
                     item_planner_model = _detect_env_model()
                 if low in _INHERIT_MODEL_TOKENS and item_planner_model:
                     item = dict(item, model=item_planner_model)
@@ -1201,6 +1201,7 @@ def cmd_rev_start(a: argparse.Namespace) -> None:
                 file=sys.stderr,
             )
         else:
+            rev_entry["model_rejected"] = True
             print(
                 f"rev-start: warning: ignored invalid --model {raw_stripped!r}; not falling back to environment model",
                 file=sys.stderr,
