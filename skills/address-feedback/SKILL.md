@@ -81,8 +81,10 @@ python3 SKILL_DIR/scripts/gh_bridge.py post-author \
   --in-reply-to-comment <latest_review.comment_id> \
   --head <current HEAD SHA> \
   --prev-head <latest_review.payload.head_sha> \
+  --model <your concrete model ID, e.g. claude-opus-4-6> \
   --summary "<one-line summary of fixes / rebuttals>"
 ```
+(Pass `--model` with your actual concrete model ID—never placeholders like `runtime-selected`/`default`/`inherit`—and optionally `--roles '[...]'` if you spawned worker subagents during the turn.)
 
 (If all items are pushback without a commit, run the `post-author` command directly.)
 Save the returned `comment_id` and update `HEAD_SHA` to `<current HEAD SHA>`. If `--watch` is not set, report the posted comment URL and stop.

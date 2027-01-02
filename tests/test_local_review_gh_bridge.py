@@ -1333,6 +1333,46 @@ class GhBridgeTest(unittest.TestCase):
         )
         self.assertEqual((rc_term, ev_term["event"], ev_term["rev"]), (3, "terminal", 1))
 
+    def test_fenced_json_envelope_and_author_telemetry(self):
+        # 1. Fenced JSON immediately after empty marker is parsed cleanly
+        fenced = (
+            "<!-- local-review:review:v1 -->\n"
+            "```json\n"
+            '{"verdict": "ship", "turn": "done", "head_sha": "abc123", "findings": []}\n'
+            "```\n\n**Ship**"
+        )
+        parsed = gh_bridge.parse_envelope(fenced)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed[0], "review")
+        self.assertEqual(parsed[1]["verdict"], "ship")
+        # Non-JSON fenced block after empty marker is ignored
+        self.assertIsNone(gh_bridge.parse_envelope("<!-- local-review:review:v1 -->\n```bash\necho hi\n```"))
+
+        # 2. _build_author_telemetry records concrete model, resolves inherit, and rejects placeholders
+        prev = {k: os.environ.get(k) for k in gh_bridge._MODEL_ENV_VARS}
+        try:
+            for k in gh_bridge._MODEL_ENV_VARS:
+                os.environ.pop(k, None)
+            os.environ["ANTHROPIC_MODEL"] = "claude-opus-4-6"
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                tel = gh_bridge._build_author_telemetry(
+                    "runtime-selected",
+                    json.dumps([{"role": "fixer", "model": "inherit"}, {"role": "tester", "model": "claude-sonnet-4-6"}]),
+                )
+            self.assertIn("runtime-selected", err.getvalue())
+            self.assertIsNotNone(tel)
+            self.assertEqual(tel["planner_model"], "claude-opus-4-6")
+            self.assertEqual(tel["models"], ["claude-opus-4-6", "claude-sonnet-4-6"])
+            self.assertEqual([r["role"] for r in tel["roles"]], ["author", "fixer", "tester"])
+            self.assertEqual(tel["roles"][1]["model"], "claude-opus-4-6")
+        finally:
+            for k, v in prev.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

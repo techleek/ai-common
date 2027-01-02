@@ -104,6 +104,40 @@ def encode_envelope(kind: str, payload: dict[str, Any]) -> str:
     return f"<!-- local-review:{kind}:v1\n{raw}\n-->"
 
 
+def _parse_following_fenced_json(after: str) -> tuple[dict[str, Any], int] | None:
+    stripped_leading = after.lstrip()
+    leading_len = len(after) - len(stripped_leading)
+    if not stripped_leading.startswith("```"):
+        return None
+    after_open = stripped_leading[3:]
+    nl_idx = after_open.find("\n")
+    if nl_idx == -1:
+        return None
+    lang = after_open[:nl_idx].strip().lower()
+    if lang and lang != "json":
+        return None
+    body_start = nl_idx + 1
+    body = after_open[body_start:]
+    offset = 0
+    close_span: tuple[int, int] | None = None
+    for line in body.splitlines(keepends=True):
+        s = line.lstrip(" \t")
+        if s.startswith("```") and not s[3:].strip():
+            close_span = (offset, offset + len(line))
+            break
+        offset += len(line)
+    if close_span is None:
+        return None
+    json_end, consumed_end = close_span
+    try:
+        obj = json.loads(body[:json_end].strip())
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return obj, leading_len + 3 + body_start + consumed_end
+
+
 def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
     text = body or ""
     pos = 0
@@ -132,6 +166,13 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
             pos = next_open if next_open != -1 else end + 3
             continue
         pos = end + 3
+        if not rest:
+            fenced = _parse_following_fenced_json(text[pos:])
+            if fenced is not None:
+                obj, consumed = fenced
+                pos += consumed
+                last = (kind, obj)
+            continue
         try:
             obj = json.loads(rest)
         except json.JSONDecodeError as e:
@@ -868,11 +909,134 @@ def _md_cell(text: str) -> str:
     return " ".join(text.replace("|", "\\|").splitlines()).strip()
 
 
+_PLACEHOLDER_MODELS = frozenset({
+    "runtime-selected",
+    "runtime_selected",
+    "runtime",
+    "default",
+    "auto",
+    "automatic",
+    "inherit",
+    "inherited",
+    "session",
+    "session-model",
+    "session_model",
+    "unknown",
+    "unset",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "tbd",
+    "implicit",
+    "same",
+})
+_INHERIT_MODEL_TOKENS = frozenset({"inherit", "inherited", "session", "session-model", "session_model", "same"})
+_MODEL_ENV_VARS = (
+    "ANTHROPIC_MODEL",
+    "CLAUDE_MODEL",
+    "OPENAI_MODEL",
+    "CODEX_MODEL",
+    "GEMINI_MODEL",
+    "AGY_MODEL",
+)
+_ROLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_MODEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+
+
+def _sanitize_model_name(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if (
+        not s
+        or s.lower() in _PLACEHOLDER_MODELS
+        or s.startswith(("AIza", "sk-", "ghp_", "github_pat_"))
+        or not _MODEL_TOKEN_RE.match(s)
+    ):
+        return None
+    return s
+
+
+def _detect_env_model() -> str | None:
+    for key in _MODEL_ENV_VARS:
+        m = _sanitize_model_name(os.environ.get(key))
+        if m:
+            return m
+    return None
+
+
+def _build_author_telemetry(raw_model: str | None, raw_roles_json: str | None) -> dict[str, Any] | None:
+    author_model = _sanitize_model_name(raw_model) or _detect_env_model()
+    if raw_model and raw_model.strip().lower() in _PLACEHOLDER_MODELS:
+        print(
+            f"post-author: ignored placeholder --model {raw_model!r}; pass the actual concrete model ID (e.g. claude-opus-4-6, gpt-6.2-sol, gemini-4-neon)",
+            file=sys.stderr,
+        )
+    models: list[str] = []
+    seen_models: set[str] = set()
+
+    def _add_model(m: str | None) -> None:
+        if m and m not in seen_models and len(models) < 16:
+            seen_models.add(m)
+            models.append(m)
+
+    _add_model(author_model)
+    roles: list[dict[str, Any]] = []
+    if raw_roles_json:
+        try:
+            parsed = json.loads(raw_roles_json)
+        except json.JSONDecodeError as e:
+            sys.exit(f"post-author: invalid --roles JSON ({e})")
+        if not isinstance(parsed, list):
+            sys.exit("post-author: --roles must be a JSON array")
+        for item in parsed[:32]:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").strip()
+            if not role or not _ROLE_TOKEN_RE.match(role):
+                continue
+            entry: dict[str, Any] = {"role": role}
+            for field in ("angle", "tier", "effort"):
+                val = str(item.get(field) or "").strip()
+                if val and _ROLE_TOKEN_RE.match(val):
+                    entry[field] = val
+            rm = item.get("model")
+            if isinstance(rm, str) and rm.strip().lower() in _INHERIT_MODEL_TOKENS and author_model:
+                clean_m = author_model
+            else:
+                clean_m = _sanitize_model_name(rm)
+            if clean_m:
+                entry["model"] = clean_m
+                _add_model(clean_m)
+            cnt = item.get("count")
+            if isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 1:
+                entry["count"] = cnt
+            for tok_field in ("input_tokens", "output_tokens", "cached_input_tokens"):
+                tv = item.get(tok_field)
+                if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
+                    entry[tok_field] = tv
+            usd = item.get("usd")
+            if isinstance(usd, (int, float)) and not isinstance(usd, bool) and usd >= 0:
+                entry["usd"] = round(float(usd), 6)
+            roles.append(entry)
+
+    if author_model and not any(r.get("role") in ("author", "planner") for r in roles):
+        roles.insert(0, {"role": "author", "model": author_model, "count": 1})
+
+    if not author_model and not models and not roles:
+        return None
+    tel: dict[str, Any] = {"models": models, "roles": roles}
+    if author_model:
+        tel["planner_model"] = author_model
+    return tel
+
+
 def cmd_post_author(a: argparse.Namespace) -> int:
     responses = _load_responses(Path(a.responses_json))
     host, repo, number = resolve_pr_target(a.pr, a.repo, hostname=getattr(a, "hostname", None))
     op_id = uuid.uuid4().hex[:12]
-    payload = {
+    payload: dict[str, Any] = {
         "schema": 1,
         "kind": "author",
         "op_id": op_id,
@@ -883,6 +1047,9 @@ def cmd_post_author(a: argparse.Namespace) -> int:
         "summary": a.summary or "",
         "responses": responses,
     }
+    telemetry = _build_author_telemetry(getattr(a, "model", None), getattr(a, "roles", None))
+    if telemetry:
+        payload["telemetry"] = telemetry
     lines = [
         f"## Author response to local-review Rev {a.in_reply_to_rev}",
         "",
@@ -1350,6 +1517,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--head", required=True)
     p.add_argument("--prev-head", default="")
     p.add_argument("--summary", default="")
+    p.add_argument("--model", default="", help="Concrete model ID used by the author session (e.g. claude-opus-4-6, gpt-6.2-sol)")
+    p.add_argument("--roles", default="", help="Optional JSON array of spawned worker role telemetry objects")
 
     p = sub.add_parser("wait")
     add_pr_args(p)
