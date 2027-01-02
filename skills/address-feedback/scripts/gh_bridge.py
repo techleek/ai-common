@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -104,11 +105,73 @@ def encode_envelope(kind: str, payload: dict[str, Any]) -> str:
     return f"<!-- local-review:{kind}:v1\n{raw}\n-->"
 
 
+def _is_top_level_marker_line(text: str, pos: int) -> bool:
+    """Return True if pos starts on a top-level line (at most 3 leading spaces, no blockquote/list/prose prefix)."""
+    line_start = text.rfind("\n", 0, pos) + 1
+    prefix = text[line_start:pos]
+    return len(prefix) <= 3 and all(ch == " " for ch in prefix)
+
+
+def _parse_following_fenced_json(after: str) -> tuple[dict[str, Any], int] | None:
+    stripped_leading = after.lstrip()
+    leading_len = len(after) - len(stripped_leading)
+    if not stripped_leading.startswith("```"):
+        return None
+    after_open = stripped_leading[3:]
+    nl_idx = after_open.find("\n")
+    if nl_idx == -1:
+        return None
+    lang = after_open[:nl_idx].strip().lower()
+    if lang and lang != "json":
+        return None
+    body_start = nl_idx + 1
+    body = after_open[body_start:]
+    offset = 0
+    close_span: tuple[int, int] | None = None
+    for line in re.findall(r"[^\n]*\n|[^\n]+", body):
+        s = line.lstrip(" \t")
+        if s.startswith("```") and not s[3:].strip():
+            close_span = (offset, offset + len(line))
+            break
+        offset += len(line)
+    if close_span is None:
+        return None
+    json_end, consumed_end = close_span
+    try:
+        obj = json.loads(body[:json_end].strip())
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return obj, leading_len + 3 + body_start + consumed_end
+
+
+def _followed_by_outer_fence_closer(after: str) -> bool:
+    """Return True if the first non-blank line in `after` is a markdown closing fence (` ``` ` or `~~~`)."""
+    for line in re.findall(r"[^\n]*\n|[^\n]+", after):
+        trimmed = line.strip()
+        if not trimmed:
+            continue
+        return (len(trimmed) >= 3 and all(ch == "`" for ch in trimmed)) or (
+            len(trimmed) >= 3 and all(ch == "~" for ch in trimmed)
+        )
+    return False
+
+
 def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
+    """Parse the last valid `<!-- local-review:(review|author):v1 {...} -->` envelope.
+
+    Inline envelopes are parsed identically to base (no Markdown fence modelling).
+    The fenced-JSON fallback (`<!-- local-review:(review|author):v1 -->` followed by ```json)
+    is accepted only when no valid inline envelope exists, the marker starts at top level
+    (<= 3 leading spaces), and the closing ``` is not immediately followed by an outer closing
+    fence line (``` / ~~~).
+    """
     text = body or ""
     pos = 0
     n = len(text)
-    last: tuple[str, dict[str, Any]] | None = None
+    last_inline: tuple[str, dict[str, Any]] | None = None
+    last_fenced: tuple[str, dict[str, Any]] | None = None
     while pos < n:
         start = text.find("<!--", pos)
         if start == -1:
@@ -127,21 +190,48 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
                     kind = k
                     rest = after.strip()
                 break
+        next_open = text.find("<!--", start + 4, end)
         if kind is None:
-            next_open = text.find("<!--", start + 4, end)
             pos = next_open if next_open != -1 else end + 3
             continue
+        next_pos_on_malformed = (
+            next_open
+            if (next_open != -1 and _is_top_level_marker_line(text, next_open))
+            else end + 3
+        )
         pos = end + 3
+        if not rest:
+            if _is_top_level_marker_line(text, start):
+                fenced = _parse_following_fenced_json(text[pos:])
+                if fenced is not None:
+                    obj, consumed = fenced
+                    after_fenced = pos + consumed
+                    if not _followed_by_outer_fence_closer(text[after_fenced:]):
+                        last_fenced = (kind, obj)
+                    else:
+                        print(
+                            f"warning: ignored quoted fenced local-review:{kind}:v1 envelope (followed by outer closing fence)",
+                            file=sys.stderr,
+                        )
+                    pos = after_fenced
+                else:
+                    print(
+                        f"warning: malformed local-review:{kind}:v1 envelope (empty or missing fenced JSON); ignored",
+                        file=sys.stderr,
+                    )
+            continue
         try:
             obj = json.loads(rest)
-        except json.JSONDecodeError as e:
+        except (ValueError, RecursionError) as e:
             print(f"warning: malformed local-review:{kind}:v1 envelope ({e}); ignored", file=sys.stderr)
+            pos = next_pos_on_malformed
             continue
         if not isinstance(obj, dict):
             print(f"warning: non-object local-review:{kind}:v1 envelope; ignored", file=sys.stderr)
+            pos = next_pos_on_malformed
             continue
-        last = (kind, obj)
-    return last
+        last_inline = (kind, obj)
+    return last_inline if last_inline is not None else last_fenced
 
 
 def _strip_html_comments(body: str) -> str:
@@ -868,11 +958,243 @@ def _md_cell(text: str) -> str:
     return " ".join(text.replace("|", "\\|").splitlines()).strip()
 
 
+_SECRET_PREFIXES = (
+    "AIza",
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
+    "github_pat_",
+    "AKIA",
+    "ASIA",
+    "xox",
+)
+_PLACEHOLDER_MODELS = frozenset({
+    "runtime-selected",
+    "runtime_selected",
+    "runtime",
+    "default",
+    "auto",
+    "automatic",
+    "inherit",
+    "inherited",
+    "session",
+    "session-model",
+    "session_model",
+    "unknown",
+    "unset",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "tbd",
+    "implicit",
+    "same",
+})
+_INHERIT_MODEL_TOKENS = frozenset({
+    "inherit",
+    "inherited",
+    "session",
+    "session-model",
+    "session_model",
+    "same",
+})
+_MODEL_ENV_VARS = (
+    "ANTHROPIC_MODEL",
+    "CLAUDE_CODE_MODEL",
+    "CLAUDE_MODEL",
+    "OPENAI_MODEL",
+    "CODEX_MODEL",
+    "AGY_MODEL",
+    "GEMINI_MODEL",
+)
+_ROLE_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
+_MODEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
+_MODEL_AT_DATE_RE = re.compile(r"^[^@]+@\d{8}$")
+MAX_TELEMETRY_ROLES = 32
+MAX_TELEMETRY_MODELS = 16
+
+
+def _sanitize_model_name(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    low = s.lower()
+    if (
+        not s
+        or s.startswith("-")
+        or any(s.startswith(p) for p in _SECRET_PREFIXES)
+        or low in _PLACEHOLDER_MODELS
+        or "://" in s
+        or low.startswith("arn:")
+        or low.startswith("projects/")
+        or "/projects/" in low
+        or ("@" in s and not _MODEL_AT_DATE_RE.match(s))
+        or not _MODEL_TOKEN_RE.match(s)
+    ):
+        return None
+    return s
+
+
+def _sanitize_role_token(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or any(s.startswith(p) for p in _SECRET_PREFIXES):
+        return None
+    low = s.lower()
+    if not _ROLE_TOKEN_RE.match(low):
+        return None
+    return low
+
+
+def _detect_env_model() -> tuple[str | None, str | None]:
+    for key in _MODEL_ENV_VARS:
+        m = _sanitize_model_name(os.environ.get(key))
+        if m:
+            return m, key
+    return None, None
+
+
+def _build_author_telemetry(raw_model: str | None, raw_roles_json: str | None) -> dict[str, Any] | None:
+    raw_stripped = raw_model.strip() if isinstance(raw_model, str) else ""
+    is_placeholder = bool(raw_stripped and raw_stripped.lower() in _PLACEHOLDER_MODELS)
+    author_model = _sanitize_model_name(raw_stripped) if raw_stripped else None
+    if raw_stripped and author_model is None:
+        if is_placeholder:
+            print(
+                f"post-author: ignored placeholder --model {raw_stripped!r}; pass the actual concrete model ID (e.g. claude-opus-5-6, gpt-6.2-sol, gemini-4-neon)",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"post-author: warning: ignored invalid --model {raw_stripped!r}; not falling back to environment model",
+                file=sys.stderr,
+            )
+    if author_model is None and (not raw_stripped or is_placeholder):
+        env_model, env_var = _detect_env_model()
+        if env_model:
+            author_model = env_model
+            print(
+                f"post-author: using concrete model {env_model!r} from ${env_var} for author telemetry",
+                file=sys.stderr,
+            )
+    models: list[str] = []
+    seen_models: set[str] = set()
+
+    def _add_model(m: str | None) -> None:
+        if m and m not in seen_models and len(models) < MAX_TELEMETRY_MODELS:
+            seen_models.add(m)
+            models.append(m)
+
+    _add_model(author_model)
+    roles: list[dict[str, Any]] = []
+    if raw_roles_json:
+        parsed: Any = None
+        try:
+            parsed = json.loads(raw_roles_json)
+        except (ValueError, RecursionError) as e:
+            print(f"post-author: warning: ignoring invalid --roles JSON ({e})", file=sys.stderr)
+            parsed = None
+        if parsed is not None and not isinstance(parsed, list):
+            print("post-author: warning: ignoring --roles (expected a JSON array)", file=sys.stderr)
+            parsed = None
+        for item in (parsed or [])[:MAX_TELEMETRY_ROLES]:
+            if not isinstance(item, dict):
+                continue
+            role = _sanitize_role_token(item.get("role"))
+            if not role:
+                continue
+            entry: dict[str, Any] = {"role": role}
+            for field in ("angle", "tier", "effort"):
+                val = _sanitize_role_token(item.get(field))
+                if val:
+                    entry[field] = val
+            rm = item.get("model")
+            if isinstance(rm, str) and rm.strip().lower() in _INHERIT_MODEL_TOKENS and author_model:
+                clean_m = author_model
+            else:
+                clean_m = _sanitize_model_name(rm)
+            if clean_m:
+                entry["model"] = clean_m
+                _add_model(clean_m)
+            cnt = item.get("count")
+            if isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 1:
+                entry["count"] = cnt
+            for tok_field, aliases in (
+                ("input_tokens", ("input_tokens",)),
+                ("output_tokens", ("output_tokens",)),
+                ("cached_input_tokens", ("cached_input_tokens", "cached_tokens")),
+            ):
+                for alias in aliases:
+                    tv = item.get(alias)
+                    if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
+                        entry[tok_field] = tv
+                        break
+            for raw_usd in (item.get("usd"), item.get("cost_usd")):
+                if isinstance(raw_usd, (int, float)) and not isinstance(raw_usd, bool):
+                    try:
+                        f_usd = float(raw_usd)
+                    except (OverflowError, ValueError, TypeError):
+                        f_usd = float("nan")
+                    if math.isfinite(f_usd) and 0.0 <= f_usd <= 10000.0:
+                        entry["usd"] = round(f_usd, 6)
+                        break
+            roles.append(entry)
+
+    if author_model and not any(r.get("role") in ("author", "planner") for r in roles):
+        roles.insert(0, {"role": "author", "model": author_model, "count": 1})
+
+    if not author_model and not models and not roles:
+        return None
+    tel: dict[str, Any] = {"models": models, "roles": roles}
+    if author_model:
+        tel["planner_model"] = author_model
+    return tel
+
+
+def _compose_author_comment_with_telemetry_fallback(md: str, payload: dict[str, Any], limit: int = COMMENT_LIMIT) -> str:
+    """Compose an author comment, shedding optional telemetry before truncating the human table or failing limits."""
+    def _fits_untruncated(p: dict[str, Any]) -> bool:
+        env = encode_envelope("author", p)
+        clean_md = (md or "").rstrip()
+        full = f"{clean_md}\n\n{env}\n" if clean_md else f"{env}\n"
+        return len(full) <= limit
+
+    if _fits_untruncated(payload):
+        return compose_comment(md, "author", payload, limit=limit)
+    tel = payload.get("telemetry")
+    if isinstance(tel, dict):
+        trimmed_payload: dict[str, Any] | None = None
+        if tel.get("roles"):
+            trimmed_tel = {k: v for k, v in tel.items() if k != "roles"}
+            trimmed_payload = {**payload, "telemetry": trimmed_tel}
+            if _fits_untruncated(trimmed_payload):
+                print("post-author: warning: comment exceeded size limit; omitting telemetry.roles", file=sys.stderr)
+                return compose_comment(md, "author", trimmed_payload, limit=limit)
+        stripped_payload = {k: v for k, v in payload.items() if k != "telemetry"}
+        if _fits_untruncated(stripped_payload):
+            print("post-author: warning: comment exceeded size limit; omitting optional telemetry", file=sys.stderr)
+            return compose_comment(md, "author", stripped_payload, limit=limit)
+        # F36: md alone forces truncation, so preserve roles-less planner_model/models if the envelope fits.
+        if trimmed_payload is not None:
+            try:
+                print("post-author: warning: comment exceeded size limit; omitting telemetry.roles", file=sys.stderr)
+                return compose_comment(md, "author", trimmed_payload, limit=limit)
+            except ValueError:
+                pass
+        print("post-author: warning: comment exceeded size limit; omitting optional telemetry", file=sys.stderr)
+        return compose_comment(md, "author", stripped_payload, limit=limit)
+    return compose_comment(md, "author", payload, limit=limit)
+
+
 def cmd_post_author(a: argparse.Namespace) -> int:
     responses = _load_responses(Path(a.responses_json))
     host, repo, number = resolve_pr_target(a.pr, a.repo, hostname=getattr(a, "hostname", None))
     op_id = uuid.uuid4().hex[:12]
-    payload = {
+    payload: dict[str, Any] = {
         "schema": 1,
         "kind": "author",
         "op_id": op_id,
@@ -883,6 +1205,9 @@ def cmd_post_author(a: argparse.Namespace) -> int:
         "summary": a.summary or "",
         "responses": responses,
     }
+    telemetry = _build_author_telemetry(getattr(a, "model", None), getattr(a, "roles", None))
+    if telemetry:
+        payload["telemetry"] = telemetry
     lines = [
         f"## Author response to local-review Rev {a.in_reply_to_rev}",
         "",
@@ -897,7 +1222,7 @@ def cmd_post_author(a: argparse.Namespace) -> int:
             details = " ".join(x for x in (_md_cell(r["note"]), f"({_md_cell(r['evidence'])})" if r["evidence"] else "") if x) or "-"
             lines.append(f"| {r['id']} | `{r['action']}` | {c} | {details} |")
     md = "\n".join(lines)
-    body = compose_comment(md, "author", payload)
+    body = _compose_author_comment_with_telemetry_fallback(md, payload)
     resp = post_comment_idempotent(repo, number, body, op_id, hostname=host)
     _write_or_print({
         "comment_id": resp["id"],
@@ -1350,6 +1675,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--head", required=True)
     p.add_argument("--prev-head", default="")
     p.add_argument("--summary", default="")
+    p.add_argument("--model", default="", help="Concrete model ID used by the author session (e.g. claude-opus-4-6, gpt-6.2-sol)")
+    p.add_argument("--roles", default="", help="Optional JSON array of spawned worker role telemetry objects")
 
     p = sub.add_parser("wait")
     add_pr_args(p)

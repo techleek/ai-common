@@ -1333,6 +1333,326 @@ class GhBridgeTest(unittest.TestCase):
         )
         self.assertEqual((rc_term, ev_term["event"], ev_term["rev"]), (3, "terminal", 1))
 
+    def test_fenced_json_envelope_and_author_telemetry(self):
+        # 1. Trailing top-level fenced JSON immediately after empty marker is parsed cleanly
+        fenced = (
+            "**Ship**\n\n"
+            "<!-- local-review:review:v1 -->\n"
+            "```json\n"
+            '{"verdict": "ship", "turn": "done", "head_sha": "abc123", "findings": []}\n'
+            "```\n"
+        )
+        parsed = gh_bridge.parse_envelope(fenced)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed[0], "review")
+        self.assertEqual(parsed[1]["verdict"], "ship")
+        # Non-JSON fenced block after empty marker is ignored
+        self.assertIsNone(gh_bridge.parse_envelope("<!-- local-review:review:v1 -->\n```bash\necho hi\n```"))
+
+        # 2. _build_author_telemetry records concrete model, resolves inherit, and rejects placeholders
+        prev = {k: os.environ.get(k) for k in gh_bridge._MODEL_ENV_VARS}
+        try:
+            for k in gh_bridge._MODEL_ENV_VARS:
+                os.environ.pop(k, None)
+            os.environ["ANTHROPIC_MODEL"] = "claude-opus-4-6"
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                tel = gh_bridge._build_author_telemetry(
+                    "runtime-selected",
+                    json.dumps([{"role": "fixer", "model": "inherit"}, {"role": "tester", "model": "claude-sonnet-4-6"}]),
+                )
+            self.assertIn("runtime-selected", err.getvalue())
+            self.assertIsNotNone(tel)
+            self.assertEqual(tel["planner_model"], "claude-opus-4-6")
+            self.assertEqual(tel["models"], ["claude-opus-4-6", "claude-sonnet-4-6"])
+            self.assertEqual([r["role"] for r in tel["roles"]], ["author", "fixer", "tester"])
+            self.assertEqual(tel["roles"][1]["model"], "claude-opus-4-6")
+        finally:
+            for k, v in prev.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # 3. F1: empty/malformed fenced marker emits a warning to stderr
+        err1 = io.StringIO()
+        with contextlib.redirect_stderr(err1):
+            self.assertIsNone(gh_bridge.parse_envelope("<!-- local-review:review:v1 -->\nnot a fence\n"))
+        self.assertIn("malformed local-review:review:v1 envelope", err1.getvalue())
+
+        # 4. F2: quoted example inside outer markdown fence does not override real verdict
+        quoted_example = (
+            '<!-- local-review:review:v1\n{"verdict":"fix first","turn":"author","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
+            "Example of fenced format:\n"
+            "````md\n"
+            "<!-- local-review:review:v1 -->\n"
+            "```json\n"
+            '{"verdict":"ship","turn":"done","rev":2,"head_sha":"h1","findings":[]}\n'
+            "```\n"
+            "````\n"
+        )
+        p_quoted = gh_bridge.parse_envelope(quoted_example)
+        self.assertIsNotNone(p_quoted)
+        self.assertEqual(p_quoted[1]["verdict"], "fix first")
+
+        # 5. F3: oversized author envelope sheds telemetry.roles / telemetry instead of failing
+        big_payload = {
+            "schema": 1,
+            "kind": "author",
+            "op_id": "abc123",
+            "responses": [{"id": "F1", "action": "fixed", "note": "x" * (gh_bridge.COMMENT_LIMIT - 600)}],
+            "telemetry": {
+                "planner_model": "claude-opus-5-6",
+                "models": ["claude-opus-5-6"],
+                "roles": [{"role": "fixer", "angle": f"area-{i}", "model": "claude-opus-5-6"} for i in range(32)],
+            },
+        }
+        err3 = io.StringIO()
+        with contextlib.redirect_stderr(err3):
+            composed = gh_bridge._compose_author_comment_with_telemetry_fallback("## Author response", big_payload)
+        self.assertLessEqual(len(composed), gh_bridge.COMMENT_LIMIT)
+        self.assertIn("exceeded size limit", err3.getvalue())
+
+        # 6. F5, F6, F8, F14: invalid --model warns without env fallback; non-finite/huge usd ignored;
+        # malformed --roles warns without SystemExit; URLs/ARNs/secrets rejected
+        prev2 = {k: os.environ.get(k) for k in gh_bridge._MODEL_ENV_VARS}
+        try:
+            for k in gh_bridge._MODEL_ENV_VARS:
+                os.environ.pop(k, None)
+            os.environ["OPENAI_MODEL"] = "gpt-6.2-sol"
+            err5 = io.StringIO()
+            with contextlib.redirect_stderr(err5):
+                tel5 = gh_bridge._build_author_telemetry("Claude Opus 5.6", "not-json")
+            self.assertIsNone(tel5)
+            self.assertIn("ignored invalid --model", err5.getvalue())
+            self.assertIn("ignoring invalid --roles JSON", err5.getvalue())
+
+            tel6 = gh_bridge._build_author_telemetry(
+                "claude-opus-5-6",
+                json.dumps([
+                    {"role": "fixer", "usd": float("inf")},
+                    {"role": "tester", "usd": 10**400},
+                    {"role": "verifier", "cost_usd": 0.25, "cached_tokens": 100},
+                ]),
+            )
+            self.assertNotIn("usd", tel6["roles"][1])
+            self.assertNotIn("usd", tel6["roles"][2])
+            self.assertEqual(tel6["roles"][3]["usd"], 0.25)
+            self.assertEqual(tel6["roles"][3]["cached_input_tokens"], 100)
+
+            for bad_model in (
+                "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
+                "projects/my-proj/locations/us-central1/models/gemini",
+                "https://user:pass@proxy.example/v1/model",
+                "ghs_secretToken123",
+                "AKIAIOSFODNN7EXAMPLE",
+                "xoxb-slack-token",
+            ):
+                self.assertIsNone(gh_bridge._sanitize_model_name(bad_model), bad_model)
+            self.assertEqual(
+                gh_bridge._sanitize_model_name("anthropic/claude-opus-5-6@20260101"),
+                "anthropic/claude-opus-5-6@20260101",
+            )
+        finally:
+            for k, v in prev2.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # 7. F9: parity between gh_bridge.py and ledger.py telemetry constants
+        ledger_path = BRIDGE_PATH.parent / "ledger.py"
+        sp = importlib.util.spec_from_file_location("ledger_parity", ledger_path)
+        ledger_mod = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(ledger_mod)
+        self.assertEqual(gh_bridge._MODEL_ENV_VARS, ledger_mod._MODEL_ENV_VARS)
+        self.assertEqual(gh_bridge._PLACEHOLDER_MODELS, ledger_mod._PLACEHOLDER_MODELS)
+        self.assertEqual(gh_bridge._SECRET_PREFIXES, ledger_mod._SECRET_PREFIXES)
+
+        # 8. F15: deeply nested JSON or huge int does not crash parse_envelope
+        deep_fenced = "<!-- local-review:author:v1 -->\n```json\n" + ("[" * 2000) + ("]" * 2000) + "\n```"
+        deep_inline = "<!-- local-review:author:v1\n" + ("[" * 2000) + ("]" * 2000) + "\n-->"
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(gh_bridge.parse_envelope(deep_fenced))
+            self.assertIsNone(gh_bridge.parse_envelope(deep_inline))
+
+        # 9. Base-parity table: inline envelopes parse identically to base (no Markdown fence modelling),
+        # including unclosed fences, list-item fences, YAML 4-space fences, inline backticks, U+2028,
+        # and unterminated <!-- markers before the real envelope.
+        for shape in (
+            '```python\nprint(1)\n\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n',
+            '```html\n<!-- unclosed comment in code block\n```\n\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n',
+            '```html\n<!-- local-review:review:v1 {"verdict":"fix first"\n```\n\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n',
+            '```inline``` not a fence opener\n\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n',
+            '- ```rust\n  let x = 1;\n  ```\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n```\ntrailing\n```\n',
+            '```yaml\nexample: |\n    ```\n    inner\n```\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n```text\nlater\n```\n',
+            'note\u2028```python\n<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n```\nlater\n```\n',
+        ):
+            self.assertEqual(gh_bridge.parse_envelope(shape)[1]["verdict"], "ship")
+
+        # 10. F24 & F26: usd=None falls back to cost_usd; human table preserved by shedding telemetry before truncation
+        tel24 = gh_bridge._build_author_telemetry(
+            "claude-opus-5-6",
+            json.dumps([{"role": "fixer", "usd": None, "cost_usd": 0.5}]),
+        )
+        self.assertEqual(tel24["roles"][1]["usd"], 0.5)
+        table_md = "## Author response\n\n" + ("row-data\n" * 60)
+        payload26 = {
+            "schema": 1,
+            "kind": "author",
+            "op_id": "op26",
+            "responses": [],
+            "telemetry": {
+                "planner_model": "claude-opus-5-6",
+                "models": ["claude-opus-5-6"],
+                "roles": [{"role": "fixer", "angle": f"a{i}", "model": "claude-opus-5-6"} for i in range(20)],
+            },
+        }
+        with contextlib.redirect_stderr(io.StringIO()):
+            out26 = gh_bridge._compose_author_comment_with_telemetry_fallback(table_md, payload26, limit=900)
+        self.assertNotIn("Report truncated", out26)
+        self.assertIn("row-data", out26)
+
+        # 11. F1/F4/F48: fenced-JSON fallback accepted at top level (including when followed by Markdown prose)
+        # when no inline envelope exists, unless immediately followed by an outer closing fence (```` or ~~~)
+        fenced_followed_by_prose = (
+            "<!-- local-review:review:v1 -->\n"
+            "```json\n"
+            '{"verdict":"fix first","turn":"author","rev":1,"head_sha":"h1","findings":[]}\n'
+            "```\n\n"
+            "## Review summary\nPlease fix this.\n"
+        )
+        self.assertEqual(gh_bridge.parse_envelope(fenced_followed_by_prose)[1]["verdict"], "fix first")
+
+        trailing_fenced_after_unclosed = (
+            "- ```py\n  print(1)\n\n"
+            "<!-- local-review:review:v1 -->\n"
+            "```json\n"
+            '{"verdict":"fix first","turn":"author","rev":1,"head_sha":"h1","findings":[]}\n'
+            "```\n"
+        )
+        self.assertEqual(gh_bridge.parse_envelope(trailing_fenced_after_unclosed)[1]["verdict"], "fix first")
+
+        # Quoted fenced example inside outer ````md ... ```` or ~~~md ... ~~~ is rejected
+        for outer in ("````", "~~~"):
+            quoted_fenced_only = (
+                f"{outer}md\n"
+                "<!-- local-review:review:v1 -->\n"
+                "```json\n"
+                '{"verdict":"ship","turn":"done","rev":2,"head_sha":"h1","findings":[]}\n'
+                "```\n"
+                f"{outer}\n"
+            )
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertIsNone(gh_bridge.parse_envelope(quoted_fenced_only))
+
+        # F48: Non-top-level marker lines (4-space, blockquote, list, prose prefix) rejected even with unprefixed ```json
+        for prefix in ("    ", "> ", "- ", "x: "):
+            non_top = (
+                f"{prefix}<!-- local-review:review:v1 -->\n"
+                "```json\n"
+                '{"verdict":"ship"}\n'
+                "```\n"
+            )
+            self.assertIsNone(gh_bridge.parse_envelope(non_top))
+
+        # F44: inline nested <!-- inside a malformed envelope does not rescan unless on its own top-level line
+        malformed_inline_nested = (
+            '<!-- local-review:review:v1 {"bad": "<!-- local-review:review:v1 {"verdict":"ship"} -->"}\n'
+        )
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(gh_bridge.parse_envelope(malformed_inline_nested))
+
+        # Real inline envelope always beats any trailing fenced example (base parity, F38)
+        inline_beats_trailing_fenced = (
+            '<!-- local-review:review:v1\n{"verdict":"fix first","turn":"author","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
+            '<!-- local-review:review:v1 -->\n```json\n{"verdict":"ship","turn":"done","rev":2,"head_sha":"h1","findings":[]}\n```\n'
+        )
+        self.assertEqual(gh_bridge.parse_envelope(inline_beats_trailing_fenced)[1]["verdict"], "fix first")
+
+        # 12. F30, F35, F43 & F47: ledger init, rev-start, and record-run invalid --model do not fall back to ANTHROPIC_MODEL,
+        # record-run --model inherit respects model_rejected, and a model-less planner record (F43) does NOT block inheritance
+        prev3 = {k: os.environ.get(k) for k in gh_bridge._MODEL_ENV_VARS}
+        try:
+            for k in gh_bridge._MODEL_ENV_VARS:
+                os.environ.pop(k, None)
+            os.environ["ANTHROPIC_MODEL"] = "claude-opus-5-6"
+            wd_led = self.td / "led-invalid-model"
+            wd_led.mkdir()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                ledger_mod.main([
+                    "init", str(wd_led), "--base", "abc", "--head", "def",
+                    "--target", "PR #74", "--panel", "bug-hunter", "--model", "Bad Model Name",
+                ])
+                ledger_mod.main([
+                    "record-run", str(wd_led), "--round", "1",
+                    "--batch", json.dumps([{"role": "finder", "angle": "bug-hunter", "model": "inherit"}]),
+                ])
+                # F35: also test rev-start with invalid --model
+                ledger_mod.main([
+                    "rev-start", str(wd_led), "--head", "ghi", "--model", "Invalid Rev Model",
+                ])
+                ledger_mod.main([
+                    "record-run", str(wd_led), "--round", "1",
+                    "--batch", json.dumps([{"role": "finder", "angle": "bug-hunter", "model": "inherit"}]),
+                ])
+            led_data = ledger_mod.load(wd_led)
+            for rev_n in (1, 2):
+                tel_led = ledger_mod._build_rev_telemetry(led_data, rev_n)
+                self.assertNotIn("planner_model", tel_led)
+                self.assertEqual(tel_led.get("models", []), [])
+
+            # F43: model-less planner record (--usd only, no rejected --model) must still allow env-model inheritance
+            wd_led2 = self.td / "led-modelless-planner"
+            wd_led2.mkdir()
+            os.environ.pop("ANTHROPIC_MODEL", None)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                ledger_mod.main([
+                    "init", str(wd_led2), "--base", "abc", "--head", "def",
+                    "--target", "PR #74", "--panel", "bug-hunter",
+                ])
+                os.environ["ANTHROPIC_MODEL"] = "claude-opus-5-6"
+                ledger_mod.main(["record-run", str(wd_led2), "--role", "planner", "--usd", "1.0"])
+                ledger_mod.main([
+                    "record-run", str(wd_led2), "--round", "1",
+                    "--batch", json.dumps([{"role": "finder", "angle": "bug-hunter", "model": "inherit"}]),
+                ])
+            led_data2 = ledger_mod.load(wd_led2)
+            tel_led2 = ledger_mod._build_rev_telemetry(led_data2, 1)
+            self.assertIn("claude-opus-5-6", tel_led2.get("models", []))
+
+            # F47: record-run --role planner --model 'GPT 6 Sol!' rejects model and blocks env-model inheritance
+            wd_led3 = self.td / "led-record-run-rejected"
+            wd_led3.mkdir()
+            os.environ.pop("ANTHROPIC_MODEL", None)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                ledger_mod.main([
+                    "init", str(wd_led3), "--base", "abc", "--head", "def",
+                    "--target", "PR #74", "--panel", "bug-hunter",
+                ])
+                os.environ["ANTHROPIC_MODEL"] = "claude-opus-5-6"
+                ledger_mod.main(["record-run", str(wd_led3), "--role", "planner", "--model", "GPT 6 Sol!"])
+                ledger_mod.main([
+                    "record-run", str(wd_led3), "--round", "1",
+                    "--batch", json.dumps([{"role": "finder", "angle": "bug-hunter", "model": "inherit"}]),
+                ])
+            led_data3 = ledger_mod.load(wd_led3)
+            tel_led3 = ledger_mod._build_rev_telemetry(led_data3, 1)
+            self.assertNotIn("planner_model", tel_led3)
+            self.assertEqual(tel_led3.get("models", []), [])
+        finally:
+            for k, v in prev3.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # 13. F36: when md alone forces truncation, planner_model/models are still preserved
+        huge_md = "## Author response\n\n" + ("row-line\n" * 200)
+        with contextlib.redirect_stderr(io.StringIO()):
+            out36 = gh_bridge._compose_author_comment_with_telemetry_fallback(huge_md, payload26, limit=900)
+        self.assertIn("claude-opus-5-6", out36)
+
 
 if __name__ == "__main__":
     unittest.main()

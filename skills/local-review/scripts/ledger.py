@@ -459,8 +459,21 @@ def guide_line(g: dict) -> str:
 
 
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
+_MODEL_AT_DATE_RE = re.compile(r"^[^@]+@\d{8}$")
 _ROLE_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
-_SECRET_PREFIXES = ("AIza", "sk-", "ghp_", "github_pat_")
+_SECRET_PREFIXES = (
+    "AIza",
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
+    "github_pat_",
+    "AKIA",
+    "ASIA",
+    "xox",
+)
 _PLACEHOLDER_MODELS = frozenset({
     "runtime-selected",
     "runtime_selected",
@@ -514,11 +527,19 @@ def _sanitize_model(raw: object) -> str | None:
     if not isinstance(raw, str):
         return None
     s = raw.strip()
-    if not s or s.startswith("-") or any(s.startswith(p) for p in _SECRET_PREFIXES):
-        return None
-    if s.lower() in _PLACEHOLDER_MODELS:
-        return None
-    if not _MODEL_RE.match(s):
+    low = s.lower()
+    if (
+        not s
+        or s.startswith("-")
+        or any(s.startswith(p) for p in _SECRET_PREFIXES)
+        or low in _PLACEHOLDER_MODELS
+        or "://" in s
+        or low.startswith("arn:")
+        or low.startswith("projects/")
+        or "/projects/" in low
+        or ("@" in s and not _MODEL_AT_DATE_RE.match(s))
+        or not _MODEL_RE.match(s)
+    ):
         return None
     return s
 
@@ -547,8 +568,11 @@ def _planner_model_for_rev(led: dict, rev: int) -> str | None:
 def _sanitize_role_token(raw: object) -> str | None:
     if not isinstance(raw, str):
         return None
-    s = raw.strip().lower()
-    if not s or not _ROLE_TOKEN_RE.match(s):
+    raw_s = raw.strip()
+    if not raw_s or any(raw_s.startswith(p) for p in _SECRET_PREFIXES):
+        return None
+    s = raw_s.lower()
+    if not _ROLE_TOKEN_RE.match(s):
         return None
     return s
 
@@ -751,12 +775,23 @@ def cmd_init(a) -> None:
                "next_id": 1, "next_guide_id": 1, "findings": [], "guide_proposals": [], "rounds": [],
                "invocations": []}
         raw_planner_model = getattr(a, "model", None)
-        planner_model = _sanitize_model(raw_planner_model) or _detect_env_model()
-        if raw_planner_model and _is_placeholder_model(raw_planner_model):
-            print(
-                f"init: ignored placeholder --model {raw_planner_model!r}; pass the actual concrete model ID (e.g. claude-opus-4-6, gpt-6.2-sol, gemini-4-neon)",
-                file=sys.stderr,
-            )
+        raw_stripped = raw_planner_model.strip() if isinstance(raw_planner_model, str) else ""
+        is_placeholder = bool(raw_stripped and _is_placeholder_model(raw_stripped))
+        planner_model = _sanitize_model(raw_stripped) if raw_stripped else None
+        if raw_stripped and planner_model is None:
+            if is_placeholder:
+                print(
+                    f"init: ignored placeholder --model {raw_stripped!r}; pass the actual concrete model ID (e.g. claude-opus-5-6, gpt-6.2-sol, gemini-4-neon)",
+                    file=sys.stderr,
+                )
+            else:
+                led["revisions"][0]["model_rejected"] = True
+                print(
+                    f"init: warning: ignored invalid --model {raw_stripped!r}; not falling back to environment model",
+                    file=sys.stderr,
+                )
+        if planner_model is None and (not raw_stripped or is_placeholder):
+            planner_model = _detect_env_model()
         if planner_model:
             _append_invocation(led, {"role": "planner", "model": planner_model}, default_rev=1)
         elif raw_planner_model:
@@ -798,6 +833,11 @@ def cmd_record_run(a: argparse.Namespace) -> None:
 
     added = 0
     current_rev = int(led.get("revision", 1) or 1)
+    rejected_revs = {
+        int(r.get("rev", 0) or 0)
+        for r in (led.get("revisions") or [])
+        if isinstance(r, dict) and r.get("model_rejected")
+    }
     warned_placeholders: set[str] = set()
     for item in items:
         if isinstance(item, dict):
@@ -807,7 +847,7 @@ def cmd_record_run(a: argparse.Namespace) -> None:
                 item_rev_val = _sanitize_nonneg_int(item.get("rev"))
                 item_rev = item_rev_val if (item_rev_val is not None and item_rev_val >= 1) else rev
                 item_planner_model = _planner_model_for_rev(led, item_rev)
-                if item_planner_model is None and item_rev == current_rev:
+                if item_planner_model is None and item_rev == current_rev and item_rev not in rejected_revs:
                     item_planner_model = _detect_env_model()
                 if low in _INHERIT_MODEL_TOKENS and item_planner_model:
                     item = dict(item, model=item_planner_model)
@@ -815,6 +855,20 @@ def cmd_record_run(a: argparse.Namespace) -> None:
                     warned_placeholders.add(low)
                     print(
                         f"record-run: ignored placeholder model {raw_m.strip()!r}; pass the actual concrete model ID (e.g. claude-opus-4-6, claude-sonnet-4-6, gpt-6.2-sol, gemini-4-neon) or exact spawn model alias",
+                        file=sys.stderr,
+                    )
+                elif (
+                    _sanitize_role_token(item.get("role")) == "planner"
+                    and raw_m.strip()
+                    and not _is_placeholder_model(raw_m.strip())
+                    and _sanitize_model(raw_m.strip()) is None
+                ):
+                    rejected_revs.add(item_rev)
+                    for rev_entry in (led.get("revisions") or []):
+                        if isinstance(rev_entry, dict) and int(rev_entry.get("rev", 0) or 0) == item_rev:
+                            rev_entry["model_rejected"] = True
+                    print(
+                        f"record-run: warning: ignored invalid planner --model {raw_m.strip()!r}; not falling back to environment model",
                         file=sys.stderr,
                     )
         if _append_invocation(led, item, default_rev=rev, default_round=default_round) is not None:
@@ -1151,12 +1205,23 @@ def cmd_rev_start(a: argparse.Namespace) -> None:
     }
     revisions.append(rev_entry)
     raw_planner_model = getattr(a, "model", None)
-    planner_model = _sanitize_model(raw_planner_model) or _detect_env_model()
-    if raw_planner_model and _is_placeholder_model(raw_planner_model):
-        print(
-            f"rev-start: ignored placeholder --model {raw_planner_model!r}; pass the actual concrete model ID (e.g. claude-opus-4-6, gpt-6.2-sol, gemini-4-neon)",
-            file=sys.stderr,
-        )
+    raw_stripped = raw_planner_model.strip() if isinstance(raw_planner_model, str) else ""
+    is_placeholder = bool(raw_stripped and _is_placeholder_model(raw_stripped))
+    planner_model = _sanitize_model(raw_stripped) if raw_stripped else None
+    if raw_stripped and planner_model is None:
+        if is_placeholder:
+            print(
+                f"rev-start: ignored placeholder --model {raw_stripped!r}; pass the actual concrete model ID (e.g. claude-opus-5-6, gpt-6.2-sol, gemini-4-neon)",
+                file=sys.stderr,
+            )
+        else:
+            rev_entry["model_rejected"] = True
+            print(
+                f"rev-start: warning: ignored invalid --model {raw_stripped!r}; not falling back to environment model",
+                file=sys.stderr,
+            )
+    if planner_model is None and (not raw_stripped or is_placeholder):
+        planner_model = _detect_env_model()
     if planner_model:
         _append_invocation(led, {"role": "planner", "model": planner_model}, default_rev=new_rev)
     elif raw_planner_model:
