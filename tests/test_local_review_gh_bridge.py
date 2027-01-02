@@ -1519,6 +1519,73 @@ class GhBridgeTest(unittest.TestCase):
         self.assertNotIn("Report truncated", out26)
         self.assertIn("row-data", out26)
 
+        # 11. F33 & F35: container-aware blockquote fences + backtick-info with later closer + mixed inline/fenced precedence
+        bq_inside_top = (
+            '<!-- local-review:review:v1\n{"verdict":"fix first","turn":"author","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
+            "```md\n"
+            "> ```\n"
+            '<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":2,"head_sha":"h1","findings":[]}\n-->\n'
+            "```\n"
+        )
+        self.assertEqual(gh_bridge.parse_envelope(bq_inside_top)[1]["verdict"], "fix first")
+
+        unclosed_bq_then_real = (
+            "> ```\n> quoted text\n\n"
+            '<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
+            "```\n"
+        )
+        self.assertEqual(gh_bridge.parse_envelope(unclosed_bq_then_real)[1]["verdict"], "ship")
+
+        backtick_info_with_later_close = (
+            "```inline``` text\n"
+            '<!-- local-review:review:v1\n{"verdict":"ship","turn":"done","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
+            "```\n"
+        )
+        self.assertEqual(gh_bridge.parse_envelope(backtick_info_with_later_close)[1]["verdict"], "ship")
+
+        # Non-trailing fenced example does not beat inline; trailing fenced envelope at end DOES win (F27/F28)
+        mixed_inline_beats_nontrailing_fenced = (
+            '<!-- local-review:review:v1\n{"verdict":"fix first","turn":"author","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
+            '<!-- local-review:review:v1 -->\n```json\n{"verdict":"ship","turn":"done","rev":2,"head_sha":"h1","findings":[]}\n```\n'
+            "trailing prose\n"
+        )
+        self.assertEqual(gh_bridge.parse_envelope(mixed_inline_beats_nontrailing_fenced)[1]["verdict"], "fix first")
+
+        # 12. F30 & F35: ledger init/rev-start invalid --model does not fall back to ANTHROPIC_MODEL,
+        # and record-run --model inherit does not sneak env model back in
+        prev3 = {k: os.environ.get(k) for k in gh_bridge._MODEL_ENV_VARS}
+        try:
+            for k in gh_bridge._MODEL_ENV_VARS:
+                os.environ.pop(k, None)
+            os.environ["ANTHROPIC_MODEL"] = "claude-opus-5-6"
+            wd_led = self.td / "led-invalid-model"
+            wd_led.mkdir()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                ledger_mod.main([
+                    "init", str(wd_led), "--base", "abc", "--head", "def",
+                    "--target", "PR #74", "--panel", "bug-hunter", "--model", "Bad Model Name",
+                ])
+                ledger_mod.main([
+                    "record-run", str(wd_led), "--round", "1",
+                    "--batch", json.dumps([{"role": "finder", "angle": "bug-hunter", "model": "inherit"}]),
+                ])
+            led_data = ledger_mod.load(wd_led)
+            tel_led = ledger_mod._build_rev_telemetry(led_data, 1)
+            self.assertNotIn("planner_model", tel_led)
+            self.assertEqual(tel_led.get("models", []), [])
+        finally:
+            for k, v in prev3.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # 13. F36: when md alone forces truncation, planner_model/models are still preserved
+        huge_md = "## Author response\n\n" + ("row-line\n" * 200)
+        with contextlib.redirect_stderr(io.StringIO()):
+            out36 = gh_bridge._compose_author_comment_with_telemetry_fallback(huge_md, payload26, limit=900)
+        self.assertIn("claude-opus-5-6", out36)
+
 
 if __name__ == "__main__":
     unittest.main()

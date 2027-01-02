@@ -105,26 +105,50 @@ def encode_envelope(kind: str, payload: dict[str, Any]) -> str:
     return f"<!-- local-review:{kind}:v1\n{raw}\n-->"
 
 
+_LIST_MARKER_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+")
+
+
+def _parse_line_container(line: str) -> tuple[int, str]:
+    """Return (blockquote_depth, stripped_content_after_container_prefixes)."""
+    s = line
+    depth = 0
+    while True:
+        leading_spaces = len(s) - len(s.lstrip(" "))
+        if leading_spaces <= 3 and s[leading_spaces:].startswith(">"):
+            depth += 1
+            s = s[leading_spaces + 1:]
+            if s.startswith(" "):
+                s = s[1:]
+            continue
+        break
+    leading_spaces = len(s) - len(s.lstrip(" "))
+    if leading_spaces <= 3:
+        s = s[leading_spaces:]
+        m = _LIST_MARKER_RE.match(s)
+        if m:
+            s = s[m.end():]
+    else:
+        # Allow list-item content indentation (4-7 spaces) for closed fenced examples inside lists (F29)
+        s = s[leading_spaces:] if leading_spaces <= 7 else ""
+    return depth, s
+
+
 def _compute_fenced_ranges(text: str) -> list[tuple[int, int]]:
     """Return (start, end) byte ranges of properly closed outer markdown fenced code blocks."""
     ranges: list[tuple[int, int]] = []
     open_char: str | None = None
     open_len = 0
+    open_depth = 0
     open_start = 0
     offset = 0
     for line in text.splitlines(keepends=True):
-        # CommonMark: up to 3 leading spaces (optional blockquote `>` prefixes allowed)
-        s = line
-        while True:
-            leading_spaces = len(s) - len(s.lstrip(" "))
-            if leading_spaces <= 3 and s[leading_spaces:].startswith(">"):
-                s = s[leading_spaces + 1:]
-                if s.startswith(" "):
-                    s = s[1:]
-                continue
-            break
-        leading_spaces = len(s) - len(s.lstrip(" "))
-        stripped = s[leading_spaces:] if leading_spaces <= 3 else ""
+        depth, stripped = _parse_line_container(line)
+        if open_char is not None and depth < open_depth:
+            # Blockquote container ended: close the quoted fence at the previous line boundary (F27/F33).
+            ranges.append((open_start, offset))
+            open_char = None
+            open_len = 0
+            open_depth = 0
         if open_char is None:
             if stripped.startswith(("```", "~~~")):
                 ch = stripped[0]
@@ -134,16 +158,18 @@ def _compute_fenced_ranges(text: str) -> list[tuple[int, int]]:
                 if run >= 3 and (ch != "`" or "`" not in info):
                     open_char = ch
                     open_len = run
+                    open_depth = depth
                     open_start = offset
         else:
-            if stripped.startswith(open_char):
+            if depth == open_depth and stripped.startswith(open_char):
                 run = len(stripped) - len(stripped.lstrip(open_char))
                 if run >= open_len and not stripped[run:].strip():
                     ranges.append((open_start, offset + len(line)))
                     open_char = None
                     open_len = 0
+                    open_depth = 0
         offset += len(line)
-    # Intentionally ignore unclosed fences so a stray/truncated opener never hides a trailing envelope (F18/F20).
+    # Intentionally ignore unclosed top-level fences so a stray/truncated opener never hides a trailing envelope.
     return ranges
 
 
@@ -197,6 +223,7 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
     n = len(text)
     last_inline: tuple[str, dict[str, Any]] | None = None
     last_fenced: tuple[str, dict[str, Any]] | None = None
+    last_fenced_at_end = False
     skipped_fenced_marker = False
     while pos < n:
         start = text.find("<!--", pos)
@@ -233,6 +260,7 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
                 obj, consumed = fenced
                 pos += consumed
                 last_fenced = (kind, obj)
+                last_fenced_at_end = not text[pos:].strip()
             else:
                 print(
                     f"warning: malformed local-review:{kind}:v1 envelope (empty or missing fenced JSON); ignored",
@@ -248,7 +276,11 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
             print(f"warning: non-object local-review:{kind}:v1 envelope; ignored", file=sys.stderr)
             continue
         last_inline = (kind, obj)
+        last_fenced_at_end = False
     result = last_inline if last_inline is not None else last_fenced
+    # F27/F28: if a marker + fenced JSON is the final content of the comment, always honour it.
+    if last_fenced is not None and last_fenced_at_end:
+        result = last_fenced
     if result is None and skipped_fenced_marker:
         print("warning: skipped local-review envelope inside a fenced code block; ignored", file=sys.stderr)
     return result
@@ -1187,6 +1219,7 @@ def _compose_author_comment_with_telemetry_fallback(md: str, payload: dict[str, 
         return compose_comment(md, "author", payload, limit=limit)
     tel = payload.get("telemetry")
     if isinstance(tel, dict):
+        trimmed_payload: dict[str, Any] | None = None
         if tel.get("roles"):
             trimmed_tel = {k: v for k, v in tel.items() if k != "roles"}
             trimmed_payload = {**payload, "telemetry": trimmed_tel}
@@ -1194,6 +1227,16 @@ def _compose_author_comment_with_telemetry_fallback(md: str, payload: dict[str, 
                 print("post-author: warning: comment exceeded size limit; omitting telemetry.roles", file=sys.stderr)
                 return compose_comment(md, "author", trimmed_payload, limit=limit)
         stripped_payload = {k: v for k, v in payload.items() if k != "telemetry"}
+        if _fits_untruncated(stripped_payload):
+            print("post-author: warning: comment exceeded size limit; omitting optional telemetry", file=sys.stderr)
+            return compose_comment(md, "author", stripped_payload, limit=limit)
+        # F36: md alone forces truncation, so preserve roles-less planner_model/models if the envelope fits.
+        if trimmed_payload is not None:
+            try:
+                print("post-author: warning: comment exceeded size limit; omitting telemetry.roles", file=sys.stderr)
+                return compose_comment(md, "author", trimmed_payload, limit=limit)
+            except ValueError:
+                pass
         print("post-author: warning: comment exceeded size limit; omitting optional telemetry", file=sys.stderr)
         return compose_comment(md, "author", stripped_payload, limit=limit)
     return compose_comment(md, "author", payload, limit=limit)
