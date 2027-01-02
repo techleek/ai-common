@@ -1513,7 +1513,17 @@ class GhBridgeTest(unittest.TestCase):
         self.assertNotIn("Report truncated", out26)
         self.assertIn("row-data", out26)
 
-        # 11. Replan: fenced-JSON fallback accepted only at top level as final content when no inline envelope exists
+        # 11. F1/F4/F48: fenced-JSON fallback accepted at top level (including when followed by Markdown prose)
+        # when no inline envelope exists, unless immediately followed by an outer closing fence (```` or ~~~)
+        fenced_followed_by_prose = (
+            "<!-- local-review:review:v1 -->\n"
+            "```json\n"
+            '{"verdict":"fix first","turn":"author","rev":1,"head_sha":"h1","findings":[]}\n'
+            "```\n\n"
+            "## Review summary\nPlease fix this.\n"
+        )
+        self.assertEqual(gh_bridge.parse_envelope(fenced_followed_by_prose)[1]["verdict"], "fix first")
+
         trailing_fenced_after_unclosed = (
             "- ```py\n  print(1)\n\n"
             "<!-- local-review:review:v1 -->\n"
@@ -1523,26 +1533,35 @@ class GhBridgeTest(unittest.TestCase):
         )
         self.assertEqual(gh_bridge.parse_envelope(trailing_fenced_after_unclosed)[1]["verdict"], "fix first")
 
-        # Quoted fenced example inside outer ````md ... ```` or followed by prose is rejected (not final content)
-        quoted_fenced_only = (
-            "````md\n"
-            "<!-- local-review:review:v1 -->\n"
-            "```json\n"
-            '{"verdict":"ship","turn":"done","rev":2,"head_sha":"h1","findings":[]}\n'
-            "```\n"
-            "````\n"
-        )
-        self.assertIsNone(gh_bridge.parse_envelope(quoted_fenced_only))
+        # Quoted fenced example inside outer ````md ... ```` or ~~~md ... ~~~ is rejected
+        for outer in ("````", "~~~"):
+            quoted_fenced_only = (
+                f"{outer}md\n"
+                "<!-- local-review:review:v1 -->\n"
+                "```json\n"
+                '{"verdict":"ship","turn":"done","rev":2,"head_sha":"h1","findings":[]}\n'
+                "```\n"
+                f"{outer}\n"
+            )
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertIsNone(gh_bridge.parse_envelope(quoted_fenced_only))
 
-        # Non-top-level fenced examples (4-space indented, blockquoted, list-prefixed) are rejected
-        for prefix in ("    ", "> ", "- "):
+        # F48: Non-top-level marker lines (4-space, blockquote, list, prose prefix) rejected even with unprefixed ```json
+        for prefix in ("    ", "> ", "- ", "x: "):
             non_top = (
                 f"{prefix}<!-- local-review:review:v1 -->\n"
-                f"{prefix}```json\n"
-                f'{prefix}{{"verdict":"ship"}}\n'
-                f"{prefix}```\n"
+                "```json\n"
+                '{"verdict":"ship"}\n'
+                "```\n"
             )
             self.assertIsNone(gh_bridge.parse_envelope(non_top))
+
+        # F44: inline nested <!-- inside a malformed envelope does not rescan unless on its own top-level line
+        malformed_inline_nested = (
+            '<!-- local-review:review:v1 {"bad": "<!-- local-review:review:v1 {"verdict":"ship"} -->"}\n'
+        )
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(gh_bridge.parse_envelope(malformed_inline_nested))
 
         # Real inline envelope always beats any trailing fenced example (base parity, F38)
         inline_beats_trailing_fenced = (
@@ -1551,7 +1570,7 @@ class GhBridgeTest(unittest.TestCase):
         )
         self.assertEqual(gh_bridge.parse_envelope(inline_beats_trailing_fenced)[1]["verdict"], "fix first")
 
-        # 12. F30, F35 & F43: ledger init AND rev-start invalid --model do not fall back to ANTHROPIC_MODEL,
+        # 12. F30, F35, F43 & F47: ledger init, rev-start, and record-run invalid --model do not fall back to ANTHROPIC_MODEL,
         # record-run --model inherit respects model_rejected, and a model-less planner record (F43) does NOT block inheritance
         prev3 = {k: os.environ.get(k) for k in gh_bridge._MODEL_ENV_VARS}
         try:
@@ -1601,6 +1620,26 @@ class GhBridgeTest(unittest.TestCase):
             led_data2 = ledger_mod.load(wd_led2)
             tel_led2 = ledger_mod._build_rev_telemetry(led_data2, 1)
             self.assertIn("claude-opus-5-6", tel_led2.get("models", []))
+
+            # F47: record-run --role planner --model 'GPT 6 Sol!' rejects model and blocks env-model inheritance
+            wd_led3 = self.td / "led-record-run-rejected"
+            wd_led3.mkdir()
+            os.environ.pop("ANTHROPIC_MODEL", None)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                ledger_mod.main([
+                    "init", str(wd_led3), "--base", "abc", "--head", "def",
+                    "--target", "PR #74", "--panel", "bug-hunter",
+                ])
+                os.environ["ANTHROPIC_MODEL"] = "claude-opus-5-6"
+                ledger_mod.main(["record-run", str(wd_led3), "--role", "planner", "--model", "GPT 6 Sol!"])
+                ledger_mod.main([
+                    "record-run", str(wd_led3), "--round", "1",
+                    "--batch", json.dumps([{"role": "finder", "angle": "bug-hunter", "model": "inherit"}]),
+                ])
+            led_data3 = ledger_mod.load(wd_led3)
+            tel_led3 = ledger_mod._build_rev_telemetry(led_data3, 1)
+            self.assertNotIn("planner_model", tel_led3)
+            self.assertEqual(tel_led3.get("models", []), [])
         finally:
             for k, v in prev3.items():
                 if v is None:

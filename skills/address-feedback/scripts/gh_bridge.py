@@ -146,19 +146,32 @@ def _parse_following_fenced_json(after: str) -> tuple[dict[str, Any], int] | Non
     return obj, leading_len + 3 + body_start + consumed_end
 
 
+def _followed_by_outer_fence_closer(after: str) -> bool:
+    """Return True if the first non-blank line in `after` is a markdown closing fence (` ``` ` or `~~~`)."""
+    for line in re.findall(r"[^\n]*\n|[^\n]+", after):
+        trimmed = line.strip()
+        if not trimmed:
+            continue
+        return (len(trimmed) >= 3 and all(ch == "`" for ch in trimmed)) or (
+            len(trimmed) >= 3 and all(ch == "~" for ch in trimmed)
+        )
+    return False
+
+
 def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
     """Parse the last valid `<!-- local-review:(review|author):v1 {...} -->` envelope.
 
     Inline envelopes are parsed identically to base (no Markdown fence modelling).
     The fenced-JSON fallback (`<!-- local-review:(review|author):v1 -->` followed by ```json)
-    is accepted only when no valid inline envelope exists and the marker + fenced block is at
-    top level (<= 3 leading spaces) as the final non-whitespace content of the comment.
+    is accepted only when no valid inline envelope exists, the marker starts at top level
+    (<= 3 leading spaces), and the closing ``` is not immediately followed by an outer closing
+    fence line (``` / ~~~).
     """
     text = body or ""
     pos = 0
     n = len(text)
     last_inline: tuple[str, dict[str, Any]] | None = None
-    last_trailing_fenced: tuple[str, dict[str, Any]] | None = None
+    last_fenced: tuple[str, dict[str, Any]] | None = None
     while pos < n:
         start = text.find("<!--", pos)
         if start == -1:
@@ -178,10 +191,14 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
                     rest = after.strip()
                 break
         next_open = text.find("<!--", start + 4, end)
-        next_pos_on_fail = next_open if next_open != -1 else end + 3
         if kind is None:
-            pos = next_pos_on_fail
+            pos = next_open if next_open != -1 else end + 3
             continue
+        next_pos_on_malformed = (
+            next_open
+            if (next_open != -1 and _is_top_level_marker_line(text, next_open))
+            else end + 3
+        )
         pos = end + 3
         if not rest:
             if _is_top_level_marker_line(text, start):
@@ -189,8 +206,13 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
                 if fenced is not None:
                     obj, consumed = fenced
                     after_fenced = pos + consumed
-                    if not text[after_fenced:].strip():
-                        last_trailing_fenced = (kind, obj)
+                    if not _followed_by_outer_fence_closer(text[after_fenced:]):
+                        last_fenced = (kind, obj)
+                    else:
+                        print(
+                            f"warning: ignored quoted fenced local-review:{kind}:v1 envelope (followed by outer closing fence)",
+                            file=sys.stderr,
+                        )
                     pos = after_fenced
                 else:
                     print(
@@ -202,14 +224,14 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
             obj = json.loads(rest)
         except (ValueError, RecursionError) as e:
             print(f"warning: malformed local-review:{kind}:v1 envelope ({e}); ignored", file=sys.stderr)
-            pos = next_pos_on_fail
+            pos = next_pos_on_malformed
             continue
         if not isinstance(obj, dict):
             print(f"warning: non-object local-review:{kind}:v1 envelope; ignored", file=sys.stderr)
-            pos = next_pos_on_fail
+            pos = next_pos_on_malformed
             continue
         last_inline = (kind, obj)
-    return last_inline if last_inline is not None else last_trailing_fenced
+    return last_inline if last_inline is not None else last_fenced
 
 
 def _strip_html_comments(body: str) -> str:

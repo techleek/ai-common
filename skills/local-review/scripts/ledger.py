@@ -857,6 +857,20 @@ def cmd_record_run(a: argparse.Namespace) -> None:
                         f"record-run: ignored placeholder model {raw_m.strip()!r}; pass the actual concrete model ID (e.g. claude-opus-4-6, claude-sonnet-4-6, gpt-6.2-sol, gemini-4-neon) or exact spawn model alias",
                         file=sys.stderr,
                     )
+                elif (
+                    _sanitize_role_token(item.get("role")) == "planner"
+                    and raw_m.strip()
+                    and not _is_placeholder_model(raw_m.strip())
+                    and _sanitize_model(raw_m.strip()) is None
+                ):
+                    rejected_revs.add(item_rev)
+                    for rev_entry in (led.get("revisions") or []):
+                        if isinstance(rev_entry, dict) and int(rev_entry.get("rev", 0) or 0) == item_rev:
+                            rev_entry["model_rejected"] = True
+                    print(
+                        f"record-run: warning: ignored invalid planner --model {raw_m.strip()!r}; not falling back to environment model",
+                        file=sys.stderr,
+                    )
         if _append_invocation(led, item, default_rev=rev, default_round=default_round) is not None:
             added += 1
     if added == 0:
