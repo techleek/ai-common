@@ -1373,6 +1373,108 @@ class GhBridgeTest(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+        # 3. F1: empty/malformed fenced marker emits a warning to stderr
+        err1 = io.StringIO()
+        with contextlib.redirect_stderr(err1):
+            self.assertIsNone(gh_bridge.parse_envelope("<!-- local-review:review:v1 -->\nnot a fence\n"))
+        self.assertIn("malformed local-review:review:v1 envelope", err1.getvalue())
+
+        # 4. F2: quoted example inside outer markdown fence does not override real verdict
+        quoted_example = (
+            '<!-- local-review:review:v1\n{"verdict":"fix first","turn":"author","rev":1,"head_sha":"h1","findings":[]}\n-->\n'
+            "Example of fenced format:\n"
+            "````md\n"
+            "<!-- local-review:review:v1 -->\n"
+            "```json\n"
+            '{"verdict":"ship","turn":"done","rev":2,"head_sha":"h1","findings":[]}\n'
+            "```\n"
+            "````\n"
+        )
+        p_quoted = gh_bridge.parse_envelope(quoted_example)
+        self.assertIsNotNone(p_quoted)
+        self.assertEqual(p_quoted[1]["verdict"], "fix first")
+
+        # 5. F3: oversized author envelope sheds telemetry.roles / telemetry instead of failing
+        big_payload = {
+            "schema": 1,
+            "kind": "author",
+            "op_id": "abc123",
+            "responses": [{"id": "F1", "action": "fixed", "note": "x" * (gh_bridge.COMMENT_LIMIT - 600)}],
+            "telemetry": {
+                "planner_model": "claude-opus-5-6",
+                "models": ["claude-opus-5-6"],
+                "roles": [{"role": "fixer", "angle": f"area-{i}", "model": "claude-opus-5-6"} for i in range(32)],
+            },
+        }
+        err3 = io.StringIO()
+        with contextlib.redirect_stderr(err3):
+            composed = gh_bridge._compose_author_comment_with_telemetry_fallback("## Author response", big_payload)
+        self.assertLessEqual(len(composed), gh_bridge.COMMENT_LIMIT)
+        self.assertIn("exceeded size limit", err3.getvalue())
+
+        # 6. F5, F6, F8, F14: invalid --model warns without env fallback; non-finite/huge usd ignored;
+        # malformed --roles warns without SystemExit; URLs/ARNs/secrets rejected
+        prev2 = {k: os.environ.get(k) for k in gh_bridge._MODEL_ENV_VARS}
+        try:
+            for k in gh_bridge._MODEL_ENV_VARS:
+                os.environ.pop(k, None)
+            os.environ["OPENAI_MODEL"] = "gpt-6.2-sol"
+            err5 = io.StringIO()
+            with contextlib.redirect_stderr(err5):
+                tel5 = gh_bridge._build_author_telemetry("Claude Opus 5.6", "not-json")
+            self.assertIsNone(tel5)
+            self.assertIn("ignored invalid --model", err5.getvalue())
+            self.assertIn("ignoring invalid --roles JSON", err5.getvalue())
+
+            tel6 = gh_bridge._build_author_telemetry(
+                "claude-opus-5-6",
+                json.dumps([
+                    {"role": "fixer", "usd": float("inf")},
+                    {"role": "tester", "usd": 10**400},
+                    {"role": "verifier", "cost_usd": 0.25, "cached_tokens": 100},
+                ]),
+            )
+            self.assertNotIn("usd", tel6["roles"][1])
+            self.assertNotIn("usd", tel6["roles"][2])
+            self.assertEqual(tel6["roles"][3]["usd"], 0.25)
+            self.assertEqual(tel6["roles"][3]["cached_input_tokens"], 100)
+
+            for bad_model in (
+                "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
+                "projects/my-proj/locations/us-central1/models/gemini",
+                "https://user:pass@proxy.example/v1/model",
+                "ghs_secretToken123",
+                "AKIAIOSFODNN7EXAMPLE",
+                "xoxb-slack-token",
+            ):
+                self.assertIsNone(gh_bridge._sanitize_model_name(bad_model), bad_model)
+            self.assertEqual(
+                gh_bridge._sanitize_model_name("anthropic/claude-opus-5-6@20260101"),
+                "anthropic/claude-opus-5-6@20260101",
+            )
+        finally:
+            for k, v in prev2.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # 7. F9: parity between gh_bridge.py and ledger.py telemetry constants
+        ledger_path = BRIDGE_PATH.parent / "ledger.py"
+        sp = importlib.util.spec_from_file_location("ledger_parity", ledger_path)
+        ledger_mod = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(ledger_mod)
+        self.assertEqual(gh_bridge._MODEL_ENV_VARS, ledger_mod._MODEL_ENV_VARS)
+        self.assertEqual(gh_bridge._PLACEHOLDER_MODELS, ledger_mod._PLACEHOLDER_MODELS)
+        self.assertEqual(gh_bridge._SECRET_PREFIXES, ledger_mod._SECRET_PREFIXES)
+
+        # 8. F15: deeply nested JSON or huge int does not crash parse_envelope
+        deep_fenced = "<!-- local-review:author:v1 -->\n```json\n" + ("[" * 2000) + ("]" * 2000) + "\n```"
+        deep_inline = "<!-- local-review:author:v1\n" + ("[" * 2000) + ("]" * 2000) + "\n-->"
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(gh_bridge.parse_envelope(deep_fenced))
+            self.assertIsNone(gh_bridge.parse_envelope(deep_inline))
+
 
 if __name__ == "__main__":
     unittest.main()

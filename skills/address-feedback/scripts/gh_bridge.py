@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -104,6 +105,45 @@ def encode_envelope(kind: str, payload: dict[str, Any]) -> str:
     return f"<!-- local-review:{kind}:v1\n{raw}\n-->"
 
 
+def _compute_fenced_ranges(text: str) -> list[tuple[int, int]]:
+    """Return (start, end) byte ranges of outer markdown fenced code blocks."""
+    ranges: list[tuple[int, int]] = []
+    open_char: str | None = None
+    open_len = 0
+    open_start = 0
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip(" \t")
+        if open_char is None:
+            if stripped.startswith(("```", "~~~")):
+                ch = stripped[0]
+                run = len(stripped) - len(stripped.lstrip(ch))
+                if run >= 3:
+                    open_char = ch
+                    open_len = run
+                    open_start = offset
+        else:
+            if stripped.startswith(open_char):
+                run = len(stripped) - len(stripped.lstrip(open_char))
+                if run >= open_len and not stripped[run:].strip():
+                    ranges.append((open_start, offset + len(line)))
+                    open_char = None
+                    open_len = 0
+        offset += len(line)
+    if open_char is not None:
+        ranges.append((open_start, len(text)))
+    return ranges
+
+
+def _inside_ranges(pos: int, ranges: list[tuple[int, int]]) -> bool:
+    for s, e in ranges:
+        if pos < s:
+            return False
+        if s <= pos < e:
+            return True
+    return False
+
+
 def _parse_following_fenced_json(after: str) -> tuple[dict[str, Any], int] | None:
     stripped_leading = after.lstrip()
     leading_len = len(after) - len(stripped_leading)
@@ -131,7 +171,7 @@ def _parse_following_fenced_json(after: str) -> tuple[dict[str, Any], int] | Non
     json_end, consumed_end = close_span
     try:
         obj = json.loads(body[:json_end].strip())
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(obj, dict):
         return None
@@ -140,6 +180,7 @@ def _parse_following_fenced_json(after: str) -> tuple[dict[str, Any], int] | Non
 
 def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
     text = body or ""
+    fenced_ranges = _compute_fenced_ranges(text)
     pos = 0
     n = len(text)
     last: tuple[str, dict[str, Any]] | None = None
@@ -150,6 +191,9 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
         end = text.find("-->", start + 4)
         if end == -1:
             break
+        if _inside_ranges(start, fenced_ranges):
+            pos = end + 3
+            continue
         inner = text[start + 4:end].lstrip()
         kind: str | None = None
         rest = ""
@@ -172,10 +216,15 @@ def parse_envelope(body: str) -> tuple[str, dict[str, Any]] | None:
                 obj, consumed = fenced
                 pos += consumed
                 last = (kind, obj)
+            else:
+                print(
+                    f"warning: malformed local-review:{kind}:v1 envelope (empty or missing fenced JSON); ignored",
+                    file=sys.stderr,
+                )
             continue
         try:
             obj = json.loads(rest)
-        except json.JSONDecodeError as e:
+        except (ValueError, RecursionError) as e:
             print(f"warning: malformed local-review:{kind}:v1 envelope ({e}); ignored", file=sys.stderr)
             continue
         if not isinstance(obj, dict):
@@ -909,6 +958,19 @@ def _md_cell(text: str) -> str:
     return " ".join(text.replace("|", "\\|").splitlines()).strip()
 
 
+_SECRET_PREFIXES = (
+    "AIza",
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
+    "github_pat_",
+    "AKIA",
+    "ASIA",
+    "xox",
+)
 _PLACEHOLDER_MODELS = frozenset({
     "runtime-selected",
     "runtime_selected",
@@ -931,75 +993,124 @@ _PLACEHOLDER_MODELS = frozenset({
     "implicit",
     "same",
 })
-_INHERIT_MODEL_TOKENS = frozenset({"inherit", "inherited", "session", "session-model", "session_model", "same"})
+_INHERIT_MODEL_TOKENS = frozenset({
+    "inherit",
+    "inherited",
+    "session",
+    "session-model",
+    "session_model",
+    "same",
+})
 _MODEL_ENV_VARS = (
     "ANTHROPIC_MODEL",
+    "CLAUDE_CODE_MODEL",
     "CLAUDE_MODEL",
     "OPENAI_MODEL",
     "CODEX_MODEL",
-    "GEMINI_MODEL",
     "AGY_MODEL",
+    "GEMINI_MODEL",
 )
-_ROLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
-_MODEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+_ROLE_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
+_MODEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
+_MODEL_AT_DATE_RE = re.compile(r"^[^@]+@\d{8}$")
+MAX_TELEMETRY_ROLES = 32
+MAX_TELEMETRY_MODELS = 16
 
 
 def _sanitize_model_name(raw: Any) -> str | None:
     if not isinstance(raw, str):
         return None
     s = raw.strip()
+    low = s.lower()
     if (
         not s
-        or s.lower() in _PLACEHOLDER_MODELS
-        or s.startswith(("AIza", "sk-", "ghp_", "github_pat_"))
+        or s.startswith("-")
+        or any(s.startswith(p) for p in _SECRET_PREFIXES)
+        or low in _PLACEHOLDER_MODELS
+        or "://" in s
+        or low.startswith("arn:")
+        or low.startswith("projects/")
+        or "/projects/" in low
+        or ("@" in s and not _MODEL_AT_DATE_RE.match(s))
         or not _MODEL_TOKEN_RE.match(s)
     ):
         return None
     return s
 
 
-def _detect_env_model() -> str | None:
+def _sanitize_role_token(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or any(s.startswith(p) for p in _SECRET_PREFIXES):
+        return None
+    low = s.lower()
+    if not _ROLE_TOKEN_RE.match(low):
+        return None
+    return low
+
+
+def _detect_env_model() -> tuple[str | None, str | None]:
     for key in _MODEL_ENV_VARS:
         m = _sanitize_model_name(os.environ.get(key))
         if m:
-            return m
-    return None
+            return m, key
+    return None, None
 
 
 def _build_author_telemetry(raw_model: str | None, raw_roles_json: str | None) -> dict[str, Any] | None:
-    author_model = _sanitize_model_name(raw_model) or _detect_env_model()
-    if raw_model and raw_model.strip().lower() in _PLACEHOLDER_MODELS:
-        print(
-            f"post-author: ignored placeholder --model {raw_model!r}; pass the actual concrete model ID (e.g. claude-opus-4-6, gpt-6.2-sol, gemini-4-neon)",
-            file=sys.stderr,
-        )
+    raw_stripped = raw_model.strip() if isinstance(raw_model, str) else ""
+    is_placeholder = bool(raw_stripped and raw_stripped.lower() in _PLACEHOLDER_MODELS)
+    author_model = _sanitize_model_name(raw_stripped) if raw_stripped else None
+    if raw_stripped and author_model is None:
+        if is_placeholder:
+            print(
+                f"post-author: ignored placeholder --model {raw_stripped!r}; pass the actual concrete model ID (e.g. claude-opus-5-6, gpt-6.2-sol, gemini-4-neon)",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"post-author: warning: ignored invalid --model {raw_stripped!r}; not falling back to environment model",
+                file=sys.stderr,
+            )
+    if author_model is None and (not raw_stripped or is_placeholder):
+        env_model, env_var = _detect_env_model()
+        if env_model:
+            author_model = env_model
+            print(
+                f"post-author: using concrete model {env_model!r} from ${env_var} for author telemetry",
+                file=sys.stderr,
+            )
     models: list[str] = []
     seen_models: set[str] = set()
 
     def _add_model(m: str | None) -> None:
-        if m and m not in seen_models and len(models) < 16:
+        if m and m not in seen_models and len(models) < MAX_TELEMETRY_MODELS:
             seen_models.add(m)
             models.append(m)
 
     _add_model(author_model)
     roles: list[dict[str, Any]] = []
     if raw_roles_json:
+        parsed: Any = None
         try:
             parsed = json.loads(raw_roles_json)
-        except json.JSONDecodeError as e:
-            sys.exit(f"post-author: invalid --roles JSON ({e})")
-        if not isinstance(parsed, list):
-            sys.exit("post-author: --roles must be a JSON array")
-        for item in parsed[:32]:
+        except (ValueError, RecursionError) as e:
+            print(f"post-author: warning: ignoring invalid --roles JSON ({e})", file=sys.stderr)
+            parsed = None
+        if parsed is not None and not isinstance(parsed, list):
+            print("post-author: warning: ignoring --roles (expected a JSON array)", file=sys.stderr)
+            parsed = None
+        for item in (parsed or [])[:MAX_TELEMETRY_ROLES]:
             if not isinstance(item, dict):
                 continue
-            role = str(item.get("role") or "").strip()
-            if not role or not _ROLE_TOKEN_RE.match(role):
+            role = _sanitize_role_token(item.get("role"))
+            if not role:
                 continue
             entry: dict[str, Any] = {"role": role}
             for field in ("angle", "tier", "effort"):
-                val = str(item.get(field) or "").strip()
-                if val and _ROLE_TOKEN_RE.match(val):
+                val = _sanitize_role_token(item.get(field))
+                if val:
                     entry[field] = val
             rm = item.get("model")
             if isinstance(rm, str) and rm.strip().lower() in _INHERIT_MODEL_TOKENS and author_model:
@@ -1012,13 +1123,24 @@ def _build_author_telemetry(raw_model: str | None, raw_roles_json: str | None) -
             cnt = item.get("count")
             if isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 1:
                 entry["count"] = cnt
-            for tok_field in ("input_tokens", "output_tokens", "cached_input_tokens"):
-                tv = item.get(tok_field)
-                if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
-                    entry[tok_field] = tv
-            usd = item.get("usd")
-            if isinstance(usd, (int, float)) and not isinstance(usd, bool) and usd >= 0:
-                entry["usd"] = round(float(usd), 6)
+            for tok_field, aliases in (
+                ("input_tokens", ("input_tokens",)),
+                ("output_tokens", ("output_tokens",)),
+                ("cached_input_tokens", ("cached_input_tokens", "cached_tokens")),
+            ):
+                for alias in aliases:
+                    tv = item.get(alias)
+                    if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
+                        entry[tok_field] = tv
+                        break
+            raw_usd = item.get("usd") if "usd" in item else item.get("cost_usd")
+            if isinstance(raw_usd, (int, float)) and not isinstance(raw_usd, bool):
+                try:
+                    f_usd = float(raw_usd)
+                except (OverflowError, ValueError, TypeError):
+                    f_usd = float("nan")
+                if math.isfinite(f_usd) and 0.0 <= f_usd <= 10000.0:
+                    entry["usd"] = round(f_usd, 6)
             roles.append(entry)
 
     if author_model and not any(r.get("role") in ("author", "planner") for r in roles):
@@ -1030,6 +1152,27 @@ def _build_author_telemetry(raw_model: str | None, raw_roles_json: str | None) -
     if author_model:
         tel["planner_model"] = author_model
     return tel
+
+
+def _compose_author_comment_with_telemetry_fallback(md: str, payload: dict[str, Any]) -> str:
+    """Compose an author comment, shedding optional telemetry before failing comment size limits."""
+    try:
+        return compose_comment(md, "author", payload)
+    except ValueError:
+        tel = payload.get("telemetry")
+        if not isinstance(tel, dict):
+            raise
+    if tel.get("roles"):
+        trimmed_tel = {k: v for k, v in tel.items() if k != "roles"}
+        trimmed_payload = {**payload, "telemetry": trimmed_tel}
+        try:
+            print("post-author: warning: comment exceeded size limit; omitting telemetry.roles", file=sys.stderr)
+            return compose_comment(md, "author", trimmed_payload)
+        except ValueError:
+            pass
+    stripped_payload = {k: v for k, v in payload.items() if k != "telemetry"}
+    print("post-author: warning: comment exceeded size limit; omitting optional telemetry", file=sys.stderr)
+    return compose_comment(md, "author", stripped_payload)
 
 
 def cmd_post_author(a: argparse.Namespace) -> int:
@@ -1064,7 +1207,7 @@ def cmd_post_author(a: argparse.Namespace) -> int:
             details = " ".join(x for x in (_md_cell(r["note"]), f"({_md_cell(r['evidence'])})" if r["evidence"] else "") if x) or "-"
             lines.append(f"| {r['id']} | `{r['action']}` | {c} | {details} |")
     md = "\n".join(lines)
-    body = compose_comment(md, "author", payload)
+    body = _compose_author_comment_with_telemetry_fallback(md, payload)
     resp = post_comment_idempotent(repo, number, body, op_id, hostname=host)
     _write_or_print({
         "comment_id": resp["id"],

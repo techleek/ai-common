@@ -459,8 +459,21 @@ def guide_line(g: dict) -> str:
 
 
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
+_MODEL_AT_DATE_RE = re.compile(r"^[^@]+@\d{8}$")
 _ROLE_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
-_SECRET_PREFIXES = ("AIza", "sk-", "ghp_", "github_pat_")
+_SECRET_PREFIXES = (
+    "AIza",
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
+    "github_pat_",
+    "AKIA",
+    "ASIA",
+    "xox",
+)
 _PLACEHOLDER_MODELS = frozenset({
     "runtime-selected",
     "runtime_selected",
@@ -514,11 +527,19 @@ def _sanitize_model(raw: object) -> str | None:
     if not isinstance(raw, str):
         return None
     s = raw.strip()
-    if not s or s.startswith("-") or any(s.startswith(p) for p in _SECRET_PREFIXES):
-        return None
-    if s.lower() in _PLACEHOLDER_MODELS:
-        return None
-    if not _MODEL_RE.match(s):
+    low = s.lower()
+    if (
+        not s
+        or s.startswith("-")
+        or any(s.startswith(p) for p in _SECRET_PREFIXES)
+        or low in _PLACEHOLDER_MODELS
+        or "://" in s
+        or low.startswith("arn:")
+        or low.startswith("projects/")
+        or "/projects/" in low
+        or ("@" in s and not _MODEL_AT_DATE_RE.match(s))
+        or not _MODEL_RE.match(s)
+    ):
         return None
     return s
 
@@ -547,8 +568,11 @@ def _planner_model_for_rev(led: dict, rev: int) -> str | None:
 def _sanitize_role_token(raw: object) -> str | None:
     if not isinstance(raw, str):
         return None
-    s = raw.strip().lower()
-    if not s or not _ROLE_TOKEN_RE.match(s):
+    raw_s = raw.strip()
+    if not raw_s or any(raw_s.startswith(p) for p in _SECRET_PREFIXES):
+        return None
+    s = raw_s.lower()
+    if not _ROLE_TOKEN_RE.match(s):
         return None
     return s
 
