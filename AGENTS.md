@@ -50,6 +50,6 @@ Load the relevant domain file on demand when working in that area (only facts no
 
 | Domain | File | Facts | Budget | Summary |
 | --- | --- | ---: | ---: | --- |
-| `skills` | [`.context/domains/skills.md`](.context/domains/skills.md) | 2 | 6% | Curated knowledge and conventions for the `skills` domain. |
+| `skills` | [`.context/domains/skills.md`](.context/domains/skills.md) | 2 | 8% | Curated knowledge and conventions for the `skills` domain. |
 | `testing` | [`.context/domains/testing.md`](.context/domains/testing.md) | 1 | 4% | Curated knowledge and conventions for the `testing` domain. |
 <!-- ctx:section=index:end -->

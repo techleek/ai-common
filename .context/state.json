@@ -1,7 +1,7 @@
 {
   "next_fact_number": 12,
-  "last_curated_at": "2027-01-01T19:01:40.897694+00:00",
-  "last_thread_updated_at": "2027-01-01T06:45:24.930695+00:00",
+  "last_curated_at": "2027-01-02T08:42:32.928196+00:00",
+  "last_thread_updated_at": "2027-01-02T05:12:38.195668+00:00",
   "processed_keys": [
     "contrib:11:11-c1",
     "contrib:11:11-c2",
@@ -10,6 +10,7 @@
     "contrib:14:14-c1",
     "contrib:16:16-c1",
     "contrib:17:17-c1",
+    "contrib:18:18-c1",
     "contrib:3:3-c1",
     "thread:10:open",
     "thread:11:open",
